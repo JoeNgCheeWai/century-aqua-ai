@@ -35,6 +35,7 @@ from app.api.cross_check import router as cross_check_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
+from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
 from app.api.orchestrate import router as orchestrate_router
 
@@ -67,6 +68,8 @@ app.include_router(cross_check_router)
 app.include_router(reset_router)
 # The kill switch's on/off STATE (POST /api/admin/agents/{agent}/kill and /restore): its own INTERNAL_ADMIN_KEY; 503 until it is set.
 app.include_router(admin_kill_router, prefix="/api/admin")
+# The memory review queue (GET /api/memory/held: what the memory controller holds on probation): the same INTERNAL_ADMIN_KEY as the kill switch; 503 until it is set.
+app.include_router(memory_router)
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)

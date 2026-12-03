@@ -14,7 +14,7 @@
 | Controller | **Implemented and verified locally**: `backend/app/memory/controller.py`, 7 call sites routed through it with unchanged signatures, `ExecutiveMemory.status` added (migration `20261203100000_add_executive_memory_status`). |
 | Mode | **shadow**, set explicitly in `render.yaml` (and also the default). The controller logs what it would have decided and changes nothing. |
 | Applied where | The status migration is applied to the **local** `prisma dev` database only. The **production (Neon) database was not touched or inspected**. The code works without the column (it treats every row as active), so the migration can be applied before or after. |
-| Committed and deployed | **Committed** on the branch `feat/memory-controller` (the commit that holds the controller, its tests, the report script, the `promote_memory` tool and this document). **`MEMORY_CONTROLLER_MODE=shadow` is set explicitly in `render.yaml`.** **NOT deployed to staging or anywhere else, by me:** this repository defines one Render service (`caip-backend`, `autoDeploy: true`, no `branch:` line, so the Render dashboard decides which branch it follows) and **no staging environment exists in any file here**. Nothing was pushed. Two facts for whoever deploys: (1) the branch stands on a large amount of other uncommitted work in this working tree (the orchestrator, the kill-switch state, the donations pipeline, four migrations), which the controller **imports** and which is therefore committed together with it (see section I); (2) the status migration must be applied to the target database, although the code runs without it. **When it is deployed to staging, change this row to say so, with the date.** |
+| Committed and deployed | **Committed** on the branch `feat/memory-controller` (the commit that holds the controller, its tests, the report script, the `promote_memory` tool and this document). **`MEMORY_CONTROLLER_MODE=shadow` is set explicitly in `render.yaml`.** **NOT deployed anywhere, by me.** `render.yaml` now DEFINES a staging web service, `caip-backend-staging` (section K), but nothing was created from it: it exists only as text in the file. The changes made after the commit (the held-memories endpoint, section J, and the staging definition) are **uncommitted**, so the branch Render would follow does not yet contain them. Production (`caip-backend`) has `autoDeploy: true` and no `branch:` line. Nothing was pushed. Two facts for whoever deploys: (1) the branch stands on a large amount of other uncommitted work in this working tree (the orchestrator, the kill-switch state, the donations pipeline, four migrations), which the controller **imports** and which is therefore committed together with it (see section I); (2) the status migration must be applied to the target database, although the code runs without it. **When it is deployed to staging, change this row to say so, with the date.** |
 | Real traffic seen | **None.** The local database holds 0 `ExecutiveMemory` rows and 0 `memory_decision` rows outside tests. Every number the report could show today would come from tests, and tests clean up after themselves. |
 | Decision pending | Whether and when to switch to `enforce`. It should rest on the report (section F), which needs real traffic first. |
 | Promote path | **Built:** the COO's `promote_memory` tool (section H). It needs `COO_AUTO_APPROVAL` on, which is `"off"` in `render.yaml`. |
@@ -111,6 +111,8 @@ backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py --days
 - `backend/tests/test_memory_controller.py` (102 tests, including 11 for the title-length fix): salience, the policy table, the three modes, the read and write gates, the kill switch in every mode (real `kill_switch.py` on an in-memory stand-in for Postgres), the seven call sites, and the real local database (status column, soft delete, probation, orphans, the decision log).
 - `backend/tests/test_memory_decision_report.py` (32 tests): section F.
 - `backend/tests/test_promote_memory.py` (37 tests): section H.
+- `backend/tests/test_memory_held_endpoint.py` (35 tests): section J.
+- `backend/tests/test_render_yaml.py` (16 tests): section K.
 - Teardown or stub changes only, no assertion changed: `test_cto_memory_conditional` (stubs the kill-state read), and cleanup of `memory_decision` rows in `test_executive_memory`, `test_learning_loop`, `test_governance_db`, `test_cao_reasoning` and `test_mission_control_api`, so a full run leaves the local row counts where they were.
 
 
@@ -131,7 +133,7 @@ backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py --days
 
 **What it cannot do, and gaps you should know about:**
 1. **It reviews blind.** It acts on the signature alone and never shows the memory's text, so the signature should come from a person who has read it. A model deciding what to promote from an id has nothing to judge by.
-2. **Nothing lists held memories with their signatures.** The `memory_decision` row for a held save carries the signature as its `targetId`, but the COO has no tool that reads that table (`get_all_audit_logs` reads `AgentAuditLog`), and the report script prints audit ids, not signatures. Today the CEO would have to look the signature up in the database.
+2. **The COO cannot list held memories itself.** A person can now list them with `GET /api/memory/held` (section J, admin key) and pass a signature to the COO. The COO has no tool that reads that list, because the endpoint needs a key a model never holds.
 3. **No path for the COO's own held memories, for restoring an archived memory, or for the CEO.** `controller.promote` exists as a function; no endpoint or screen calls it.
 4. **Prompt.** One line was added to the COO's tool prompt (about 60 tokens; the prompt is far under its size guard). The CEO's CONTINUOUS LEARNING directive is untouched and still appears exactly once.
 
@@ -144,6 +146,72 @@ The controller is not a standalone addition. At the time of the commit, **most o
 The commit is therefore **the working tree's backend, frontend schema and migration state as it stood**, including work that is not the memory controller: the Orchestrator (`orchestrator_agent.py`, `llm_executor.py`), the kill-switch state, the negative-donation pipeline and its migrations, the CTO response validator, and their tests. It is committed together because they depend on each other, not because they were reviewed together. Reviewers should expect a large diff. Left out on purpose: scratch and generated files (`graphify-out/`, `backend/scratch_who.*`, root-level `test_*.py` scripts, `backend/tests/*_results.md`) and `.env` files (git-ignored).
 
 **Nothing was pushed** and no pull request was opened.
+
+### J. The held-memories endpoint: `GET /api/memory/held`
+
+Lists the executive memories the controller has put on **probation** (saved, not served to anyone), so a person can read the list and give the COO's `promote_memory` tool a signature. Code: `backend/app/api/memory.py`, with `controller.list_held`.
+
+| Answer | When |
+|---|---|
+| **200** `{items, total, returned}` | one or more memories are on probation. Each item: `signature` (the `vectorId`, the id `promote_memory` takes), `title`, `agent_name` (lower-case role), `created_at` (UTC, trailing Z), `salience_score`, plus `salience_band` and `review_by` (who may promote it: `coo`, `ceo` or `none`) |
+| **404** `"No memories are on probation."` | nothing is on probation. This is by request: an empty queue is a 404, so a caller must treat it as "nothing held" and not as a missing route |
+| **401** | the key is missing or wrong |
+| **503** | `INTERNAL_ADMIN_KEY` is not set on the server, the database is not configured or cannot be read, **or the `status` column does not exist yet** |
+
+- **Gate:** `INTERNAL_ADMIN_KEY` in the `X-Internal-Admin-Key` header, checked first, the same key and helper as the kill switch. No other internal key opens it (tested). It only reads, so it needs no `X-Admin-Id`.
+- **Read-only:** SELECT statements only; it changes no status and writes no audit row (tested against the real local database). Oldest first; at most 500 rows (`HELD_LIMIT`), with `total` giving the true count.
+- **A missing status column is a 503, never a 404.** Production has not had the migration applied, so until it is, this endpoint on a deployment that uses production's database says so and does **not** claim that nothing is held.
+- **Shadow mode always gives 404.** In shadow mode nothing is ever put on probation (the controller only logs what it would do), so the list is empty until `MEMORY_CONTROLLER_MODE=enforce` has held something. **After a shadow-only deployment this endpoint will answer 404 whatever the traffic.** Use the decision report (section F) to see what enforcement would hold.
+- **`salience_score` is recomputed now**, from the stored text, with the current policy. The score the gate saw when it held the memory is in that memory's `memory_decision` audit row and can differ if the policy changed since (the title-length fix changed scores).
+- **What it does not show:** the memory's insight and context (title only, tested), and it does not log that it was read.
+
+**Gaps.** The COO has **no tool** that reads this list (the endpoint needs the admin key, which a model never holds), so a person still passes the signature to the COO. There is no Mission Control screen: the frontend was not touched.
+
+**Tests.** `backend/tests/test_memory_held_endpoint.py` (35 tests): the gate in every form, each status code, the body's shape and ordering, the cap, no leak of the error text or of the insight, read-only, and the real local database, where memories held by the real enforce path are listed and a promotion by the real tool takes one off the list.
+
+### K. The staging service in `render.yaml`
+
+**Defined, not created.** `render.yaml` now describes a second web service, `caip-backend-staging`. Nothing was created from it, nothing was deployed, nothing was pushed and no migration was applied anywhere but the local database.
+
+| Setting | Staging | Notes |
+|---|---|---|
+| `branch` | `feat/memory-controller` | the branch of the repo that Render builds |
+| `autoDeployTrigger` | `"off"` | **it does not redeploy on every push.** You asked for it to follow the branch; automatic deploys on that branch would be `commit`. I chose `off` because you said not to deploy anything, and a first deploy still happens when the service is created. Change one word to follow every commit |
+| `MEMORY_CONTROLLER_MODE` | `shadow`, explicit | also explicit on production |
+| `COO_AUTO_APPROVAL` | `"off"` | on both. A test fails if either is anything else |
+| Environment variables | an exact copy of production's 36, same order | every secret is `sync: false`: the values are entered in the dashboard. A test fails if the two lists drift |
+| Build and plan | the same Dockerfile, context, health check and `plan: free` | nothing that would make it a different deployment |
+
+**Before this is created, read the five points below. Three of them contradict what was asked or are not visible in the file.**
+
+**1. It cannot be read-only on production's database, and the file cannot decide which database it uses.** You asked for production's database "read-only for shadow data". Neither is possible here. `GOVERNANCE_DATABASE_URL` is a dashboard secret, so the file cannot say which database it is, and an ordinary backend instance **writes**: a scan of `backend/app` finds `INSERT`, `UPDATE` or `DELETE` statements on `AdminAuditLog`, `AgentAuditLog`, `AgentState` (the kill switch), `ApprovedStrategies`, `CeoNotification`, `CouncilSessionLog` and `CouncilTurnLog`, `CrossValidationLog`, `ExecutiveMemory`, `FetchRequest` and `IngestedSource`. Pointed at production's database, staging would, in shadow mode:
+- write `memory_decision` rows into production's `AdminAuditLog`, which is the data you want, but mixed with production's;
+- write real `ExecutiveMemory` rows and Pinecone vectors whenever an executive saves a memory (shadow does not stop a save);
+- **share the kill switch**: killing an agent on one kills it on both;
+- fail on the `status` column, because production has not had that migration: the controller tolerates this (it treats every row as active) and the held-memories endpoint answers 503 with a message, but nothing can be held or archived there.
+
+Three ways to give staging a database (your choice; the file is identical in all three):
+- **(a) A Neon branch of production** (recommended). Per Neon's documentation a branch is isolated from its parent and starts with all of the parent's data up to the moment it is made, so staging's writes never reach production, the kill switch is separate, and the status migration can be applied to the branch without touching production. Cost: its data goes stale, and the shadow data it collects is not in production.
+- **(b) Production's database itself** (what you asked). Everything above applies. Never set `enforce` on staging in this arrangement.
+- **(c) A Neon read replica.** It rejects writes, which is "read-only", but the app writes on ordinary requests, so audit rows, agent state and saves would fail. Not recommended.
+
+**2. Pinecone is shared the same way.** The memory namespace (`executive_memory`) is a constant in the code, not a setting, and `PINECONE_INDEX` is a dashboard secret. Staging pointed at production's index writes into production's memory namespace. A different `PINECONE_INDEX` value on staging isolates it.
+
+**3. The staging service carries every production secret**: the Anthropic key (its calls are billed), `GITHUB_PAT`, every internal key. Anyone who can call staging with production's keys is calling something with production's powers. Enter different values for the secrets that do not need to match.
+
+**4. Creating it could deploy production.** What Render's Blueprint reference says (read for this change; not tested against Render):
+- A service with **no `branch:`** uses **the Blueprint's own branch** when it is in the same repo as the Blueprint file. **Production has no `branch:` line.** So if a Blueprint is linked to `feat/memory-controller`, production would also follow that branch.
+- Render reads `render.yaml` from the Blueprint's **linked branch**. If your Blueprint is linked to `main`, this change is invisible to it until the file reaches `main`, and **merging to `main` auto-deploys production** (`autoDeploy: true`) with the whole controller in shadow mode.
+- The repository does not say whether production was created from a Blueprint or by hand, so I cannot tell which of these applies. **Do not link a Blueprint to the feature branch without first giving production an explicit `branch: main`.** The safe way to create staging without touching production is to create the service **by hand in the dashboard** with the table's settings.
+
+**5. The free plan's hours are shared.** Render gives each workspace 750 free instance hours a month, shared by all its free web services. If they run out, Render suspends **all** free web services until the next month, **production included**. A free service that has spun down (after 15 minutes without traffic) uses no hours. Staging is on `plan: free` like production; give it a paid plan to protect production's hours.
+
+**Validation.**
+- **Official schema.** `render.yaml` was checked against Render's published Blueprint JSON schema (`render.com/schema/render.yaml.json`): **0 problems before this change and 0 now**. Five deliberately broken copies (a misspelt field, an invalid `autoDeployTrigger`, a plan Render does not offer, a misspelt `value` key, an unknown top-level key) each fail. Render's own CLI was not installed, so Render's parser itself was not run.
+- **How, and why it is not in the suite.** `jsonschema` was installed in a temporary folder only, not in the venv and not in `requirements.txt`, so no dependency was added. That check needs the network, so it is a manual step.
+- **In the suite.** `backend/tests/test_render_yaml.py` (16 tests, needs PyYAML, which PyMuPDF already brings): the two services, the branch, production not pointed at the feature branch, identical environment variables, shadow and `"off"` on both, every secret a dashboard secret with no literal value, and this section's existence.
+
+**Decisions for you before staging is created:** which database and which Pinecone index it uses (point 1 and 2, (a) recommended); whether it should deploy on every commit; whether it gets a paid plan; and how it is created, in the dashboard or by a Blueprint (point 4). Also: **the changes in this section and in section J are not committed**, so the branch staging would follow does not contain them yet.
 
 ---
 

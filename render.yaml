@@ -96,3 +96,95 @@ services:
         sync: false          # your Vercel production URL(s), comma-separated
       - key: ALLOWED_ORIGIN_REGEX
         sync: false          # optional: regex matching Vercel preview URLs
+
+  # ---------------------------------------------------------------------------------------------------------------------------------------------
+  # STAGING: the same backend, linked to the feat/memory-controller branch, for watching the memory controller in SHADOW mode before it is enabled anywhere else.
+  # Read backend/docs/memory_controller_design.md, section K, BEFORE this service is created. In short:
+  #   * Its envVars are an exact copy of caip-backend's (backend/tests/test_render_yaml.py fails if they drift). Every secret is sync:false: enter the SAME values in the
+  #     dashboard, EXCEPT where the design doc says a separate value is safer (GOVERNANCE_DATABASE_URL: a Neon BRANCH of production, not production itself).
+  #   * If it shares production's database it is NOT read-only: shadow mode writes memory_decision audit rows, agent saves still write ExecutiveMemory rows and Pinecone
+  #     vectors, and the kill switch state is shared. Nothing in this file can make it read-only.
+  #   * plan: free shares the workspace's 750 free instance hours with caip-backend. If the pool runs out, Render suspends ALL free web services, production included.
+  #   * autoDeployTrigger is off: it deploys when you start a deploy, not on every commit. (Creating the service from a Blueprint still makes one first deploy.)
+  - type: web
+    name: caip-backend-staging
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /api/health
+    branch: feat/memory-controller
+    autoDeployTrigger: "off"
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GATEKEEPER_MODEL
+        value: "claude-haiku-5-5"
+      - key: SPECIALIST_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CAO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CAO_MAX_TOKENS
+        value: "8192"
+      - key: COO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: COO_MAX_TOKENS
+        value: "16384"
+      - key: CTO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CTO_MAX_TOKENS
+        value: "4000"
+      - key: CMO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CMO_MAX_TOKENS
+        value: "16384"
+      - key: INTERNAL_CAO_KEY
+        sync: false
+      - key: INTERNAL_COO_KEY
+        sync: false
+      - key: INTERNAL_CTO_KEY
+        sync: false
+      - key: INTERNAL_CMO_KEY
+        sync: false
+      - key: INTERNAL_ADMIN_KEY
+        sync: false
+      - key: INTERNAL_ORCHESTRATION_KEY
+        sync: false
+      - key: INTERNAL_DONATIONS_KEY
+        sync: false
+      - key: INTERNAL_COUNCIL_KEY
+        sync: false
+      - key: COUNCIL_MODEL
+        value: "claude-sonnet-5-5"
+      - key: HAIKU_MODEL
+        value: "claude-haiku-5-5"
+      - key: SONNET_MODEL
+        value: "claude-sonnet-5-5"
+      - key: OPUS_MODEL
+        value: "claude-opus-5-5"
+      - key: COO_AUTO_APPROVAL
+        value: "off"
+      - key: MEMORY_CONTROLLER_MODE
+        value: "shadow"
+      - key: GITHUB_PAT
+        sync: false
+      - key: ADMIN_PIN
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        sync: false
+      - key: GOVERNANCE_DATABASE_URL
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_IMAGE_MODEL
+        sync: false
+      - key: BLOB_READ_WRITE_TOKEN
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: ALLOWED_ORIGIN_REGEX
+        sync: false

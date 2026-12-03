@@ -559,3 +559,46 @@ async def archive(key: str, actor: str, reason: str = "", *, by_vector_id: bool 
 async def promote(key: str, actor: str, reason: str = "", *, by_vector_id: bool = False) -> dict[str, Any]:
     """Probation (or archived) back to 'active': the reviewer's decision (the COO, or the CEO for the COO's own memories: see POLICY['roles'])."""
     return await set_status(key, "active", actor, reason, by_vector_id=by_vector_id)
+
+
+# ------------------------------------------------------------------------------------------------ the review queue: what is held on probation
+HELD_STATUS = "probation"
+HELD_LIMIT = 500  # the most rows one listing returns; ``total`` always says how many are held
+
+
+class StatusColumnMissing(Exception):
+    """ExecutiveMemory.status does not exist on this database yet (the add_executive_memory_status migration is not applied). That is NOT the same as 'nothing is held'."""
+
+
+def _held_sync(limit: int) -> tuple[list[dict[str, Any]], int]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute('SELECT COUNT(*) AS n FROM "ExecutiveMemory" WHERE "status" = %s', (HELD_STATUS,))
+            total = int(db.fetch_all(cur)[0]["n"])
+            cur.execute('SELECT "vectorId","role","title","insight","context","createdAt" FROM "ExecutiveMemory" WHERE "status" = %s '
+                        'ORDER BY "createdAt","vectorId" LIMIT %s', (HELD_STATUS, limit))
+        except Exception as exc:
+            if _undefined_column(exc):
+                raise StatusColumnMissing() from exc
+            raise
+        return db.fetch_all(cur), total
+
+
+async def list_held(limit: int = HELD_LIMIT) -> tuple[list[dict[str, Any]], int]:
+    """
+    The memories on probation, oldest first (the review order), and how many are held in all. READ-ONLY: it runs SELECT statements and nothing else.
+
+    ``salience_score`` is RECOMPUTED here from the stored text with the policy as it is NOW. The score the gate saw when it held the memory is in that
+    memory's ``memory_decision`` audit row, and differs if the policy has changed since (the title-length fix did exactly that). ``review_by`` is who may promote
+    it, from POLICY['roles']: the COO's promote_memory tool only accepts 'coo'. In SHADOW mode nothing is ever put on probation, so this is empty until
+    MEMORY_CONTROLLER_MODE=enforce has held something. Raises StatusColumnMissing, or whatever the database raises.
+    """
+    rows, total = await db.run(_held_sync, max(1, min(int(limit), HELD_LIMIT)))
+    items = []
+    for row in rows:
+        score = salience(row["title"], row["insight"], row["context"] or "")
+        role = str(row["role"])
+        items.append({"signature": row["vectorId"], "agent_name": role.lower(), "title": row["title"], "created_at": row["createdAt"],
+                      "salience_score": score.score, "salience_band": score.band, "review_by": POLICY["roles"].get(role, {}).get("review", "unknown")})
+    return items, total

@@ -1,0 +1,123 @@
+"""
+render.yaml: the production service and the STAGING service (caip-backend-staging) that watches the memory controller in shadow mode.
+
+    cd backend; python -m unittest tests.test_render_yaml
+
+What this proves: the file parses; the two services are what the design doc (section K) says; staging's environment variables are an exact copy of production's (so none can
+be forgotten or drift), with MEMORY_CONTROLLER_MODE=shadow and COO_AUTO_APPROVAL off on BOTH; no secret has a literal value; production's definition was not pointed at the
+feature branch.
+
+What it does NOT prove, and cannot: that Render accepts the file (the official Blueprint schema was checked by hand, see the design doc: the file is valid and deliberately
+broken copies are rejected; that check needs the jsonschema package and the network, so it is not part of this suite), that any service exists, or what database a deployed
+staging service is pointed at (GOVERNANCE_DATABASE_URL is a dashboard secret, never in this file). Skipped if PyYAML is not installed (it is a dependency of PyMuPDF, not
+a direct requirement of this project).
+"""
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_DIR = BACKEND_DIR.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None
+
+STAGING_BRANCH = "feat/memory-controller"
+SECRETISH = re.compile(r"(_KEY|_SECRET|_TOKEN|_PIN|_PAT|DATABASE_URL)$")  # suffixes, so CAO_MAX_TOKENS (a number cap) is not mistaken for a secret
+
+
+@unittest.skipIf(yaml is None, "PyYAML is not installed")
+class RenderYamlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (REPO_DIR / "render.yaml").read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+        cls.services = {s["name"]: s for s in cls.doc["services"]}
+        cls.main = cls.services["caip-backend"]
+        cls.staging = cls.services["caip-backend-staging"]
+
+    @staticmethod
+    def env(service):
+        return {v["key"]: v for v in service["envVars"]}
+
+    def test_there_are_exactly_two_web_services_with_unique_names(self):
+        names = [s["name"] for s in self.doc["services"]]
+        self.assertEqual(sorted(names), ["caip-backend", "caip-backend-staging"])
+        self.assertEqual({s["type"] for s in self.doc["services"]}, {"web"})
+
+    def test_staging_follows_the_memory_controller_branch(self):
+        self.assertEqual(self.staging["branch"], STAGING_BRANCH)
+
+    def test_production_was_not_pointed_at_the_feature_branch(self):
+        self.assertNotEqual(self.main.get("branch"), STAGING_BRANCH)
+        self.assertNotIn(STAGING_BRANCH, repr(self.main))
+
+    def test_production_keeps_its_own_auto_deploy_setting_and_staging_does_not_auto_deploy(self):
+        self.assertIs(self.main["autoDeploy"], True)  # unchanged from before this change
+        self.assertEqual(self.staging["autoDeployTrigger"], "off")
+        self.assertNotIn("autoDeploy", self.staging)  # the deprecated field: only the new one, so the two cannot disagree
+
+    def test_staging_builds_the_same_image_the_same_way(self):
+        for field in ("type", "runtime", "dockerfilePath", "dockerContext", "plan", "healthCheckPath"):
+            self.assertEqual(self.staging[field], self.main[field], field)
+        for field in ("repo", "rootDir", "dockerCommand", "startCommand", "buildCommand", "domains", "region", "disk", "scaling", "numInstances"):
+            self.assertNotIn(field, self.staging, field)  # nothing that would make it a different deployment
+
+    def test_staging_has_every_environment_variable_production_has_in_the_same_order(self):
+        self.assertEqual([v["key"] for v in self.staging["envVars"]], [v["key"] for v in self.main["envVars"]])
+
+    def test_each_variable_is_identical_in_value_or_in_being_a_dashboard_secret(self):
+        main, staging = self.env(self.main), self.env(self.staging)
+        for key, var in main.items():
+            self.assertEqual(staging[key], var, key)
+
+    def test_the_memory_controller_is_in_shadow_mode_on_both_explicitly(self):
+        for service in (self.main, self.staging):
+            self.assertEqual(self.env(service)["MEMORY_CONTROLLER_MODE"]["value"], "shadow", service["name"])
+
+    def test_coo_auto_approval_is_off_on_both(self):
+        for service in (self.main, self.staging):
+            self.assertEqual(self.env(service)["COO_AUTO_APPROVAL"]["value"], "off", service["name"])
+
+    def test_no_secret_has_a_literal_value_anywhere(self):
+        for service in self.doc["services"]:
+            for var in service["envVars"]:
+                if SECRETISH.search(var["key"]):
+                    self.assertIs(var.get("sync"), False, (service["name"], var["key"]))
+                    self.assertNotIn("value", var, (service["name"], var["key"]))
+
+    def test_the_database_staging_uses_is_not_decided_in_this_file(self):
+        self.assertEqual(self.env(self.staging)["GOVERNANCE_DATABASE_URL"], {"key": "GOVERNANCE_DATABASE_URL", "sync": False})
+
+    def test_the_admin_key_the_held_memory_endpoint_needs_is_a_secret_on_both(self):
+        for service in (self.main, self.staging):
+            self.assertEqual(self.env(service)["INTERNAL_ADMIN_KEY"], {"key": "INTERNAL_ADMIN_KEY", "sync": False})
+
+    def test_every_variable_the_memory_controller_and_its_endpoint_read_is_in_the_file(self):
+        names = set(self.env(self.staging))
+        for needed in ("MEMORY_CONTROLLER_MODE", "COO_AUTO_APPROVAL", "GOVERNANCE_DATABASE_URL", "INTERNAL_ADMIN_KEY", "PINECONE_API_KEY", "PINECONE_INDEX", "OPENAI_API_KEY"):
+            self.assertIn(needed, names, needed)
+
+    def test_the_secret_matcher_finds_every_secret_in_the_file_and_nothing_that_is_a_plain_setting(self):
+        secrets = {v["key"] for v in self.main["envVars"] if SECRETISH.search(v["key"])}
+        self.assertTrue({"ANTHROPIC_API_KEY", "GITHUB_PAT", "ADMIN_PIN", "ADMIN_SESSION_SECRET", "GOVERNANCE_DATABASE_URL", "BLOB_READ_WRITE_TOKEN", "INTERNAL_ADMIN_KEY"} <= secrets)
+        self.assertFalse({"CAO_MAX_TOKENS", "COO_MAX_TOKENS", "CTO_MAX_TOKENS", "CMO_MAX_TOKENS", "MEMORY_CONTROLLER_MODE", "COO_AUTO_APPROVAL"} & secrets)
+
+    def test_the_file_still_uses_windows_line_endings_throughout(self):
+        raw = (REPO_DIR / "render.yaml").read_bytes()
+        self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+
+    def test_the_design_doc_documents_the_staging_service(self):
+        doc = (REPO_DIR / "backend" / "docs" / "memory_controller_design.md").read_text(encoding="utf-8")
+        for needle in ("caip-backend-staging", "### K.", STAGING_BRANCH):
+            self.assertIn(needle, doc, needle)
+
+
+if __name__ == "__main__":
+    unittest.main()
