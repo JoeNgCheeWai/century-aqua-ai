@@ -6,7 +6,7 @@ HOW IT IS STORED. One row in the ExecutiveMemory table (the record: who, what, w
 The embedding and the Pinecone client are the existing ones (app/rag/embeddings.py, app/rag/vector_db.py): nothing here opens its own connection.
 
 KEPT OUT OF THE DOCUMENT LIBRARY. The Pinecone index is shared with the literature library, and the library's search has no metadata filter. So memories
-live in their OWN namespace ("executive_memory"), and every memory also carries ``type: executive_memory`` and ``role`` in its metadata. A library search
+live in their OWN namespace (PINECONE_NAMESPACE, default "executive_memory": see vector_db.memory_namespace), and every memory also carries ``type: executive_memory`` and ``role`` in its metadata. A library search
 (read_knowledge_base, the CAO's and CMO's RAG) therefore never returns a memory, and a memory search never returns a library page.
 
 THE RULES, ALL IN CODE:
@@ -47,7 +47,7 @@ TOOL_NAMES = (SAVE_TOOL, SEARCH_TOOL)
 ROLES = ("cao", "coo", "cmo", "cto")  # the executives that are given the tools (the CEO is a person: see the module note)
 MEMORY_ROLES = ("CAO", "CTO", "COO", "CMO", "CEO")  # the values a memory's role may have
 MEMORY_TYPE = "executive_memory"  # the metadata ``type`` of every memory vector
-NAMESPACE = "executive_memory"  # the Pinecone namespace of every memory vector
+NAMESPACE = vector_db.DEFAULT_MEMORY_NAMESPACE  # the DEFAULT Pinecone namespace of memory vectors. The one in use is vector_db.memory_namespace() (env PINECONE_NAMESPACE), read per call
 MAX_TITLE, MAX_INSIGHT, MAX_CONTEXT, MAX_QUERY = 120, 1000, 1000, 500
 MIN_TITLE, MIN_INSIGHT, MIN_QUERY = 3, 10, 3
 MAX_SAVES_PER_TURN = 3
@@ -342,6 +342,11 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
         if missing_env():  # the very first check: before the input is looked at, the database is touched or a cent is spent
             message, reason = _env_failure("save")
             return SaveResult("failed", message, step="environment", reason=reason)
+        try:  # the namespace setting, before the input is looked at and BEFORE the database row is claimed: a bad setting must leave no orphan claim and cost no embedding
+            namespace = vector_db.memory_namespace()
+        except vector_db.VectorDBError as exc:
+            message, reason = _failure("save", "environment", str(exc))
+            return SaveResult("failed", message, step="environment", reason=reason)
         who = str(role or "").strip().upper()
         if who not in MEMORY_ROLES:
             return SaveResult("rejected", f"ERROR: the role must be one of {', '.join(MEMORY_ROLES)}")
@@ -375,7 +380,7 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
             step = "pinecone"  # STEP 3, Pinecone: the vector, in the memory namespace
             chunk = {"chunk_id": vid, "embedding": vector, "type": MEMORY_TYPE, "role": who, "title": title_text, "insight": insight_text,
                      "context": context_text, "memory_id": memory_id, "source_chat_id": chat_id or "", "created_at": datetime.now(timezone.utc).isoformat()}
-            await asyncio.wait_for(vector_db.upsert_chunks([chunk], namespace=NAMESPACE), TIMEOUT_SECONDS)
+            await asyncio.wait_for(vector_db.upsert_chunks([chunk], namespace=namespace), TIMEOUT_SECONDS)
         except asyncio.TimeoutError as exc:
             who_timed_out = "OpenAI" if step == "embedding" else "Pinecone"
             headline, failure = f"{who_timed_out} timed out: no answer within {TIMEOUT_SECONDS:g} seconds ({step} step). Check the network and try again.", exc
@@ -404,6 +409,11 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
         if missing_env():  # the same quick check as save: the environment first
             message, reason = _env_failure("search")
             return SearchResult(False, message=message, step="environment", reason=reason)
+        try:  # the same namespace setting as save, checked before anything is embedded or searched
+            namespace = vector_db.memory_namespace()
+        except vector_db.VectorDBError as exc:
+            message, reason = _failure("search", "environment", str(exc))
+            return SearchResult(False, message=message, step="environment", reason=reason)
         text = _clean(query)[:MAX_QUERY]
         if len(text) < MIN_QUERY:
             return SearchResult(False, message="ERROR: the query is too short")
@@ -417,7 +427,7 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
         try:
             vector = await asyncio.wait_for(embeddings.generate_embedding(text), TIMEOUT_SECONDS)  # OpenAI: the vector for the question
             step = "pinecone"  # Pinecone: the nearest memories, in the memory namespace and the role filter
-            matches = await asyncio.wait_for(vector_db.query_vectors(vector, top_k=TOP_K, namespace=NAMESPACE, metadata_filter=metadata_filter), TIMEOUT_SECONDS)
+            matches = await asyncio.wait_for(vector_db.query_vectors(vector, top_k=TOP_K, namespace=namespace, metadata_filter=metadata_filter), TIMEOUT_SECONDS)
         except asyncio.TimeoutError as exc:
             who_timed_out = "OpenAI" if step == "embedding" else "Pinecone"
             headline, failure = f"{who_timed_out} timed out: no answer within {TIMEOUT_SECONDS:g} seconds ({step} step). Check the network and try again.", exc

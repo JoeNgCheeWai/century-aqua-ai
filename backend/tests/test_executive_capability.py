@@ -987,6 +987,9 @@ class LearningLoopRealPostgresTests(WithDb):
     def setUp(self):
         super().setUp()
         self.addCleanup(lambda: _sql('DELETE FROM "ApprovedStrategies" WHERE "approvedBy" = %s', (TAG,)))
+        # Saving a strategy goes through the memory controller, which writes a memory_decision audit row about the strategy. It is not tied to this test's audit row,
+        # so _clean cannot find it. Removed by id (only rows made after this test began) and by what they are about, so nothing else is touched.
+        self.addCleanup(lambda: _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "targetType" = %s', (self.first_log_id, "memory_decision", "ApprovedStrategies")))
 
     def approved_rows(self, role):
         return _sql('SELECT "agentRole","strategySummary","auditLogId" FROM "ApprovedStrategies" WHERE "approvedBy" = %s AND "agentRole" = %s', (TAG, role))

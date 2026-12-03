@@ -104,7 +104,7 @@ def fake_world(index: FakeIndex, openai: FakeOpenAI):
     """The memory tools' world: keys set, the real embedding and Pinecone code over the fakes, and a tripwire on the real network."""
     client = SimpleNamespace(describe_index=lambda name: SimpleNamespace(dimension=DIMENSIONS), Index=lambda name: index)
     return [
-        mock.patch.dict(os.environ, {"OPENAI_API_KEY": "k", "PINECONE_API_KEY": "k", "PINECONE_INDEX": "i", "GOVERNANCE_DATABASE_URL": LOCAL_URL or ""}),
+        mock.patch.dict(os.environ, {"OPENAI_API_KEY": "k", "PINECONE_API_KEY": "k", "PINECONE_INDEX": "i", "PINECONE_NAMESPACE": "", "GOVERNANCE_DATABASE_URL": LOCAL_URL or ""}),
         mock.patch.object(embeddings, "_get_client", return_value=openai),
         mock.patch.object(vector_db, "_create_client", return_value=client),
         mock.patch.object(vector_db, "_index", None),

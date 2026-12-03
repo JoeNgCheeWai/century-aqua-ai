@@ -14,7 +14,7 @@
 | Controller | **Implemented and verified locally**: `backend/app/memory/controller.py`, 7 call sites routed through it with unchanged signatures, `ExecutiveMemory.status` added (migration `20261203100000_add_executive_memory_status`). |
 | Mode | **shadow**, set explicitly in `render.yaml` (and also the default). The controller logs what it would have decided and changes nothing. |
 | Applied where | The status migration is applied to the **local** `prisma dev` database only. The **production (Neon) database was not touched or inspected**. The code works without the column (it treats every row as active), so the migration can be applied before or after. |
-| Committed and deployed | **Committed** on the branch `feat/memory-controller` (the commit that holds the controller, its tests, the report script, the `promote_memory` tool and this document). **`MEMORY_CONTROLLER_MODE=shadow` is set explicitly in `render.yaml`.** **NOT deployed anywhere, by me.** `render.yaml` now DEFINES a staging web service, `caip-backend-staging` (section K), but nothing was created from it: it exists only as text in the file. The changes made after the commit (the held-memories endpoint, section J, and the staging definition) are **uncommitted**, so the branch Render would follow does not yet contain them. Production (`caip-backend`) has `autoDeploy: true` and no `branch:` line. Nothing was pushed. Two facts for whoever deploys: (1) the branch stands on a large amount of other uncommitted work in this working tree (the orchestrator, the kill-switch state, the donations pipeline, four migrations), which the controller **imports** and which is therefore committed together with it (see section I); (2) the status migration must be applied to the target database, although the code runs without it. **When it is deployed to staging, change this row to say so, with the date.** |
+| Committed and deployed | **Committed** on the branch `feat/memory-controller` (the commit that holds the controller, its tests, the report script, the `promote_memory` tool and this document). **`MEMORY_CONTROLLER_MODE=shadow` is set explicitly in `render.yaml`.** **NOT deployed anywhere, by me.** `render.yaml` now DEFINES a staging web service, `caip-backend-staging` (section K), but nothing was created from it: it exists only as text in the file. Production (`caip-backend`) has `autoDeploy: true` and, from the latest `render.yaml`, `branch: main`. Staging has `autoDeployTrigger: "commit"`. Nothing was pushed: **the branch exists only on this machine**, so a service created from it in the dashboard would have nothing to build until it is pushed. Two facts for whoever deploys: (1) the branch stands on a large amount of other uncommitted work in this working tree (the orchestrator, the kill-switch state, the donations pipeline, four migrations), which the controller **imports** and which is therefore committed together with it (see section I); (2) the status migration must be applied to the target database, although the code runs without it. **When it is deployed to staging, change this row to say so, with the date.** |
 | Real traffic seen | **None.** The local database holds 0 `ExecutiveMemory` rows and 0 `memory_decision` rows outside tests. Every number the report could show today would come from tests, and tests clean up after themselves. |
 | Decision pending | Whether and when to switch to `enforce`. It should rest on the report (section F), which needs real traffic first. |
 | Promote path | **Built:** the COO's `promote_memory` tool (section H). It needs `COO_AUTO_APPROVAL` on, which is `"off"` in `render.yaml`. |
@@ -112,7 +112,8 @@ backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py --days
 - `backend/tests/test_memory_decision_report.py` (32 tests): section F.
 - `backend/tests/test_promote_memory.py` (37 tests): section H.
 - `backend/tests/test_memory_held_endpoint.py` (35 tests): section J.
-- `backend/tests/test_render_yaml.py` (16 tests): section K.
+- `backend/tests/test_render_yaml.py` (20 tests): section K.
+- `backend/tests/test_memory_namespace.py` (33 tests): section L.
 - Teardown or stub changes only, no assertion changed: `test_cto_memory_conditional` (stubs the kill-state read), and cleanup of `memory_decision` rows in `test_executive_memory`, `test_learning_loop`, `test_governance_db`, `test_cao_reasoning` and `test_mission_control_api`, so a full run leaves the local row counts where they were.
 
 
@@ -176,10 +177,10 @@ Lists the executive memories the controller has put on **probation** (saved, not
 | Setting | Staging | Notes |
 |---|---|---|
 | `branch` | `feat/memory-controller` | the branch of the repo that Render builds |
-| `autoDeployTrigger` | `"off"` | **it does not redeploy on every push.** You asked for it to follow the branch; automatic deploys on that branch would be `commit`. I chose `off` because you said not to deploy anything, and a first deploy still happens when the service is created. Change one word to follow every commit |
+| `autoDeployTrigger` | `"commit"` | **every push to `feat/memory-controller` redeploys staging** (it was `off` in the first version; you asked for `commit`). Once the service exists, a push is a deploy. Production is locked to `main` and a push here does not touch it |
 | `MEMORY_CONTROLLER_MODE` | `shadow`, explicit | also explicit on production |
 | `COO_AUTO_APPROVAL` | `"off"` | on both. A test fails if either is anything else |
-| Environment variables | an exact copy of production's 36, same order | every secret is `sync: false`: the values are entered in the dashboard. A test fails if the two lists drift |
+| Environment variables | a copy of production's 37, same order, with **one deliberate difference: `PINECONE_NAMESPACE`** (`executive_memory` on production, `executive_memory_staging` on staging) | every secret is `sync: false`: the values are entered in the dashboard. A test fails if the two lists drift in anything else |
 | Build and plan | the same Dockerfile, context, health check and `plan: free` | nothing that would make it a different deployment |
 
 **Before this is created, read the five points below. Three of them contradict what was asked or are not visible in the file.**
@@ -195,14 +196,14 @@ Three ways to give staging a database (your choice; the file is identical in all
 - **(b) Production's database itself** (what you asked). Everything above applies. Never set `enforce` on staging in this arrangement.
 - **(c) A Neon read replica.** It rejects writes, which is "read-only", but the app writes on ordinary requests, so audit rows, agent state and saves would fail. Not recommended.
 
-**2. Pinecone is shared the same way.** The memory namespace (`executive_memory`) is a constant in the code, not a setting, and `PINECONE_INDEX` is a dashboard secret. Staging pointed at production's index writes into production's memory namespace. A different `PINECONE_INDEX` value on staging isolates it.
+**2. Pinecone: the namespace is now separated; the index may still be shared.** The memory namespace is now a setting (section L): staging writes to `executive_memory_staging`, production to `executive_memory`, so on a shared index their memory vectors do not mix. `PINECONE_INDEX` is still a dashboard secret, so whether the two share an index is your choice; a different index isolates them completely. Nothing separates the document **library**, which lives in the index's default namespace and is read and, by the COO's fetch queue, written by whichever service uses that index.
 
 **3. The staging service carries every production secret**: the Anthropic key (its calls are billed), `GITHUB_PAT`, every internal key. Anyone who can call staging with production's keys is calling something with production's powers. Enter different values for the secrets that do not need to match.
 
 **4. Creating it could deploy production.** What Render's Blueprint reference says (read for this change; not tested against Render):
-- A service with **no `branch:`** uses **the Blueprint's own branch** when it is in the same repo as the Blueprint file. **Production has no `branch:` line.** So if a Blueprint is linked to `feat/memory-controller`, production would also follow that branch.
+- A service with **no `branch:`** uses **the Blueprint's own branch** when it is in the same repo as the Blueprint file. **Production had no `branch:` line, so a Blueprint linked to `feat/memory-controller` would have pointed production at it too. It now has `branch: main`, so that can no longer happen through a Blueprint.**
 - Render reads `render.yaml` from the Blueprint's **linked branch**. If your Blueprint is linked to `main`, this change is invisible to it until the file reaches `main`, and **merging to `main` auto-deploys production** (`autoDeploy: true`) with the whole controller in shadow mode.
-- The repository does not say whether production was created from a Blueprint or by hand, so I cannot tell which of these applies. **Do not link a Blueprint to the feature branch without first giving production an explicit `branch: main`.** The safe way to create staging without touching production is to create the service **by hand in the dashboard** with the table's settings.
+- The repository does not say whether production was created from a Blueprint or by hand. **What `branch: main` changes:** if production is linked to a Blueprint, syncing that Blueprint sets production's branch to `main`; if production's dashboard branch is anything else today, that is a change. Check the dashboard before syncing. **Creating staging by hand in the dashboard (your plan) does not involve the Blueprint at all**, and the table's settings are what to enter. **Merging this to `main` still auto-deploys production** (`autoDeploy: true`), with the whole controller in shadow mode.
 
 **5. The free plan's hours are shared.** Render gives each workspace 750 free instance hours a month, shared by all its free web services. If they run out, Render suspends **all** free web services until the next month, **production included**. A free service that has spun down (after 15 minutes without traffic) uses no hours. Staging is on `plan: free` like production; give it a paid plan to protect production's hours.
 
@@ -211,7 +212,33 @@ Three ways to give staging a database (your choice; the file is identical in all
 - **How, and why it is not in the suite.** `jsonschema` was installed in a temporary folder only, not in the venv and not in `requirements.txt`, so no dependency was added. That check needs the network, so it is a manual step.
 - **In the suite.** `backend/tests/test_render_yaml.py` (16 tests, needs PyYAML, which PyMuPDF already brings): the two services, the branch, production not pointed at the feature branch, identical environment variables, shadow and `"off"` on both, every secret a dashboard secret with no literal value, and this section's existence.
 
-**Decisions for you before staging is created:** which database and which Pinecone index it uses (point 1 and 2, (a) recommended); whether it should deploy on every commit; whether it gets a paid plan; and how it is created, in the dashboard or by a Blueprint (point 4). Also: **the changes in this section and in section J are not committed**, so the branch staging would follow does not contain them yet.
+**Decisions that remain before staging is created:** which database it uses (point 1, a Neon branch recommended); whether it gets a paid plan (point 5); and whether it shares production's Pinecone **index** (the namespace is already separate). Settled since: it deploys on every commit, production is locked to `main`, and it will be created by hand in the dashboard. **The changes to `render.yaml` and the namespace setting described here are uncommitted until the next commit**, so the branch staging follows does not contain them yet, and **nothing has been pushed**: a staging service created now would have nothing to build until `feat/memory-controller` is pushed.
+
+### L. The Pinecone namespace is a setting: `PINECONE_NAMESPACE`
+
+Memories are stored in their own Pinecone namespace so a library search (the index's **default** namespace, no metadata filter) never returns one. The name used to be a constant in `memory_tools.py`. It is now read from the environment by `vector_db.memory_namespace()`, **per call, not at import**, so a deployment can have its own.
+
+| Value of `PINECONE_NAMESPACE` | Result |
+|---|---|
+| unset, empty or spaces | `executive_memory` (the default, and what production uses: nothing moves for production) |
+| a usable name | that name, surrounding spaces removed |
+| anything else | **`VectorDBError`: memory is switched off with a plain message. It never falls back to `executive_memory`** |
+
+**A bad value is refused, never defaulted.** A misspelt value on staging that quietly fell back to the default would write staging's memories into production's namespace on a shared index, which is the thing this setting exists to prevent. So `save` and `search` fail at the *environment* step, **before** the database row is claimed, anything is embedded, or a vector is written (tested: nothing is written). Fixing the value restores memory without a restart.
+
+**What is accepted: this rule is mine, not Pinecone's.** 1 to 64 characters from letters, digits, `_`, `-` and `.`, starting with a letter or digit. That also rules out `__default__`, which Pinecone's documentation names as the default namespace (the library's), so memory can never be pointed at it. The Pinecone pages read for this change say that namespaces are created automatically on first upsert, that `__default__` names the default one, and that serverless indexes allow 100 (Starter) to 1,000,000 (Enterprise) namespaces; **they give no naming rule**. So a name Pinecone would accept can be refused here. The pattern is deliberately narrow and can be widened.
+
+**Where it is set.** `render.yaml` sets it explicitly on both services: `executive_memory` on production, `executive_memory_staging` on staging (the one variable that differs between them; a test fails if any other differs). `backend/.env.example` documents it as optional.
+
+**What it does and does not isolate.**
+- **Isolated:** memory vectors. Staging's saves and searches use `executive_memory_staging`; production's use `executive_memory`. Two namespaces on one index never see each other (tested with a fake index that honours namespaces, and by mutation checks: each of five deliberate breakages of this code is caught).
+- **Not isolated:** (1) the **Postgres** rows: `ExecutiveMemory` in whatever database each service uses (section K, point 1). A staging service on production's database writes its memory rows there, while its vectors go to a different namespace, so **a row and its vector can end up in different places**, and the memory search never reads Postgres, so it would not notice. (2) The **document library**: the default namespace, shared by any services that share an index. (3) Everything else in the database.
+- **A fresh staging namespace starts empty.** Memories saved to production's namespace are not copied, so staging does not see them. There is no tool here to copy or delete vectors.
+- **Cleaning up:** nothing in this code can delete a vector (`vector_db.py` only upserts and queries). Deleting `executive_memory_staging` later is a manual step in Pinecone, and Pinecone says deleting a namespace is irreversible.
+
+**Not changed.** The library's calls (`upsert_chunks` and `query_vectors` with no namespace) are untouched and tested to use the default namespace whatever this is set to. The memory vectors' metadata (`type: executive_memory`) and the filter on every search are unchanged. The memory controller has no namespace of its own: it reaches Pinecone only through `memory_tools`, so it follows the setting (tested). The constant `memory_tools.NAMESPACE` remains as the **default** only.
+
+**Tests.** `backend/tests/test_memory_namespace.py` (33 tests): the reader (default, override, blank, spaces, every refusal, read at call time, no network); end to end through the real save and search over the fake index (lands in and is found in the configured namespace only; two namespaces on one index; an unwritten namespace is empty; a bad value writes nothing; no fallback; fixing it restores memory); the controller follows the setting; the library is untouched. One existing test helper (`fake_world` in `test_executive_memory.py`) now sets `PINECONE_NAMESPACE` to empty so those tests do not depend on the machine's environment; no assertion changed.
 
 ---
 

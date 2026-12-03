@@ -16,6 +16,7 @@ a direct requirement of this project).
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -29,6 +30,7 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 STAGING_BRANCH = "feat/memory-controller"
+DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE",)  # the ONLY variable allowed to differ between production and staging
 SECRETISH = re.compile(r"(_KEY|_SECRET|_TOKEN|_PIN|_PAT|DATABASE_URL)$")  # suffixes, so CAO_MAX_TOKENS (a number cap) is not mistaken for a secret
 
 
@@ -54,14 +56,16 @@ class RenderYamlTests(unittest.TestCase):
     def test_staging_follows_the_memory_controller_branch(self):
         self.assertEqual(self.staging["branch"], STAGING_BRANCH)
 
-    def test_production_was_not_pointed_at_the_feature_branch(self):
-        self.assertNotEqual(self.main.get("branch"), STAGING_BRANCH)
+    def test_production_is_locked_to_main_and_never_to_the_feature_branch(self):
+        self.assertEqual(self.main["branch"], "main")
+        self.assertNotEqual(self.main["branch"], self.staging["branch"])
         self.assertNotIn(STAGING_BRANCH, repr(self.main))
 
-    def test_production_keeps_its_own_auto_deploy_setting_and_staging_does_not_auto_deploy(self):
-        self.assertIs(self.main["autoDeploy"], True)  # unchanged from before this change
-        self.assertEqual(self.staging["autoDeployTrigger"], "off")
+    def test_production_keeps_its_own_auto_deploy_setting_and_staging_deploys_on_every_commit(self):
+        self.assertIs(self.main["autoDeploy"], True)  # unchanged: production still redeploys on a push, now only to main
+        self.assertEqual(self.staging["autoDeployTrigger"], "commit")
         self.assertNotIn("autoDeploy", self.staging)  # the deprecated field: only the new one, so the two cannot disagree
+        self.assertNotIn("autoDeployTrigger", self.main)  # the deprecated field is production's, and the two are never mixed on one service
 
     def test_staging_builds_the_same_image_the_same_way(self):
         for field in ("type", "runtime", "dockerfilePath", "dockerContext", "plan", "healthCheckPath"):
@@ -72,10 +76,34 @@ class RenderYamlTests(unittest.TestCase):
     def test_staging_has_every_environment_variable_production_has_in_the_same_order(self):
         self.assertEqual([v["key"] for v in self.staging["envVars"]], [v["key"] for v in self.main["envVars"]])
 
-    def test_each_variable_is_identical_in_value_or_in_being_a_dashboard_secret(self):
+    def test_each_variable_is_identical_except_the_one_deliberate_difference(self):
         main, staging = self.env(self.main), self.env(self.staging)
         for key, var in main.items():
+            if key in DELIBERATE_DIFFERENCES:
+                continue
             self.assertEqual(staging[key], var, key)
+        self.assertEqual({k for k in main if main[k] != staging[k]}, set(DELIBERATE_DIFFERENCES))
+
+    def test_the_pinecone_namespaces_are_set_explicitly_and_differ(self):
+        self.assertEqual(self.env(self.main)["PINECONE_NAMESPACE"], {"key": "PINECONE_NAMESPACE", "value": "executive_memory"})
+        self.assertEqual(self.env(self.staging)["PINECONE_NAMESPACE"], {"key": "PINECONE_NAMESPACE", "value": "executive_memory_staging"})
+
+    def test_staging_never_uses_the_namespace_production_uses_or_the_librarys_default(self):
+        namespace = self.env(self.staging)["PINECONE_NAMESPACE"]["value"]
+        self.assertNotEqual(namespace, self.env(self.main)["PINECONE_NAMESPACE"]["value"])
+        self.assertNotIn(namespace, ("", "__default__"))
+
+    def test_both_namespaces_are_names_the_code_accepts(self):
+        from app.rag import vector_db
+
+        for service in (self.main, self.staging):
+            with unittest.mock.patch.dict("os.environ", {"PINECONE_NAMESPACE": self.env(service)["PINECONE_NAMESPACE"]["value"]}):
+                self.assertEqual(vector_db.memory_namespace(), self.env(service)["PINECONE_NAMESPACE"]["value"], service["name"])
+
+    def test_production_namespace_is_the_codes_default_so_nothing_moves_for_production(self):
+        from app.rag import vector_db
+
+        self.assertEqual(self.env(self.main)["PINECONE_NAMESPACE"]["value"], vector_db.DEFAULT_MEMORY_NAMESPACE)
 
     def test_the_memory_controller_is_in_shadow_mode_on_both_explicitly(self):
         for service in (self.main, self.staging):
@@ -101,7 +129,8 @@ class RenderYamlTests(unittest.TestCase):
 
     def test_every_variable_the_memory_controller_and_its_endpoint_read_is_in_the_file(self):
         names = set(self.env(self.staging))
-        for needed in ("MEMORY_CONTROLLER_MODE", "COO_AUTO_APPROVAL", "GOVERNANCE_DATABASE_URL", "INTERNAL_ADMIN_KEY", "PINECONE_API_KEY", "PINECONE_INDEX", "OPENAI_API_KEY"):
+        for needed in ("MEMORY_CONTROLLER_MODE", "COO_AUTO_APPROVAL", "GOVERNANCE_DATABASE_URL", "INTERNAL_ADMIN_KEY", "PINECONE_API_KEY", "PINECONE_INDEX", "PINECONE_NAMESPACE",
+                       "OPENAI_API_KEY"):
             self.assertIn(needed, names, needed)
 
     def test_the_secret_matcher_finds_every_secret_in_the_file_and_nothing_that_is_a_plain_setting(self):
