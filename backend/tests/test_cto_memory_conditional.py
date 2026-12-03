@@ -225,7 +225,10 @@ class TheAuditLogGuardTests(unittest.TestCase):
             results = [await memory_tools.handle("cto", "search_memory", {"query": f"question {i}"}, outcome) for i in range(3)]
             return results, time.perf_counter() - started
 
+        # The kill-switch read (memory_tools.switched_off) is stubbed: this test's database URL is deliberately unreachable, and an unreadable kill state now FAILS CLOSED
+        # (proved in tests/test_memory_controller.py). Here only the audit-log latency is under test.
         with mock.patch.object(memory_tools, "search", mock.AsyncMock(return_value=found)), mock.patch.object(memory_tools, "_log_sync", lambda *a: time.sleep(0.5)), \
+                mock.patch.object(memory_tools, "switched_off", mock.AsyncMock(return_value=None)), \
                 mock.patch.object(memory_tools, "LOG_TIMEOUT_SECONDS", 0.05), self.assertLogs("app.agents.memory_tools", level="ERROR"):
             results, elapsed = run(three_calls())
         self.assertTrue(all(ok for _, ok, _, _ in results))

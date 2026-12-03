@@ -19,8 +19,36 @@ from app.governance.scoring import claims_action
 
 _REVIEW_LINE = re.compile(r"(?mi)^[ \t>*_-]*recommendation for human review\s*:.*(?:\n|$)")
 _CONFIDENCE_TAIL = re.compile(r"(?i)[ \t]*\*{0,2}\bconfidence\*{0,2}\s*:\s*\*{0,2}(\d{1,3})\s*%\*{0,2}\.?")
-_BOILERPLATE_HEADING = re.compile(r"(?i)^\s*(?:#{1,6}\s*|\*\*)\s*(assumptions?|what to check|what to look for after|things to check)\b[^\n]*$")
+_SECTIONS = r"(assumptions?|what to check|what to look for after|things to check)"
+# A section is a heading ("### Assumptions", "**What to check**") or a bare label line ("Assumptions: the file uses two-space indents.").
+_BOILERPLATE_HEADING = re.compile(rf"(?i)^\s*(?:(?:#{{1,6}}\s*|\*\*)\s*{_SECTIONS}\b[^\n]*|{_SECTIONS}\s*:[^\n]*)$")
 _ANY_HEADING = re.compile(r"^\s*#{1,6}\s+\S")
+_BULLET = re.compile(r"^\s*(?:[-*\u2022]|\d{1,2}[.)])\s+\S")
+
+
+def boilerplate_found(value: str | None) -> list[str]:
+    """
+    Names of what the CTO's RESPONSE FORMAT forbids in the CEO's chat reply, found in ``value``: "assumptions", "what_to_check", "confidence" (a rating of
+    60% or more; a lower one is kept on purpose) and "review_line". [] for none. It uses the SAME patterns as strip_boilerplate, so what the validator
+    rejects and what the stripper removes cannot drift apart. Never raises.
+    """
+    if not value or not value.strip():
+        return []
+    try:
+        found: list[str] = []
+        for line in value.split("\n"):
+            match = _BOILERPLATE_HEADING.match(line)
+            if match:
+                name = "assumptions" if (match.group(1) or match.group(2)).lower().startswith("assumption") else "what_to_check"
+                if name not in found:
+                    found.append(name)
+        if any(int(m.group(1)) >= 60 for m in _CONFIDENCE_TAIL.finditer(value)):
+            found.append("confidence")
+        if _REVIEW_LINE.search(value):
+            found.append("review_line")
+        return found
+    except Exception:
+        return []
 
 
 def strip_boilerplate(value: str | None) -> str | None:
@@ -38,13 +66,16 @@ def strip_boilerplate(value: str | None) -> str | None:
         text = _REVIEW_LINE.sub("", value)
         text = _CONFIDENCE_TAIL.sub(lambda m: m.group(0) if int(m.group(1)) < 60 else "", text)
         kept: list[str] = []
-        skipping = False
+        skipping = None  # "heading": drop everything up to the next heading. "label": drop only the bullets under a bare "Assumptions:" line.
         for line in text.split("\n"):
-            if _BOILERPLATE_HEADING.match(line):
-                skipping = True  # drop the heading and its body, up to the next heading
+            found = _BOILERPLATE_HEADING.match(line)
+            if found:
+                skipping = "label" if found.group(2) else "heading"
                 continue
-            if skipping and _ANY_HEADING.match(line):
-                skipping = False
+            if skipping == "heading" and _ANY_HEADING.match(line):
+                skipping = None
+            elif skipping == "label" and not _BULLET.match(line):
+                skipping = None
             if not skipping:
                 kept.append(line)
         cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()

@@ -1,5 +1,5 @@
 """
-The COO's AUTHORITY tools: the COO is the SOLE approver of executive tasks. COO ONLY. Four tools:
+The COO's AUTHORITY tools: the COO is the SOLE approver of executive tasks. COO ONLY. Five tools (the fifth, promote_memory, is the memory review below):
 
 review_executive_task(task_id, decision, reasoning)   decision is 'approve', 'reject' or 'escalate'. ``task_id`` is the audit entry number. Any
                                                       pending task of the CTO, CAO or CMO (never the COO's own).
@@ -11,6 +11,17 @@ notify_ceo_of_critical_decision(task_id, explanation, recommendation)   tell the
 get_all_audit_logs(agent_id, action_type, limit)      read-only: decision METADATA across all executives, never the text of a question or an answer.
 generate_audit_report(period)                         code-written findings for a day, week or month (audit_report.py): what the COO approved, what is
                                                       waiting, and anything that looks wrong (unapproved execution, an approval that breaks today's rules).
+promote_memory(signature)                             the memory review: move ONE executive memory from probation to active, so the other executives can find it.
+  ``signature`` is the memory's id ("mem-" + 32 hex characters, ExecutiveMemory.vectorId). It calls app/memory/controller.promote, which sets the status (never a
+  delete) and writes the AdminAuditLog row ``memory_status_change`` in the same transaction; this tool also writes its own row (action ``coo_memory_promotion``:
+  the signature, the memory's role, what happened; never the memory's text), including for a refusal that reached the database. Rules, all in code:
+    * COO ONLY, and only a memory whose reviewer is the COO in the controller's policy table (the CAO's, CTO's and CMO's). The COO's OWN memories are the CEO's to
+      review (it never reviews itself), and the CEO's are never held back.
+    * ONLY A MEMORY ON PROBATION. An active one is a no-op; an ARCHIVED one is refused (an archive is a soft delete someone chose: restoring it is the CEO's).
+    * THE SAME OFF SWITCH as approvals (COO_AUTO_APPROVAL), and the KILL SWITCH: a killed COO has no memory access, and an unreadable kill state refuses (fail closed).
+    * BOUNDED per answer (MAX_PROMOTIONS_PER_TURN). It works from the SIGNATURE alone and does not show the memory's text first: a reviewer that cannot read what it is
+      promoting is a weak review, so the signature should come from a person who has read it (see the design doc, "promote path").
+  The tool changes nothing about WHAT is held on probation or when: that is the controller's write gate, untouched here.
 
 THE RULES, ALL IN CODE (the COO is a model; it is never the only gate):
   * COO ONLY. Only the COO's tool list holds these names (exec_tools.SPECS), and handle() refuses any other role.
@@ -31,18 +42,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from typing import Any
 
-from app.agents import coo_escalation
+from app.agents import coo_escalation, memory_tools
 from app.agents import execution_plan as plan_rules
 from app.governance import admin_store, audit_report, ceo_notifications, db, operations_log, task_events
 from app.governance.scoring import REVIEW_THRESHOLD
+from app.memory import controller as memory_controller
 
 logger = logging.getLogger(__name__)
 
 REVIEW_TOOL, AUDIT_TOOL = "review_executive_task", "get_all_audit_logs"
 NOTIFY_TOOL, REPORT_TOOL = "notify_ceo_of_critical_decision", "generate_audit_report"
-TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL)
+PROMOTE_TOOL = "promote_memory"
+TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL, PROMOTE_TOOL)
+PROMOTE_LOG_ACTION = "coo_memory_promotion"  # this tool's own AdminAuditLog row (the status change itself is the controller's memory_status_change row)
+PROMOTE_ACTOR = "ai_coo"  # who the status change is recorded as (the same ai_<role> pattern the memory tools use)
+PROMOTE_REASON = "promoted from probation by the COO (promote_memory)"
+SIGNATURE = re.compile(r"^mem-[0-9a-f]{32}$")  # memory_tools.vector_id: "mem-" + the first 32 hex characters of a sha256
+MAX_PROMOTIONS_PER_TURN = 3
 ROLE = "coo"  # the only role that may use any of these tools
 DECISIONS = ("approve", "reject", "escalate")
 AGENTS = ("cao", "coo", "cto", "cmo")
@@ -106,6 +125,12 @@ SPECS: list[dict[str, Any]] = [
           "(a pull request with no approval, an approval nobody is recorded for, an approval of something now critical, a task waiting too long). It also says what it cannot see. "
           "Report only what it says; never add a finding it did not give.",
           {"period": {"type": "string", "enum": list(audit_report.PERIODS)}}, ["period"]),
+    _spec(PROMOTE_TOOL,
+          "Promote ONE executive memory from probation to active, so the other executives can find it. A memory is on probation when the memory controller held it back as "
+          "borderline: it is saved but not served to anyone. signature is the memory's id, 'mem-' followed by 32 hex characters; the CEO or the memory decision log gives it "
+          "to you, you cannot guess it. You can promote the CAO's, CTO's and CMO's memories only: your own are the CEO's to review, and an archived memory stays archived. "
+          "It needs the same switch as approvals. It records who promoted what, never the memory's text.",
+          {"signature": {"type": "string", "description": "The memory's id, e.g. mem-0123456789abcdef0123456789abcdef."}}, ["signature"]),
 ]
 
 
@@ -372,6 +397,68 @@ async def generate_audit_report(period: Any) -> Result:
     return text, ok, "audit_report", None
 
 
+# ------------------------------------------------------------------------------------------------ promote_memory
+def _memory_row_sync(signature: str) -> dict[str, Any] | None:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "role","title","status" FROM "ExecutiveMemory" WHERE "vectorId"=%s', (signature,))
+        rows = db.fetch_all(cur)
+    return rows[0] if rows else None
+
+
+def _promotion_note_sync(signature: str, entry: dict[str, Any]) -> None:
+    with db.transaction() as conn:
+        conn.cursor().execute(
+            'INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+            (PROMOTE_ACTOR, PROMOTE_LOG_ACTION, "ExecutiveMemory", signature[:60], db.json_param(entry)))
+
+
+async def promote_memory(signature: Any) -> Result:
+    """
+    Promote ONE executive memory from probation to active (controller.promote). NEVER RAISES. Returns (text for the model, ok, target, rows).
+    Refused, with a plain reason and nothing changed: a signature that is not a memory id, an agent that is switched off or whose kill state cannot be read, the
+    COO_AUTO_APPROVAL switch off, no such memory, a memory the COO may not review (its own, the CEO's), an archived one. An already-active memory is a no-op.
+    """
+    text = signature.strip() if isinstance(signature, str) else ""
+    target = f"memory:{text[:60]}" if text else "memory"
+    if not SIGNATURE.match(text):
+        return _fail('ERROR: signature must be a memory id: "mem-" followed by 32 lower-case hex characters (for example mem-0123456789abcdef0123456789abcdef).', target)
+    if not db.is_configured():
+        return _fail("ERROR: the database is not available, so nothing was promoted.", target)
+    off = await memory_tools.switched_off(ROLE)  # the kill switch is never shadowed or switched off: a killed COO has no memory access
+    if off:
+        return _fail(f"NOT PROMOTED: {off}", target)
+    from app.agents import operational_approval as oa
+
+    if not oa.enabled():
+        return _fail(f"NOT PROMOTED: COO approval authority is switched OFF ({oa.ENV_SWITCH} is not on), so memory {text} stays as it is. "
+                     "Tell the CEO plainly that you could not promote it.", target)
+    row = await db.run(_memory_row_sync, text)
+    if row is None:
+        return _fail(f"ERROR: there is no memory with the signature {text}. Nothing was changed.", target)
+    role, status = str(row["role"]), str(row["status"])
+    reviewer = memory_controller.POLICY["roles"].get(role, {}).get("review")
+    if reviewer != ROLE:
+        who = "the CEO" if reviewer == "ceo" else "no one: it is never held back" if reviewer == "none" else "someone else"
+        return _fail(f"NOT PROMOTED: a {role} memory is reviewed by {who}, not by you. You review the CAO's, CTO's and CMO's memories only. Nothing was changed.", target)
+    note = {"signature": text, "role": role, "previous_status": status}
+    if status == "archived":
+        await _best_effort(_promotion_note_sync, text, {**note, "outcome": "refused_archived"})
+        return _fail("NOT PROMOTED: that memory is ARCHIVED, which is a deliberate soft delete, not a hold. Restoring it is the CEO's decision. Nothing was changed.", target)
+    if status == "active":
+        return f"Memory {text} ({role}) is already active. Nothing was changed.", True, target, 0
+    if status != "probation":
+        return _fail(f"ERROR: that memory has the status {status!r}, which this tool does not promote from. Nothing was changed.", target)
+    result = await memory_controller.promote(text, PROMOTE_ACTOR, PROMOTE_REASON, by_vector_id=True)
+    if not result.get("ok"):
+        await _best_effort(_promotion_note_sync, text, {**note, "outcome": "failed", "reason": str(result.get("reason"))[:80]})
+        return _fail(f"NOT PROMOTED: the memory controller could not change it ({result.get('reason')}). Nothing was changed.", target)
+    await _best_effort(_promotion_note_sync, text, {**note, "outcome": "promoted" if result.get("changed") else "unchanged", "previous_status": result.get("previous", status)})
+    logger.warning("coo_tools: the COO promoted a %s memory (%s) from probation to active", role, text)
+    return (f"Promoted: the {role} memory {text} ('{str(row['title'])[:120]}') is now active, so the executives can find it. The change is on the audit record "
+            "(memory_status_change and coo_memory_promotion)."), True, target, 1
+
+
 # ------------------------------------------------------------------------------------------------ get_audit_logs
 def _row_text(row: dict[str, Any]) -> str:
     """One audit entry as a few lines of METADATA. Never a question or an answer."""
@@ -420,7 +507,7 @@ async def get_all_audit_logs(agent_id: Any, action_type: Any = None, limit: Any 
 
 # ------------------------------------------------------------------------------------------------ the entry point exec_tools calls
 async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> Result:
-    """Run one of the four tools for ``role``. Refuses every role but the COO. Bounded per answer. NEVER RAISES."""
+    """Run one of the five tools for ``role``. Refuses every role but the COO. Bounded per answer. NEVER RAISES."""
     if role != ROLE or name not in TOOL_NAMES:
         return _fail(f"{name} is not one of your tools")
     try:
@@ -434,6 +521,11 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> Re
                 return _fail(f"Notification limit reached ({MAX_NOTIFICATIONS_PER_TURN} per answer). Tell the CEO plainly which critical tasks you could not announce.", "task")
             outcome.ceo_notifications = getattr(outcome, "ceo_notifications", 0) + 1
             return await notify_ceo_of_critical_decision(args.get("task_id"), args.get("explanation"), args.get("recommendation"))
+        if name == PROMOTE_TOOL:
+            if getattr(outcome, "memory_promotions", 0) >= MAX_PROMOTIONS_PER_TURN:
+                return _fail(f"Promotion limit reached ({MAX_PROMOTIONS_PER_TURN} per answer). Tell the CEO which memories are still on probation.", "memory")
+            outcome.memory_promotions = getattr(outcome, "memory_promotions", 0) + 1
+            return await promote_memory(args.get("signature"))
         if getattr(outcome, "audit_queries", 0) >= MAX_AUDIT_QUERIES_PER_TURN:
             return _fail(f"Audit-read limit reached ({MAX_AUDIT_QUERIES_PER_TURN} per answer). Work with what you have already read.", "audit_log")
         outcome.audit_queries = getattr(outcome, "audit_queries", 0) + 1

@@ -34,6 +34,7 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance import operations_log, strategy_store
 from app.governance.scoring import extract_sources, score_response
+from app.memory import controller as memory_controller
 from app.prompts.chat_style import COO_CHAT_REPLY_PROMPT
 from app.prompts.exec_tools_prompt import COO_TOOLS_PROMPT
 from app.prompts.coo_prompt import COO_REASONING_PROMPT, COO_SYSTEM_PROMPT
@@ -194,7 +195,7 @@ async def get_coo_result(
 
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the COO's own past approved strategies that bear on this question (never raises)
-        system, _ = await strategy_store.with_memory(system, AGENT_ID, query)
+        system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
         # The OPERATIONS SUMMARY: when the CEO asks for it, the COO is given the system's own exact numbers (read from the audit log, never
         # estimated by a model). Only for a real conversation (memory=True): a cross-check review or the operational review itself gets none.
         system, _ = await operations_log.with_facts(system, query)

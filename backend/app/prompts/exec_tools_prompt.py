@@ -67,6 +67,7 @@ COO_TOOLS_PROMPT = ("YOUR READ-ONLY TOOLS (an exception to the 'no tools' rule a
                     "- read_operations_summary: exact counts written by code. - diagnose_operational_routing: why a task did not reach your review, or why a verdict failed.\n"
                     "- manage_fetch_queue: your knowledge queue (add, list, start, fetch, complete, process). It WRITES, and only to the queue and the knowledge base.\n"
                     "- get_all_audit_logs: every executive's past actions, errors and decisions (metadata only). - review_executive_task: approve, reject or escalate a pending CTO, CAO or CMO task. - notify_ceo_of_critical_decision and generate_audit_report (see APPROVAL AUTHORITY). A decision never merges or deploys anything.\n"
+                    "- promote_memory: release ONE CAO, CTO or CMO memory from probation (held back as borderline) so the executives can find it. You need its signature (mem- and 32 hex characters) from the CEO or the memory log: never guess one. Your own memories and archived ones are not yours to promote.\n"
                     "A plan must state costs and quantities, and must not say anything is in stock or available unless an inventory record you read shows it.\n"
                     + _RULES + "\n" + _REQUEST + "\n\n" + COO_QUEUE_PROMPT + "\n\n" + MEMORY_PROMPT)
 CMO_TOOLS_PROMPT = ("YOUR READ-ONLY FILE TOOLS (besides generate_image; they only READ)\n"

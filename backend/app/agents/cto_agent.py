@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 from anthropic import AsyncAnthropic
 
-from app.agents import cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
+from app.agents import cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import load_json_object, parse_cao_output
@@ -40,6 +40,7 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
+from app.memory import controller as memory_controller
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CTO_MEMORY_PROMPT, KNOWLEDGE_INTAKE_SHORT_PROMPT
@@ -260,7 +261,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 outcome.diagnostic = report
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not report.get("ok"), "content": diagnostics.render_report(report)})
             elif getattr(block, "name", None) in memory_tools.TOOL_NAMES:
-                text, ok, _, _ = await memory_tools.handle(AGENT_ID, block.name, args, memory_counts)
+                text, ok, _, _ = await memory_controller.handle(AGENT_ID, block.name, args, memory_counts)  # through the memory controller
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
             elif getattr(block, "name", None) == cto_tools.TOOL_NAME:
                 # The plan goes through a tool, not through the JSON of the final answer, so a cut-off final answer cannot lose it. Staged on the outcome.
@@ -292,6 +293,49 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
         response = await _logged_create(client, call="final-tools-off", messages=convo, tool_choice={"type": "none"}, **common)
     return response, outcome
+
+
+# CODE-LEVEL ENFORCEMENT OF THE RESPONSE FORMAT (cto_response_validator.py). A retry is one more model call (about 27 s at the 4000-token cap), so it is only
+# made while the request is still young: a request that has already run this long gets the first answer as it is (the stripper below still cleans the chat
+# reply), because an answer that arrives is better than a retry that pushes the whole request past the web host's timeout and loses everything.
+FORMAT_RETRY_DEADLINE_SECONDS = 60.0
+MAX_RETRY_ECHO_CHARS = 12000  # how much of the rejected answer is sent back with the retry (a cut-off answer can be 4000 tokens long)
+
+
+def _text_of(response) -> str:
+    return "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
+
+
+async def _enforce_format(client, *, model: str, system: str, messages: list[dict], response, started: float) -> tuple[object, list[str]]:
+    """
+    ENFORCE THE RESPONSE FORMAT IN CODE. If the answer the model gave breaks it (an Assumptions or What to check section, a Confidence rating of 60% or more
+    or a "Recommendation for human review:" line in the CHAT reply, a reply over 3000 characters, or an answer cut off at the token limit), the model is sent
+    back its own answer with the correction and asked once more. AT MOST ONE RETRY (cto_response_validator.MAX_RETRIES), made without tools, so it cannot
+    loop or start more reads. The retry replaces the first answer only if it is strictly better; otherwise the first stands (and the stripper in
+    get_cto_result still cleans the chat reply). Returns (the response to use, findings for the audit log). NEVER RAISES: a failed retry keeps the first answer.
+    """
+    raw = _text_of(response)
+    verdict = cto_response_validator.inspect(raw, getattr(response, "stop_reason", None))
+    if verdict.ok:
+        return response, []
+    found = ", ".join(verdict.reasons)
+    if not raw.strip():
+        return response, [f"format enforcement: the answer broke the format ({found}) but was empty, so there was nothing to retry"]
+    elapsed = time.perf_counter() - started
+    if elapsed > FORMAT_RETRY_DEADLINE_SECONDS:
+        return response, [f"format enforcement: the answer broke the format ({found}) but the request had already run {elapsed:.0f} s, so no retry was made"]
+    retry_messages = [*messages, {"role": "assistant", "content": raw.strip()[:MAX_RETRY_ECHO_CHARS]},
+                      {"role": "user", "content": cto_response_validator.retry_message(verdict)}]
+    try:
+        retried = await _logged_create(client, call="format-retry", model=model, max_tokens=CTO_MAX_TOKENS, system=system, messages=retry_messages)
+    except Exception as exc:  # the first answer is still a good answer to give; a failed retry must never cost it
+        logger.warning("CTO format retry failed (%s); keeping the first answer", type(exc).__name__)
+        return response, [f"format enforcement: the answer broke the format ({found}); the retry failed ({type(exc).__name__}), so the first answer was kept"]
+    after = cto_response_validator.inspect(_text_of(retried), getattr(retried, "stop_reason", None))
+    if cto_response_validator.better(after, verdict):
+        left = f"; still: {', '.join(after.reasons)}" if not after.ok else ""
+        return retried, [f"format enforcement: the first answer broke the format ({found}); retried once and used the retry{left}"]
+    return response, [f"format enforcement: the first answer broke the format ({found}); retried once, the retry was no better ({', '.join(after.reasons) or 'ok'}), so the first was kept"]
 
 
 async def _enforce_read_before_write(authorization_request: dict | None, read: set[str]) -> tuple[dict | None, list[str]]:
@@ -444,6 +488,7 @@ async def get_cto_result(
     authorization_request, and ``format_findings`` says why. A request that was cut off is never
     invented or completed: the human is told to ask again.
     """
+    started = time.perf_counter()  # for the format-retry deadline
     messages = []
 
     # Keep the last 20 messages, as the CAO and COO do.
@@ -455,7 +500,7 @@ async def get_cto_result(
 
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CTO's own past approved strategies that bear on this question (never raises)
-        system, _ = await strategy_store.with_memory(system, AGENT_ID, query)
+        system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CTO_MODEL)
@@ -473,9 +518,15 @@ async def get_cto_result(
             messages=messages,
         )
 
+    # RESPONSE FORMAT, enforced in code (not only asked for in the prompt): one retry if the CEO's chat reply has forbidden sections, is too long, or the
+    # answer was cut off. Only for a real answer to the CEO: a cross-check review (reader=False) answers with a bare JSON verdict and is left alone.
+    enforcement: list[str] = []
+    if reader:
+        response, enforcement = await _enforce_format(_get_client(), model=model_id, system=system, messages=messages, response=response, started=started)
+
     raw = "".join(block.text for block in response.content if block.type == "text")
     parsed = parse_cao_output(raw, chat_reply_chars=CTO_MAX_CHAT_REPLY_CHARS)
-    format_findings = list(parsed.findings)
+    format_findings = [*parsed.findings, *enforcement]
 
     # The authorization_request is read from the same JSON object, but only when the object parsed as a
     # whole. A truncated or invalid object yields no request (never a half-built one).

@@ -25,6 +25,7 @@ Nothing here edits or deletes a memory once saved, and the kill switch (Clause 1
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import logging
 import os
@@ -53,6 +54,56 @@ MAX_SAVES_PER_TURN = 3
 MAX_SEARCHES_PER_TURN = 3
 TOP_K = 3
 TIMEOUT_SECONDS = 15.0  # embedding + Pinecone, per call
+
+# ------------------------------------------------------------------------------------------------ THE KILL SWITCH and the controller's hooks
+# A switched-off agent (AgentState.killedAt) neither reads nor writes memory. This is checked in ``handle`` (the agent-facing path, used by every executive)
+# BEFORE anything else is looked at, and it is NOT part of the memory controller's shadow mode: it applies in every mode. If the kill state cannot be read the
+# answer is NO (fail closed), exactly as the Orchestrator's executor does. ``save`` and ``search`` themselves are the code-facing functions and are not gated here.
+SWITCHED_OFF = "Memory is unavailable: this agent is switched off (kill switch). Nothing was read or saved."
+KILL_UNREADABLE = "Memory is unavailable: the kill-switch state could not be read, so nothing was read or saved (fail closed)."
+KILL_TIMEOUT_SECONDS = 3.0
+
+
+async def switched_off(role: str) -> str | None:
+    """None when the agent may use memory; otherwise the plain-text reason (SWITCHED_OFF, or KILL_UNREADABLE when the state cannot be read). Never raises."""
+    from app.governance import kill_switch  # lazy: keeps this module's import light and free of cycles
+
+    try:
+        found = await asyncio.wait_for(kill_switch.killed_agents([str(role or "").lower()]), timeout=KILL_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes a timeout and KillSwitchUnavailable: a safety control that cannot be read is not assumed off
+        logger.error("memory_tools: the kill switch could not be read (%s); refusing the memory call", type(exc).__name__)
+        return KILL_UNREADABLE
+    return SWITCHED_OFF if found else None
+
+
+class Hooks:
+    """Per-call hooks the memory controller installs (see app/memory/controller.py). The defaults change nothing."""
+
+    async def on_hits(self, role: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return hits
+
+    async def on_save(self, role: str, result: Any) -> None:
+        return None
+
+
+_hooks: contextvars.ContextVar[Hooks | None] = contextvars.ContextVar("memory_tools_hooks", default=None)
+
+
+def set_hooks(hooks: Hooks | None) -> contextvars.Token:
+    return _hooks.set(hooks)
+
+
+def reset_hooks(token: contextvars.Token) -> None:
+    _hooks.reset(token)
+
+
+async def _hook_saved(role: str, result: Any) -> None:
+    hooks = _hooks.get()
+    if hooks is not None:
+        try:
+            await hooks.on_save(role, result)
+        except Exception as exc:  # a hook never changes what a save does
+            logger.error("memory_tools: a save hook failed (%s)", type(exc).__name__)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -382,7 +433,14 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
                 continue
             hits.append({"id": match.get("id", ""), "role": str(meta.get("role", "")), "title": str(meta.get("title", "")), "insight": str(meta.get("insight", "")),
                          "context": str(meta.get("context", "") or ""), "created_at": str(meta.get("created_at", "") or ""), "score": float(match.get("score", 0.0))})
-        return SearchResult(True, hits[:TOP_K])
+        kept = hits[:TOP_K]
+        hooks = _hooks.get()
+        if hooks is not None:  # the memory controller's read gate judges the notes (and, only when enforcing, drops some); it never raises into the search
+            try:
+                kept = await hooks.on_hits(wanted, kept)
+            except Exception as exc:
+                logger.error("memory_tools: a search hook failed (%s); serving the notes unchanged", type(exc).__name__)
+        return SearchResult(True, kept)
     except Exception as exc:  # the last net: whatever it was, say what it was
         message, reason = _failure("search", "internal", "Unexpected error inside the memory tool.", exc)
         return SearchResult(False, message=message, step="internal", reason=reason)
@@ -419,12 +477,16 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
     """
     if role not in ROLES or name not in TOOL_NAMES:
         return f"ERROR: {name} is not one of your tools", False, "", None
+    off = await switched_off(role)  # THE KILL SWITCH first, in every controller mode: a switched-off agent has no memory, read or write
+    if off:
+        return off, False, ("memory:save" if name == SAVE_TOOL else "memory:search"), None
     try:
         if name == SAVE_TOOL:
             if outcome.memory_saves >= MAX_SAVES_PER_TURN:
                 return f"Memory save limit reached ({MAX_SAVES_PER_TURN} per answer). Report what you have saved.", False, "memory:save", None
             outcome.memory_saves += 1
             result = await save(role.upper(), args.get("title"), args.get("insight"), args.get("context") or "")
+            await _hook_saved(role, result)
             await _log(role, {"tool": name, "ok": result.ok, "status": result.status, "vector_id": result.vector_id, **_why(result.step, result.reason)})
             return result.message, result.ok, "memory:save", 1 if result.status == "saved" else 0
         if outcome.memory_searches >= MAX_SEARCHES_PER_TURN:

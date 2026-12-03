@@ -423,6 +423,14 @@ DB_READY = _db_ready()
 
 
 def _cleanup():
+    # Rows that point at a test audit row without a foreign key (the automatic task_event / coo_oversight log and the learning loop's strategy) go FIRST,
+    # while the audit row still exists to say which ids are ours. Scoped to this test's userId only.
+    _sql('DELETE FROM "AdminAuditLog" WHERE "targetType" = %s AND "targetId" IN (SELECT CAST("id" AS text) FROM "AgentAuditLog" WHERE "userId" = %s)',
+         ("AgentAuditLog", TAG))
+    # The memory controller's decision row for an approval (action memory_decision, targetId = the audit id) points at the audit row the same way.
+    _sql('DELETE FROM "AdminAuditLog" WHERE "action" = %s AND "targetType" = %s AND "targetId" IN (SELECT CAST("id" AS text) FROM "AgentAuditLog" WHERE "userId" = %s)',
+         ("memory_decision", "ApprovedStrategies", TAG))
+    _sql('DELETE FROM "ApprovedStrategies" WHERE "auditLogId" IN (SELECT "id" FROM "AgentAuditLog" WHERE "userId" = %s)', (TAG,))
     _sql('DELETE FROM "AgentAuditLog" WHERE "userId" = %s', (TAG,))
     _sql('DELETE FROM "CouncilSessionLog" WHERE "query" LIKE %s', (TAG + "%",))
 

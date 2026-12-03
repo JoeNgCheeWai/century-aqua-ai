@@ -209,3 +209,91 @@ def snapshot_sync(agent_id: str) -> dict[str, Any] | None:
         )
         rows = db.fetch_all(cur)
         return rows[0] if rows else None
+
+
+# ---------------------------------------------------------------------------------------- Orchestrator executions
+# One AgentAuditLog row per agent the Orchestrator's LLM executor ran (or refused to run), with the facts of the run in the executionMeta
+# column. These rows are written by record_execution, NOT record_response, on purpose: a failed or blocked run is not a constitutional
+# violation and must not be counted as one, and an execution row must not push anything into the agent's AgentState conversation buffer.
+EXECUTION_STATUSES = ("success", "failed", "blocked_by_kill_switch")
+PREVIEW_CHARS = 50  # query_preview is the first 50 characters of the query
+MAX_ERROR_CHARS = 200
+
+_INSERT_EXECUTION = (
+    'INSERT INTO "AgentAuditLog" ("agentId","userId","query","response","constitutionalScore","sourcesCited","reasoningChain",'
+    '"executionMeta","humanAction","timestamp") '
+    'VALUES (%s,%s,%s,%s,%s,CAST(%s AS text[]),CAST(%s AS text[]),CAST(%s AS jsonb),CAST(%s AS "HumanAction"),%s) RETURNING id'
+)
+
+
+def execution_meta(
+    *,
+    orchestration_id: str | None,
+    status: str,
+    input_tokens: int,
+    output_tokens: int,
+    cost_usd: float,
+    attempts: int,
+    error: str | None,
+    user_tier: str,
+    query_preview: str,
+    model: str | None = None,
+    attempt_log: list[dict[str, Any]] | None = None,
+    thinking_tokens: int = 0,
+) -> dict[str, Any]:
+    """
+    The executionMeta object. ``attempts`` is the number of API calls made; ``error`` is a short code, never raw provider text.
+
+    ``thinking_tokens`` is the part of ``output_tokens`` the model spent on hidden thinking (usage.output_tokens_details.thinking_tokens), summed
+    over every attempt. It is recorded because thinking counts against max_tokens: a model that thinks can use up a whole cap before it writes
+    one visible word, and without this number that looks like "the answer was too long".
+    """
+    if status not in EXECUTION_STATUSES:
+        raise ValueError(f"execution status must be one of {EXECUTION_STATUSES}")
+    return {
+        "orchestration_id": orchestration_id,
+        "status": status,
+        "input_tokens": int(input_tokens),
+        "output_tokens": int(output_tokens),
+        "thinking_tokens": int(thinking_tokens or 0),
+        "cost_usd": round(float(cost_usd), 6),
+        "attempts": int(attempts),
+        "error": None if error is None else str(error)[:MAX_ERROR_CHARS],
+        "user_tier": user_tier,
+        "query_preview": (query_preview or "")[:PREVIEW_CHARS],
+        "model": model,
+        "attempt_log": list(attempt_log or []),
+    }
+
+
+def _record_execution_sync(agent_id: str, user_id: str, query: str, response: str, score: int, meta: dict[str, Any], now: datetime) -> int:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            _INSERT_EXECUTION,
+            (agent_id, user_id, _clip(query), _clip(response), score, db.text_array_param([]), db.text_array_param([]),
+             db.json_param(meta), "Pending", db.naive_utc(now)),
+        )
+        return int(db.fetch_all(cur)[0]["id"])
+
+
+async def record_execution(
+    agent_id: str, user_id: str, query: str, response: str, meta: dict[str, Any], now: datetime | None = None
+) -> int | None:
+    """
+    Record one executor run. Returns the audit id, or None when the database is unavailable. NEVER RAISES: auditing is non-blocking, so a
+    database problem is logged and the execution carries on (the caller is told whether the row was saved by the None).
+
+    The constitutional score is the usual surface check for an answer that was produced ("success"). A failed or blocked run produced no
+    answer to score, so it is stored as 0: that is an honest "nothing to score", and it makes those rows show up in the review list.
+    """
+    if not db.is_configured():
+        logger.warning("audit: governance database not configured; the %s execution was not recorded", agent_id)
+        return None
+    try:
+        score = score_response(response).score if meta.get("status") == "success" else 0
+        return await db.run(_record_execution_sync, agent_id, user_id or "unknown", query, response, score, meta, now or datetime.now(timezone.utc))
+    except Exception as exc:
+        logger.error("audit: could not record the %s execution (%s)", agent_id, type(exc).__name__)
+        return None
+

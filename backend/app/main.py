@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.gatekeeper import is_aquaculture_related
 from app.agents.dr_aqua import get_aquaculture_answer
+from app.api.admin.agents.kill import router as admin_kill_router
 from app.api.admin.agents.reset import router as reset_router
 from app.api.audit_logs import router as audit_logs_router
 from app.api.authorization import router as authorization_router
@@ -33,7 +34,9 @@ from app.api.council_sessions import router as council_sessions_router
 from app.api.cross_check import router as cross_check_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
+from app.api.donations import router as donations_router
 from app.api.operations import router as operations_router
+from app.api.orchestrate import router as orchestrate_router
 
 app = FastAPI(title="Century Aquaculture Intelligence Platform (CAIP)")
 
@@ -62,9 +65,15 @@ app.include_router(coo_decisions_router)
 app.include_router(operations_router)
 app.include_router(cross_check_router)
 app.include_router(reset_router)
+# The kill switch's on/off STATE (POST /api/admin/agents/{agent}/kill and /restore): its own INTERNAL_ADMIN_KEY; 503 until it is set.
+app.include_router(admin_kill_router, prefix="/api/admin")
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)
+# Negative Design Space data donations (POST /api/donations/negative) have their OWN INTERNAL_DONATIONS_KEY; it answers 503 until set.
+app.include_router(donations_router)
+# The Orchestrator's LLM execution (POST /api/orchestrate/execute) has its OWN INTERNAL_ORCHESTRATION_KEY; it answers 503 until set.
+app.include_router(orchestrate_router)
 
 # Comma-separated list of allowed frontend origins (no trailing slashes).
 # Defaults keep local development working.

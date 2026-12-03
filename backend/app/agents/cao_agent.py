@@ -19,6 +19,7 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
+from app.memory import controller as memory_controller
 from app.prompts.cao_prompt import CAO_REASONING_PROMPT, CAO_SYSTEM_PROMPT
 from app.prompts.chat_style import CAO_CHAT_REPLY_PROMPT
 from app.prompts.exec_tools_prompt import CAO_TOOLS_PROMPT
@@ -190,7 +191,7 @@ async def get_cao_result(
 
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
-        system, _ = await strategy_store.with_memory(system, AGENT_ID, query)
+        system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CAO_MODEL)

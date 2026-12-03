@@ -94,14 +94,17 @@ class WithDb(unittest.TestCase):
         for patcher in patched_world(self.store, search):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.first_log_id = _sql('SELECT COALESCE(MAX("id"),0) AS m FROM "AdminAuditLog"')[0]["m"]  # audit rows made by THIS test are the ones after it
         self._clean()
         self.addCleanup(self._clean)
 
-    @staticmethod
-    def _clean():
+    def _clean(self):
         _sql('DELETE FROM "IngestedSource" WHERE "url" LIKE %s', (f"%{TAG}%",))
         _sql('DELETE FROM "FetchRequest" WHERE "query" LIKE %s', (f"{TAG}%",))
         _sql('DELETE FROM "AdminAuditLog" WHERE "action" = %s AND "details"->>\'note\' LIKE %s', ("executive_queue", f"%{TAG}%"))
+        # Every queue action (a "list", a "process", ...) writes an ``executive_queue`` row with an empty note, so the tag above never matches it. Only the
+        # ai_coo rows written after this test started are ours to remove.
+        _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "actorId" = %s', (self.first_log_id, "executive_queue", "ai_coo"))
 
     def add(self, requester="CAO", topic="nitrite", priority="MED"):
         status, request_id = fetch_queue.create_request(requester, f"{TAG} {topic}", priority)

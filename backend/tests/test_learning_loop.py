@@ -79,8 +79,14 @@ class LoopBase(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         self.client = TestClient(app)
         self.headers = {"X-Internal-Council-Key": COUNCIL_KEY, "X-Admin-Id": TAG}
+        self.first_log_id = _sql('SELECT COALESCE(MAX("id"),0) AS m FROM "AdminAuditLog"')[0]["m"]  # rows made by THIS test are the ones after it
         self._wipe()
         self.addCleanup(self._wipe)
+        self.addCleanup(self._wipe_decisions)
+
+    def _wipe_decisions(self):
+        # The memory controller's shadow-mode decision rows (app/memory/controller.py), written by the four AI actors while this test ran.
+        _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "actorId" IN (%s,%s,%s,%s)', (self.first_log_id, "memory_decision", "ai_cao", "ai_coo", "ai_cto", "ai_cmo"))
 
     @staticmethod
     def _wipe():

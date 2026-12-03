@@ -29,6 +29,7 @@ from typing import Any
 from app.agents import execution_plan as plan_rules
 from app.agents import coo_tools, cto_tools, knowledge_queue, memory_tools
 from app.governance import admin_store, db, farm_records, operations_log
+from app.memory import controller as memory_controller
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class ExecOutcome:
     coo_decisions: int = 0
     ceo_notifications: int = 0
     audit_queries: int = 0
+    memory_promotions: int = 0  # promote_memory (coo_tools.py): how many memories the COO promoted from probation this answer, so code can bound it
     # submit_plan_for_approval (cto_tools.py) for the CAO and the CMO: the validated request it STAGED. The agent stores it with the answer, because the
     # audit row it belongs to does not exist until the answer is recorded.
     plan_request: dict[str, Any] | None = None
@@ -297,7 +299,7 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             outcome.diagnostic = report
             return _result(block, exec_diagnostics.render_report(report), not report.get("ok"))
         if name in memory_tools.TOOL_NAMES and name in tool_names(role):
-            text, ok, target, rows = await memory_tools.handle(role, name, args, outcome)  # logged by memory_tools; NOT a "read": it must not use the read budget
+            text, ok, target, rows = await memory_controller.handle(role, name, args, outcome)  # gated and logged by the memory controller, then memory_tools; NOT a "read": it must not use the read budget
             return _result(block, text, not ok)
         if name == cto_tools.TOOL_NAME:  # a plan for the COO (CAO and CMO; the CTO has its own router). Staged on the outcome; nothing is written here.
             if name not in tool_names(role):

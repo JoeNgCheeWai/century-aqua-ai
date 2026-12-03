@@ -146,6 +146,8 @@ class WithDb(WithFakes):
     def _clean(self):
         _sql('DELETE FROM "ExecutiveMemory" WHERE "title" LIKE %s', (f"{TAG}%",))
         _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s', (self.first_log_id, "executive_memory"))
+        # The memory controller's shadow-mode decision rows (app/memory/controller.py), written by the four AI actors while this test ran.
+        _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "actorId" IN (%s,%s,%s,%s)', (self.first_log_id, "memory_decision", "ai_cao", "ai_coo", "ai_cto", "ai_cmo"))
 
     def audit_rows(self):
         return _sql('SELECT "actorId","action","targetType","targetId","details" FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s ORDER BY "id"',
