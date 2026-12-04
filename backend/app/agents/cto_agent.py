@@ -216,6 +216,10 @@ class ToolOutcome:
     # not exist until the answer is recorded. It survives a final answer that is cut off, which is the point of submitting it through a tool.
     plan_request: dict | None = None
     plan_attempts: int = 0
+    # EPISTEMIC MEMORY (app/memory/controller.py): the citation handles issued for this answer and the ones already counted as cited. The controller writes them; the dict
+    # is SHARED with the memory counters the tool loop passes to the controller (see _create_with_reader), so the answer's text can be scanned against it afterwards.
+    memory_handles: dict = field(default_factory=dict)
+    cited_handles: set = field(default_factory=set)
 
 
 async def _create_with_reader(client, *, model: str, system: str, messages: list[dict]):
@@ -237,6 +241,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
     convo = list(messages)
     outcome = ToolOutcome()
+    memory_counts.memory_handles = outcome.memory_handles  # one dict: what the controller issues while the loop runs is what the answer is scanned against
     read = outcome.read
     made = 0
     diagnosed = 0
@@ -630,6 +635,7 @@ async def get_cto_result(
 
     labels = _source_labels(sources)
     cited = extract_sources(model_text, labels)
+    await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None
     if audit:

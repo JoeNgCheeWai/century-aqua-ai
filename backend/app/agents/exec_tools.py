@@ -69,6 +69,11 @@ class ExecOutcome:
     # The executives' episodic memory (memory_tools.py): how many saves and searches this answer made, so code can bound them.
     memory_saves: int = 0
     memory_searches: int = 0
+    # EPISTEMIC MEMORY (app/memory/controller.py): the citation handles issued for THIS answer ({"M1": {memory_id, vector_id, ...}}), the ones already counted as cited, and
+    # the id code gives the answer (what a memory saved during it records as sourceChatId). All written by code, never by the model.
+    memory_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cited_handles: set[str] = field(default_factory=set)
+    answer_id: str = ""
     # The COO's approval authority (coo_tools.py): how many task decisions, CEO notifications and audit reads or reports this answer made, so code can bound them.
     coo_decisions: int = 0
     ceo_notifications: int = 0

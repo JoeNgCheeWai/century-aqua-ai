@@ -130,7 +130,7 @@ class EndToEndBase(unittest.TestCase):
         memory_tools._reset_log_breaker()
         self.addCleanup(memory_tools._reset_log_breaker)
 
-    def _claim(self, memory_id, vid, role, title, insight, context, chat):
+    def _claim(self, memory_id, vid, role, title, insight, context, chat, source_type=None, source_id=None):  # the two optional arguments are epistemic memory's
         if vid in self.claimed:
             return False
         self.claimed[vid] = role

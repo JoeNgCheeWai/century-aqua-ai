@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import time
@@ -51,6 +52,7 @@ from typing import Any
 
 from app.agents import memory_tools, registry
 from app.governance import db, strategy_store
+from app.memory import handles
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +87,27 @@ POLICY: dict[str, Any] = {
     # CONSOLIDATION: probation memories of one role whose title+insight word sets overlap (Jaccard) by at least min_jaccard are one cluster (a chain counts);
     # a cluster of at least min_cluster is merged into one active memory. At most max_clusters per run (each merge embeds and stores one new memory, so it costs a call).
     "consolidate": {"min_jaccard": 0.50, "min_cluster": 2, "max_clusters": 5},
+    # EPISTEMIC MEMORY (confidence(), below): how far to trust a note. confidence = source weight x recency x verification x usage, held between 0.0 and cap.
+    # recency halves every half_life_days of the source type (counted from the later of the note's creation and its last verification) and never falls below recency_floor.
+    # usage moves with the human calibration counter and is clamped, so approvals nudge confidence and can never dominate it. A source type that is missing or
+    # unknown counts as default_source. bands are on the 0-100 figure. PROVISIONAL, like every number here: shadow data should set them.
+    "epistemic": {
+        "sources": {
+            "peer_reviewed": {"weight": 0.95, "half_life_days": 1080},
+            "industry_report": {"weight": 0.75, "half_life_days": 540},
+            "document": {"weight": 0.65, "half_life_days": 360},
+            "blog": {"weight": 0.40, "half_life_days": 180},
+            "system_observation": {"weight": 0.80, "half_life_days": 120},
+            "user_interaction": {"weight": 0.60, "half_life_days": 90},
+            "external_api": {"weight": 0.50, "half_life_days": 180},
+        },
+        "default_source": "user_interaction",
+        "recency_floor": 0.30,
+        "verification": {"unverified": 0.8, "verified": 1.0, "disputed": 0.4},
+        "usage": {"per_point": 0.03, "min": 0.7, "max": 1.3},
+        "cap": 0.99,
+        "bands": {"high": 75, "medium": 50},
+    },
     # Who may write, and who reviews what lands on probation. The COO's own memories go to the CEO (the COO never reviews itself, as elsewhere).
     # The CEO is a person: no salience floor, never held back.
     "roles": {
@@ -325,10 +348,139 @@ def judge_hit(hit: dict[str, Any], statuses: dict[str, str] | None, now: datetim
     return reasons
 
 
+# ------------------------------------------------------------------------------------------------ EPISTEMIC MEMORY: how far to trust a note
+# confidence = source weight x recency x verification x usage, held between 0.0 and POLICY["epistemic"]["cap"] (0.99: nothing a model remembers is certain).
+#   source weight   how reliable that KIND of source is (peer reviewed beats a chat remark).
+#   recency         0.5 ** (age / half-life of the source type), never below the floor. Age counts from the later of the note's creation and its last verification by a
+#                   person. Computed when a note is READ, never stored: nothing runs on a timer here, so a stored figure would go stale. An unknown date gets the floor.
+#   verification    ExecutiveMemory.reliability: unverified 0.8, verified 1.0, disputed 0.4. This is NOT the lifecycle (status: active / probation / archived).
+#   usage           1 + 0.03 x calibrationScore, clamped to 0.7..1.3: how often a person agreed with strategies this note bore on. A nudge, never the main term.
+# A source type that is missing or unknown counts as POLICY["epistemic"]["default_source"] (user_interaction): never trusted more than a chat remark.
+def _naive_utc(value: Any) -> datetime | None:
+    """A datetime or ISO string as a naive-UTC datetime (how Prisma's TIMESTAMP(3) columns come back), or None if it cannot be read."""
+    if isinstance(value, datetime):
+        when = value
+    else:
+        try:
+            when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    return when.astimezone(timezone.utc).replace(tzinfo=None) if when.tzinfo else when
+
+
+def source_rules(source_type: Any) -> dict[str, float]:
+    """{weight, half_life_days} for a source type; an unknown or missing one gets the default source's."""
+    cfg = POLICY["epistemic"]
+    return cfg["sources"].get(str(source_type or ""), cfg["sources"][cfg["default_source"]])
+
+
+def recency(source_type: Any, created_at: Any, last_verified_at: Any = None, now: Any = None) -> float:
+    """The recency factor, floor..1.0: halves every half-life of the source type, counted from the later of created_at and last_verified_at."""
+    floor = POLICY["epistemic"]["recency_floor"]
+    dates = [d for d in (_naive_utc(created_at), _naive_utc(last_verified_at)) if d is not None]
+    if not dates:
+        return floor  # an age nobody can read is not rewarded
+    present = _naive_utc(now) if now is not None else datetime.now(timezone.utc).replace(tzinfo=None)
+    age_days = max(0.0, (present - max(dates)).total_seconds() / 86400.0) if present is not None else 0.0
+    return max(floor, 0.5 ** (age_days / source_rules(source_type)["half_life_days"]))
+
+
+def usage_factor(calibration_score: Any) -> float:
+    """The usage factor: 1 + per_point x calibrationScore, clamped to the configured min..max (0.7..1.3). A missing or unreadable score counts as 0."""
+    cfg = POLICY["epistemic"]["usage"]
+    try:
+        score = int(calibration_score or 0)
+    except (TypeError, ValueError):
+        score = 0
+    return max(cfg["min"], min(cfg["max"], 1 + cfg["per_point"] * score))
+
+
+def confidence(row: dict[str, Any], now: Any = None) -> float:
+    """
+    How far to trust ONE memory, 0.0 to the cap (0.99). PURE: no database, no model. ``row`` is an ExecutiveMemory row (or any dict with the same keys: sourceType, reliability,
+    createdAt, lastVerifiedAt, calibrationScore); a missing key takes its default (user_interaction, unverified, no calibration). It says how far to TRUST the note, not that it is true.
+    """
+    cfg = POLICY["epistemic"]
+    verification = cfg["verification"].get(str(row.get("reliability") or "unverified"), cfg["verification"]["unverified"])
+    value = (source_rules(row.get("sourceType"))["weight"] * recency(row.get("sourceType"), row.get("createdAt"), row.get("lastVerifiedAt"), now)
+             * verification * usage_factor(row.get("calibrationScore")))
+    return round(max(0.0, min(cfg["cap"], value)), 4)
+
+
+def confidence_pct(value: float | None) -> int | None:
+    """The whole-number 0-100 figure shown to people and models (half rounds up), or None when there is no confidence. The bands are cut from THIS number."""
+    return None if value is None else int(math.floor(value * 100 + 0.5))
+
+
+def confidence_band(pct: int | None) -> str:
+    """High, Medium or Low from the whole-number figure (POLICY bands: High at 75 and above, Medium at 50 and above); 'unknown' when there is none."""
+    if pct is None:
+        return "unknown"
+    bands = POLICY["epistemic"]["bands"]
+    return "High" if pct >= bands["high"] else "Medium" if pct >= bands["medium"] else "Low"
+
+
+# What a search reads about the notes it found. The first form needs the add_epistemic_memory_fields migration; without it (Postgres 42703) the second form reads what always
+# existed and the missing fields take their defaults, so a search never fails on a missing migration. Recall and citation counts are written by their own statements below.
+_EPISTEMIC_COLUMNS = '"id","vectorId","createdAt","calibrationScore","sourceType","reliability","lastVerifiedAt","recallCount","citationCount"'
+
+
+def _epistemic_sync(vector_ids: list[str]) -> dict[str, dict[str, Any]]:
+    marks = ",".join(["%s"] * len(vector_ids))
+    try:
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(f'SELECT {_EPISTEMIC_COLUMNS} FROM "ExecutiveMemory" WHERE "vectorId" IN ({marks})', tuple(vector_ids))
+            return {r["vectorId"]: r for r in db.fetch_all(cur)}
+    except Exception as exc:
+        if not _undefined_column(exc):
+            raise
+    try:
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute(f'SELECT "id","vectorId","createdAt","calibrationScore" FROM "ExecutiveMemory" WHERE "vectorId" IN ({marks})', tuple(vector_ids))
+            return {r["vectorId"]: r for r in db.fetch_all(cur)}
+    except Exception as exc:
+        if not _undefined_column(exc):
+            raise
+    with db.transaction() as conn:  # not even calibrationScore exists yet
+        cur = conn.cursor()
+        cur.execute(f'SELECT "id","vectorId","createdAt" FROM "ExecutiveMemory" WHERE "vectorId" IN ({marks})', tuple(vector_ids))
+        return {r["vectorId"]: r for r in db.fetch_all(cur)}
+
+
+def _recall_sync(vector_ids: list[str]) -> None:
+    marks = ",".join(["%s"] * len(vector_ids))
+    with db.transaction() as conn:
+        conn.cursor().execute(f'UPDATE "ExecutiveMemory" SET "recallCount" = "recallCount" + 1 WHERE "vectorId" IN ({marks})', tuple(vector_ids))
+
+
+def _citation_sync(memory_ids: list[str]) -> None:
+    marks = ",".join(["%s"] * len(memory_ids))
+    with db.transaction() as conn:
+        conn.cursor().execute(f'UPDATE "ExecutiveMemory" SET "citationCount" = "citationCount" + 1 WHERE "id" IN ({marks})', tuple(memory_ids))
+
+
+def _handle_map(outcome: Any) -> dict[str, dict[str, Any]]:
+    """The citation handles issued during ONE answer ({"M1": {memory_id, vector_id, ...}}), kept on the answer's outcome object. Code writes it; the model never does."""
+    current = getattr(outcome, "memory_handles", None)
+    if isinstance(current, dict):
+        return current
+    fresh: dict[str, dict[str, Any]] = {}
+    try:
+        setattr(outcome, "memory_handles", fresh)
+    except Exception:  # an outcome that cannot hold it: the handles still work for this call, they are just not remembered for the end of the answer
+        pass
+    return fresh
+
+
 class _Hooks(memory_tools.Hooks):
     """The hooks the controller installs on memory_tools for ONE call (a ContextVar, so another task never sees them). They record; only enforce drops notes."""
 
-    def __init__(self, enforce: bool):
+    def __init__(self, enforce: bool, outcome: Any = None):
+        self.outcome = outcome
+        self.confidences: list[int | None] = []  # the whole-number confidence of each note served (None when it has no Postgres row)
+        self.epistemic_known = True
         self.enforce = enforce
         self.hit_reasons: list[list[str]] = []
         self.scores: list[float] = []
@@ -337,14 +489,45 @@ class _Hooks(memory_tools.Hooks):
         self.save_status = ""
         self.save_vector_id = ""
 
+    def _annotate(self, hit: dict[str, Any], notes: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """A served note with its citation handle (M1, M2, ...: one per memory per answer, so a second search continues the numbering) and its confidence."""
+        out = dict(hit)
+        vector_id = str(hit.get("id", ""))
+        issued = _handle_map(self.outcome)
+        handle = next((h for h, entry in issued.items() if entry.get("vector_id") == vector_id), None) or handles.handle_for(len(issued) + 1)
+        row = notes.get(vector_id)
+        value = confidence(row) if row is not None else None  # no Postgres row (an orphan vector) or no database: nothing to weigh, so no number, never an invented one
+        pct = confidence_pct(value)
+        source = str(row.get("sourceType") or memory_tools.DEFAULT_SOURCE_TYPE) if row is not None else None
+        out.update(handle=handle, signature=vector_id, memory_id=row.get("id") if row is not None else None, confidence=value, confidence_pct=pct,
+                   confidence_band=confidence_band(pct), source_type=source)
+        issued[handle] = {"memory_id": out["memory_id"], "vector_id": vector_id, "confidence_pct": pct, "source_type": source}
+        self.confidences.append(pct)
+        return out
+
     async def on_hits(self, role: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
         statuses: dict[str, str] | None = None
+        notes: dict[str, dict[str, Any]] = {}
         if hits and db.is_configured():
-            try:
-                statuses = await asyncio.wait_for(db.run(_statuses_sync, [str(h.get("id", "")) for h in hits]), timeout=3.0)
-            except Exception as exc:
-                self.status_known = False
-                logger.warning("memory controller: could not read the notes' statuses (%s); judging without that check", type(exc).__name__)
+            ids = [str(h.get("id", "")) for h in hits]
+
+            async def read_statuses() -> dict[str, str] | None:
+                try:
+                    return await asyncio.wait_for(db.run(_statuses_sync, ids), timeout=3.0)
+                except Exception as exc:
+                    self.status_known = False
+                    logger.warning("memory controller: could not read the notes' statuses (%s); judging without that check", type(exc).__name__)
+                    return None
+
+            async def read_notes() -> dict[str, dict[str, Any]]:
+                try:
+                    return await asyncio.wait_for(db.run(_epistemic_sync, ids), timeout=3.0)
+                except Exception as exc:
+                    self.epistemic_known = False
+                    logger.warning("memory controller: could not read the notes' source and verification (%s); no confidence will be shown", type(exc).__name__)
+                    return {}
+
+            statuses, notes = await asyncio.gather(read_statuses(), read_notes())  # two short reads at once: the answer waits for the slower one, not both
         kept = []
         for hit in hits:
             reasons = judge_hit(hit, statuses)
@@ -353,7 +536,14 @@ class _Hooks(memory_tools.Hooks):
             if reasons and self.enforce:
                 self.dropped += 1
                 continue
-            kept.append(hit)
+            kept.append(self._annotate(hit, notes))
+        # RECALL: every note actually served counts once. Best effort, and only where the column exists (a row read back without it has no recallCount).
+        counted = [h["id"] for h in kept if (notes.get(str(h.get("id", ""))) or {}).get("recallCount") is not None]
+        if counted:
+            try:
+                await asyncio.wait_for(db.run(_recall_sync, counted), timeout=3.0)
+            except Exception as exc:
+                logger.warning("memory controller: could not count the recall (%s); the answer is unaffected", type(exc).__name__)
         return kept
 
     async def on_save(self, role: str, result: Any) -> None:
@@ -508,7 +698,7 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
         entry["blocked"] = True
         await _log(role, "executive_memory", "", entry)
         return gate_message, False, target, None
-    hooks = _Hooks(enforce)
+    hooks = _Hooks(enforce, outcome)
     token = memory_tools.set_hooks(hooks)
     try:
         result = await memory_tools.handle(role, name, args, outcome)
@@ -522,8 +712,48 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
             entry["held_on_probation"] = bool(held.get("ok"))
     else:
         entry.update(hits=len(hooks.scores), scores=hooks.scores, would_drop=sum(1 for r in hooks.hit_reasons if r), dropped=hooks.dropped,
-                     hit_drops=[r for r in hooks.hit_reasons if r], status_known=hooks.status_known)
+                     hit_drops=[r for r in hooks.hit_reasons if r], status_known=hooks.status_known, confidences=hooks.confidences,
+                     epistemic_known=hooks.epistemic_known)
     await _log(role, "executive_memory", hooks.save_vector_id if saving else "", entry)
+    return result
+
+
+# ------------------------------------------------------------------------------------------------ epistemic memory: citations, counted after the answer
+async def record_citations(outcome: Any, text: Any, role: str = "") -> dict[str, Any]:
+    """
+    Count the memory notes an ANSWER cited. Called by each executive once its answer text exists. NEVER RAISES and never blocks the answer.
+
+    A note counts only if (1) its handle ([M1], [M2], ...) was issued by code during THIS answer (the outcome's handle map), so a model cannot cite a note it was not given or invent
+    a handle; (2) the text really contains that handle; and (3) it was not already counted for this answer (calling this twice counts once). Each such note's citationCount
+    goes up by one. "Cited" means the answer referenced it, not that it proved right or decided anything. Returns {"cited": [handles], "counted": notes updated}.
+    """
+    result: dict[str, Any] = {"cited": [], "counted": 0}
+    try:
+        issued = getattr(outcome, "memory_handles", None)
+        if not isinstance(issued, dict) or not issued:
+            return result
+        already = getattr(outcome, "cited_handles", None)
+        if not isinstance(already, set):
+            already = set()
+            try:
+                setattr(outcome, "cited_handles", already)
+            except Exception:
+                pass
+        wanted = [h for h in handles.find_handles(text) if h in issued and h not in already]
+        if not wanted:
+            return result
+        result["cited"] = wanted
+        ids = [str(issued[h]["memory_id"]) for h in wanted if issued[h].get("memory_id")]
+        if ids and db.is_configured():
+            try:
+                await asyncio.wait_for(db.run(_citation_sync, ids), timeout=3.0)
+                result["counted"] = len(ids)
+            except Exception as exc:
+                logger.warning("memory controller: could not count the citations (%s); the answer is unaffected", "missing column" if _undefined_column(exc) else type(exc).__name__)
+        already.update(wanted)
+        await _log(role or "unknown", "executive_memory", "", {"mode": mode(), "op": "cite", "store": "executive_memory", "decision": "cited", "reasons": wanted}, persist=False)
+    except Exception as exc:  # counting citations must never cost an answer
+        logger.error("memory controller: could not record the citations (%s)", type(exc).__name__)
     return result
 
 

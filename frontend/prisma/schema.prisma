@@ -10,6 +10,7 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+  url      = env("DATABASE_URL")
 }
 
 // Subscription tier. Free users get the small limit; pro/research/enterprise
@@ -422,6 +423,20 @@ model ExecutiveMemory {
   // CALIBRATION (backend/app/memory/controller.py, calibrate): a plain counter. +1 each time a strategy this memory plainly bears on is APPROVED by a person, -1 each time
   // one is REJECTED, kept between -10 and 10. It records how often a human agreed and nothing else: no read or write gate uses it yet. Default 0, so every existing row is 0.
   calibrationScore Int   @default(0)
+  // EPISTEMIC MEMORY (backend/docs/epistemic_memory_design.md; scored by backend/app/memory/controller.py, confidence()). Where a memory came from and how far to trust it.
+  // None of these is the lifecycle: that stays in status above. Every column has a default or is nullable, so every existing row stays valid.
+  // sourceType: peer_reviewed | industry_report | document | blog | user_interaction | system_observation | external_api. A plain string checked in code, like role.
+  //   The model path (save_memory) always writes user_interaction from code; a model can never pick its own source type. Rows that existed before this column get the default.
+  sourceType     String    @default("document")
+  // What it came from (a library document key, a chat or answer id, an audit row id). Optional.
+  sourceId       String?
+  // The epistemic state, NOT the lifecycle: unverified | verified | disputed. Only a person sets verified or disputed.
+  reliability    String    @default("unverified")
+  // When a person last re-checked it. Recency counts from the later of this and createdAt.
+  lastVerifiedAt DateTime?
+  // How many times a search served it to an agent, and how many times an agent's answer cited it by its [M#] handle.
+  recallCount    Int       @default(0)
+  citationCount  Int       @default(0)
   createdAt    DateTime @default(now())
 
   @@index([role, status])

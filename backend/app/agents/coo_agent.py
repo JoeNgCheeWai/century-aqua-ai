@@ -279,6 +279,7 @@ async def get_coo_result(
 
     labels = _source_labels(sources)
     cited = extract_sources(model_text, labels)
+    await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None
     if audit:
