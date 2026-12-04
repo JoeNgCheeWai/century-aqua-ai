@@ -15,11 +15,15 @@ documented in PROJECT_CONTEXT.md, and the reason the key must stay server-side.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
 import secrets
 
 from fastapi import HTTPException
+
+logger = logging.getLogger(__name__)
 
 KEY_ENV = "INTERNAL_CAO_KEY"
 CAO_KEY_HEADER = "X-Internal-CAO-Key"
@@ -96,6 +100,31 @@ def require_orchestration_key(provided: str | None) -> None:
 def require_admin_key(provided: str | None) -> None:
     """The kill-switch admin endpoints' gate: INTERNAL_ADMIN_KEY in X-Internal-Admin-Key. Fails closed (503) if unset."""
     require_internal_key(provided, ADMIN_KEY_ENV, ADMIN_KEY_HEADER)
+
+
+KILL_CHECK_TIMEOUT_SECONDS = 8.0  # same bound as the Orchestrator's executor; past this the check fails CLOSED
+
+
+async def require_agent_active(agent_id: str) -> None:
+    """
+    The kill switch for the direct agent endpoints (/api/cao, /api/coo, /api/cto, /api/cmo), the same rule the Council and the
+    Orchestrator apply. Call it AFTER the key and actor checks (an unauthenticated caller must learn nothing about the kill state)
+    and BEFORE any ``try`` that turns errors into 502, so the 503 is not masked.
+
+    Raises HTTPException(503) when the agent is killed, or when the kill state cannot be read or does not answer in time (fail closed).
+    Returns None when the agent may run. Like kill_switch.killed_agents, no database configured (or the migration not applied) means
+    nobody can have been killed.
+    """
+    from app.governance import kill_switch  # lazy: keeps this module light and free of import cycles
+
+    try:
+        killed = await asyncio.wait_for(kill_switch.killed_agents([agent_id]), timeout=KILL_CHECK_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes a timeout and KillSwitchUnavailable: a safety control that cannot be read is not assumed off
+        logger.error("kill switch: the state of %s could not be read (%s); refusing the request (fail closed)", agent_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Kill-switch state could not be read; refusing (fail closed).") from exc
+    if agent_id in killed:
+        logger.warning("kill switch: refused a request to %s because it is switched off", agent_id)
+        raise HTTPException(status_code=503, detail=f"AI_{agent_id.upper()} is switched off (kill switch). No model call was made.")
 
 
 def require_actor(value: str | None, header: str, *, required: bool) -> str:
