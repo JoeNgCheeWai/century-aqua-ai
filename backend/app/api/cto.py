@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.cto_agent import AGENT_ID, get_cto_result
 from app.api.cao import CAORequest, CAOResponse
-from app.api.security import require_actor, require_cto_key
+from app.api.security import require_actor, require_agent_active, require_cto_key
 from app.governance import audit
 
 router = APIRouter()
@@ -98,6 +98,8 @@ async def cto(
     # never trigger a model call.
     require_cto_key(x_internal_cto_key)
     user_id = require_actor(x_user_id, "X-User-Id", required=False)
+    # Kill switch: a switched-off CTO answers nothing. Before the try below, so the 503 is not logged or rewritten as a chat failure.
+    await require_agent_active("cto")
 
     try:
         history_dicts = [{"role": m.role, "content": m.content} for m in request.history]

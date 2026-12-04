@@ -25,6 +25,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import cao_agent, coo_agent, registry  # noqa: E402
 from app.agents import cross_validation as cv  # noqa: E402
@@ -239,8 +240,8 @@ class CooEndpointTests(unittest.TestCase):
                     "constitutional_score", "needs_review", "audit_id"):
             self.assertIn(key, body)
         self.assertEqual(body["reply"], body["response"])
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
-        self.assertIn("THE TEN PILLARS", calls[0]["system"])
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
+        self.assertIn("THE TEN PILLARS", system_text(calls[0]["system"]))
         self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": QUERY})
         self.assertEqual(calls[0]["model"], coo_agent.COO_MODEL)
 
@@ -319,8 +320,8 @@ class CooEndpointTests(unittest.TestCase):
             retrieval, "retrieve_context_with_sources", mock.AsyncMock(return_value=excerpt)
         ):
             body = self.client.post("/api/coo", headers=self.headers, json={"message": QUERY}).json()
-        self.assertIn("KNOWLEDGE BASE EXCERPTS", calls[0]["system"])
-        self.assertIn("hold no Century Aqua financial", calls[0]["system"])
+        self.assertIn("KNOWLEDGE BASE EXCERPTS", system_text(calls[0]["system"]))
+        self.assertIn("hold no Century Aqua financial", system_text(calls[0]["system"]))
         self.assertIn("Offshore_costs.pdf", body["response"])  # the retrieved-documents note
         self.assertIn("Offshore_costs.pdf", body["sources"])
 
@@ -413,9 +414,9 @@ class CrossCheckWithTheRealCooTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.constitutional_alignment, "partially_aligned")
         self.assertEqual(result.confidence, 0.8)
         # The review reached the real COO: constitution first, ten pillars, RAG off (no excerpts block).
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
-        self.assertIn("STRATEGIC STRESS-TESTING", calls[0]["system"])
-        self.assertNotIn("KNOWLEDGE BASE EXCERPTS", calls[0]["system"])
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
+        self.assertIn("STRATEGIC STRESS-TESTING", system_text(calls[0]["system"]))
+        self.assertNotIn("KNOWLEDGE BASE EXCERPTS", system_text(calls[0]["system"]))
         self.assertIn("RECOMMENDATION UNDER REVIEW", calls[0]["messages"][-1]["content"])
 
     async def test_a_cross_check_review_is_not_written_to_the_audit_log_as_an_answer(self):

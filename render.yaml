@@ -6,6 +6,9 @@ services:
     dockerContext: ./backend
     plan: free
     healthCheckPath: /api/health
+    # Locked to main so no Blueprint or dashboard link can quietly point production at another branch (the staging service below follows feat/memory-controller).
+    # If production is currently set to a different branch in the dashboard, syncing this Blueprint will change it to main.
+    branch: main
     autoDeploy: true
     envVars:
       - key: ANTHROPIC_API_KEY
@@ -38,6 +41,12 @@ services:
         sync: false          # secret; required to enable the internal-only /api/cto endpoint (64-char hex)
       - key: INTERNAL_CMO_KEY
         sync: false          # secret; required to enable the internal-only /api/cmo endpoint (64-char hex)
+      - key: INTERNAL_ADMIN_KEY
+        sync: false          # secret; required to enable the kill-switch admin endpoints /api/admin/agents/{agent}/kill and /restore (64-char hex, different from the other keys)
+      - key: INTERNAL_ORCHESTRATION_KEY
+        sync: false          # secret; required to enable the internal-only /api/orchestrate/execute endpoint (64-char hex, different from the other keys)
+      - key: INTERNAL_DONATIONS_KEY
+        sync: false          # secret; required to enable the internal-only /api/donations/negative endpoint (64-char hex, different from the other keys)
       - key: INTERNAL_COUNCIL_KEY
         sync: false          # secret; required to enable the internal-only /api/council endpoints (64-char hex, different from the agent keys)
       - key: COUNCIL_MODEL
@@ -54,6 +63,13 @@ services:
       # reviewed by the COO and, if it says yes, approved under the CEO's delegation. That only opens a pull request: a person still merges.
       - key: COO_AUTO_APPROVAL
         value: "off"
+      # The memory controller (backend/app/memory/controller.py): shadow = every memory read and write is judged and LOGGED (AdminAuditLog action memory_decision) and
+      # nothing is refused or held back. Set explicitly although shadow is also the default, so the deployed mode is visible here. enforce makes the gates act; off
+      # turns the gates and the log off. Anything else counts as shadow. A killed agent has no memory access in EVERY mode. Do not set enforce before reading
+      # the report: backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py
+      - key: MEMORY_CONTROLLER_MODE
+        value: shadow
+      # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
         sync: false          # secret; Contents and Pull requests read/write on the one repository
@@ -71,6 +87,8 @@ services:
         sync: false          # secret; AI_CAO knowledge base (RAG)
       - key: PINECONE_INDEX
         sync: false          # index name (dimension 1536, cosine)
+      - key: PINECONE_NAMESPACE
+        value: executive_memory
       - key: OPENAI_API_KEY
         sync: false          # secret; text-embedding-3-small (CAO knowledge base) and the CMO's image generation
       # The CMO's generate_image tool: the GPT Image model (default gpt-image-1-mini) and the Vercel Blob store the pictures go to.
@@ -83,3 +101,97 @@ services:
         sync: false          # your Vercel production URL(s), comma-separated
       - key: ALLOWED_ORIGIN_REGEX
         sync: false          # optional: regex matching Vercel preview URLs
+
+  # ---------------------------------------------------------------------------------------------------------------------------------------------
+  # STAGING: the same backend, linked to the feat/memory-controller branch, for watching the memory controller in SHADOW mode before it is enabled anywhere else.
+  # Read backend/docs/memory_controller_design.md, section K, BEFORE this service is created. In short:
+  #   * Its envVars are a copy of caip-backend's (backend/tests/test_render_yaml.py fails if they drift) with ONE deliberate difference: PINECONE_NAMESPACE is executive_memory_staging, so its memory vectors never mix with production's in a shared index. Every secret is sync:false: enter the SAME values in the
+  #     dashboard, EXCEPT where the design doc says a separate value is safer (GOVERNANCE_DATABASE_URL: a Neon BRANCH of production, not production itself).
+  #   * If it shares production's database it is NOT read-only: shadow mode writes memory_decision audit rows, agent saves still write ExecutiveMemory rows and Pinecone
+  #     vectors, and the kill switch state is shared. Nothing in this file can make it read-only.
+  #   * plan: free shares the workspace's 750 free instance hours with caip-backend. If the pool runs out, Render suspends ALL free web services, production included.
+  #   * autoDeployTrigger is commit: every push to feat/memory-controller redeploys this service. Production is locked to main and is not affected by pushes here.
+  - type: web
+    name: caip-backend-staging
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: free
+    healthCheckPath: /api/health
+    branch: feat/memory-controller
+    autoDeployTrigger: "commit"
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: GATEKEEPER_MODEL
+        value: "claude-haiku-5-5"
+      - key: SPECIALIST_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CAO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CAO_MAX_TOKENS
+        value: "8192"
+      - key: COO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: COO_MAX_TOKENS
+        value: "16384"
+      - key: CTO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CTO_MAX_TOKENS
+        value: "4000"
+      - key: CMO_MODEL
+        value: "claude-sonnet-5-5"
+      - key: CMO_MAX_TOKENS
+        value: "16384"
+      - key: INTERNAL_CAO_KEY
+        sync: false
+      - key: INTERNAL_COO_KEY
+        sync: false
+      - key: INTERNAL_CTO_KEY
+        sync: false
+      - key: INTERNAL_CMO_KEY
+        sync: false
+      - key: INTERNAL_ADMIN_KEY
+        sync: false
+      - key: INTERNAL_ORCHESTRATION_KEY
+        sync: false
+      - key: INTERNAL_DONATIONS_KEY
+        sync: false
+      - key: INTERNAL_COUNCIL_KEY
+        sync: false
+      - key: COUNCIL_MODEL
+        value: "claude-sonnet-5-5"
+      - key: HAIKU_MODEL
+        value: "claude-haiku-5-5"
+      - key: SONNET_MODEL
+        value: "claude-sonnet-5-5"
+      - key: OPUS_MODEL
+        value: "claude-opus-5-5"
+      - key: COO_AUTO_APPROVAL
+        value: "off"
+      - key: MEMORY_CONTROLLER_MODE
+        value: "shadow"
+      - key: GITHUB_PAT
+        sync: false
+      - key: ADMIN_PIN
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        sync: false
+      - key: GOVERNANCE_DATABASE_URL
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX
+        sync: false
+      - key: PINECONE_NAMESPACE
+        value: executive_memory_staging
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_IMAGE_MODEL
+        sync: false
+      - key: BLOB_READ_WRITE_TOKEN
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: ALLOWED_ORIGIN_REGEX
+        sync: false

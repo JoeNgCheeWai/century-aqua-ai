@@ -50,6 +50,7 @@ from fastapi import APIRouter, Header, HTTPException
 from app.agents import tools
 from app.api.security import require_actor, require_council_key
 from app.governance import admin_store, db, strategy_store
+from app.memory import controller as memory_controller
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -144,7 +145,14 @@ async def apply_decision(audit_id: int, action: str, actor: str, *, remember: bo
         # THE LEARNING LOOP: remember what the CEO approved, so the agent that proposed it can recall it later as experience. This
         # runs right after the decision is recorded and BEFORE anything executes. It never raises and never blocks: a failure to
         # remember is logged and the approval, and any pull request, carry on exactly as before. A rejection saves nothing.
-        body["strategy_memory"] = await strategy_store.save_approved_strategy(audit_id, actor) if remember else "skipped_delegated"
+        body["strategy_memory"] = await memory_controller.save_approved_strategy(audit_id, actor) if remember else "skipped_delegated"
+    if remember:
+        # CALIBRATION: a person's decision is counted on the memories it bears on (ExecutiveMemory.calibrationScore: +1 approved, -1 rejected). A delegated decision
+        # (remember=False) is not the CEO's own, as with the learning loop above. It never raises and never blocks: the decision is already recorded and stands.
+        try:
+            await memory_controller.calibrate_for_audit(audit_id, "approved" if action == "approve" else "rejected", actor)
+        except Exception as exc:
+            logger.error("authorization: could not calibrate memory for audit #%s (%s)", audit_id, type(exc).__name__)
     if action == "approve":  # a rejection never executes anything
         outcome = await _execute_if_planned(audit_id, actor, str(row["agentId"]))
         if outcome is not None:

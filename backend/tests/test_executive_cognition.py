@@ -16,6 +16,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cao_agent, cmo_agent, coo_agent, cto_agent, council  # noqa: E402
 from app.agents.cao_reasoning import MAX_CHAIN_ENTRIES  # noqa: E402
 from app.prompts import cao_prompt, chat_style, cmo_prompt, coo_prompt, cto_prompt, persona  # noqa: E402
@@ -499,7 +500,7 @@ class CtoZeroFrictionScenarioTests(unittest.TestCase):
 
     def test_scenario_1_the_model_is_given_the_zero_friction_rules_in_its_system_prompt(self):
         _, client = self.run_cto(self.database_payload("Run `npx prisma migrate deploy`."), "Help me set up the table.")
-        system = client.calls[0]["system"]
+        system = system_text(client.calls[0]["system"])
         for needle in ("ZERO FRICTION", "A STANDARD PRISMA MIGRATION IS ROUTINE", "A READ-ONLY QUERY (a SELECT, a count) changes nothing",
                        "BELIEVE WHAT THE CEO SAYS THEY SAW", "Recommendation for CEO review:"):
             self.assertIn(needle, system, needle)

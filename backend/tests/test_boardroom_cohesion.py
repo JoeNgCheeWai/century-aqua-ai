@@ -21,9 +21,11 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import council  # noqa: E402
 from app.prompts import council_prompts as prompts  # noqa: E402
 from tests.test_council_protocol import ALL, FakeModel, QUERY, cross_reply, moderation, run, turn  # noqa: E402
+from tests.test_council_protocol import setUpModule, tearDownModule  # noqa: E402,F401  (no real kill-switch read or audit row in these sessions)
 
 FLOOR = [{"constraint": "Passwords must be hashed", "source": "security policy"}]
 CONCISE = "be concise but thorough enough to address"
@@ -169,7 +171,7 @@ class SpyModel(FakeModel):
     async def _create(self, **kw):
         user = kw["messages"][0]["content"]
         if "COUNCIL CROSS-RESPONSE" in user:
-            self.cross_prompts[next(a for a in ALL if f"You are AI_{a.upper()}" in kw["system"])] = user
+            self.cross_prompts[next(a for a in ALL if f"You are AI_{a.upper()}" in system_text(kw["system"]))] = user
         return await super()._create(**kw)
 
 
@@ -230,7 +232,7 @@ class CrossResponseSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_cross_response_degrades_it_never_fails_the_session(self):
         class Flaky(FakeModel):
             async def _create(self, **kw):
-                if "COUNCIL CROSS-RESPONSE" in kw["messages"][0]["content"] and "AI_CMO" in kw["system"]:
+                if "COUNCIL CROSS-RESPONSE" in kw["messages"][0]["content"] and "AI_CMO" in system_text(kw["system"]):
                     raise RuntimeError("upstream exploded")
                 return await super()._create(**kw)
 

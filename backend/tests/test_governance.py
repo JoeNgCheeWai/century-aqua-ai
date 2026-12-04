@@ -19,6 +19,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import cao_agent, registry  # noqa: E402
 from app.agents import cross_validation as cv  # noqa: E402
@@ -135,7 +136,7 @@ class CaoPromptTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_constitution_is_prepended_to_the_api_call(self):
         await cao_agent.get_cao_answer("Plan our 2027 expansion", use_rag=False)
-        system = self.calls[0]["system"]
+        system = system_text(self.calls[0]["system"])
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
         self.assertIn(bc.EXECUTIVE_CONSTITUTION.strip(), system)
         for number in range(16):

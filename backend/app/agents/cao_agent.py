@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from anthropic import AsyncAnthropic
 
 from app.agents.base_constitution import build_system_prompt
+from app.agents import llm_cache
 from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, language_guard, operational_approval
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
@@ -19,6 +20,7 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
+from app.memory import controller as memory_controller
 from app.prompts.cao_prompt import CAO_REASONING_PROMPT, CAO_SYSTEM_PROMPT
 from app.prompts.chat_style import CAO_CHAT_REPLY_PROMPT
 from app.prompts.exec_tools_prompt import CAO_TOOLS_PROMPT
@@ -190,7 +192,10 @@ async def get_cao_result(
 
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
-        system, _ = await strategy_store.with_memory(system, AGENT_ID, query)
+        system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
+
+    system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
+    # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CAO_MODEL)
@@ -198,7 +203,8 @@ async def get_cao_result(
     if tools:  # the CAO's read-only tools (exec_tools). A cross-check review gets none, exactly as before.
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages)
     else:
-        response = await _get_client().messages.create(
+        response = await llm_cache.create(
+            _get_client(),
             model=model_id,
             max_tokens=CAO_MAX_TOKENS,
             system=system,
@@ -272,6 +278,7 @@ async def get_cao_result(
 
     labels = _source_labels(sources)
     cited = extract_sources(model_text, labels)
+    await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None
     if audit:

@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.cao_agent import get_cao_result
 from app.agents.model_tiers import ModelTier
-from app.api.security import require_actor, require_internal_key
+from app.api.security import require_actor, require_agent_active, require_internal_key
 from app.governance import audit
 
 router = APIRouter()
@@ -126,6 +126,8 @@ async def cao(
     # never trigger a model call.
     require_internal_key(x_internal_cao_key)
     user_id = require_actor(x_user_id, "X-User-Id", required=False)
+    # Kill switch: a switched-off CAO answers nothing. Before the try below, which would turn this 503 into a 502.
+    await require_agent_active("cao")
 
     try:
         history_dicts = [{"role": m.role, "content": m.content} for m in request.history]

@@ -24,7 +24,7 @@ from fastapi import APIRouter, Header, HTTPException
 
 from app.agents.coo_agent import AGENT_ID, get_coo_result
 from app.api.cao import CAORecommendationResponse, CAORequest
-from app.api.security import require_actor, require_coo_key
+from app.api.security import require_actor, require_agent_active, require_coo_key
 from app.governance import audit
 
 router = APIRouter()
@@ -44,6 +44,8 @@ async def coo(
     # never trigger a model call.
     require_coo_key(x_internal_coo_key)
     user_id = require_actor(x_user_id, "X-User-Id", required=False)
+    # Kill switch: a switched-off COO answers nothing. Before the try below, which would turn this 503 into a 502.
+    await require_agent_active("coo")
 
     try:
         history_dicts = [{"role": m.role, "content": m.content} for m in request.history]

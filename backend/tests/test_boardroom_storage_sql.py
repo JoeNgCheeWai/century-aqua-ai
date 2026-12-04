@@ -25,6 +25,7 @@ from app.agents import council  # noqa: E402
 from app.api import council as council_api  # noqa: E402
 from app.governance import council_store  # noqa: E402
 from tests.test_council_protocol import ALL, FakeModel, QUERY  # noqa: E402
+from tests.test_council_protocol import setUpModule, tearDownModule  # noqa: E402,F401  (no real kill-switch read or audit row in these sessions)
 from tests.test_mission_control_api import DB_READY, LOCAL_URL, TAG, _sql  # noqa: E402
 
 NEEDS_DB = "needs the LOCAL prisma dev database (cd frontend; npx prisma dev start caip-local). Never runs against Neon."

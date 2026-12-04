@@ -27,6 +27,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import cao_agent, cao_reasoning, cmo_agent, cmo_authorization, coo_agent, cto_agent, registry  # noqa: E402
 from app.agents import cross_validation as cv  # noqa: E402
@@ -483,8 +484,8 @@ class CmoEndpointTests(unittest.TestCase):
                     "authorization_request", "constitutional_score", "needs_review", "audit_id"):
             self.assertIn(key, body)
         self.assertEqual(body["reply"], body["response"])
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
-        self.assertIn("THE FOUR PILLARS", calls[0]["system"])
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
+        self.assertIn("THE FOUR PILLARS", system_text(calls[0]["system"]))
         self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": CAMPAIGN_QUERY})
         self.assertEqual(calls[0]["model"], cmo_agent.CMO_MODEL)
 
@@ -730,9 +731,9 @@ class CrossCheckWithTheRealCmoTests(unittest.IsolatedAsyncioTestCase):
             result = await cv.cross_check("cao", "cmo", "Launch the strain publicly?", "CAO recommendation text")
         self.assertFalse(result.valid)
         self.assertEqual((result.constitutional_alignment, result.confidence), ("partially_aligned", 0.7))
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
-        self.assertIn("CLAIMS DISCIPLINE", calls[0]["system"])
-        self.assertNotIn("KNOWLEDGE BASE EXCERPTS", calls[0]["system"])  # RAG is off for a review
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
+        self.assertIn("CLAIMS DISCIPLINE", system_text(calls[0]["system"]))
+        self.assertNotIn("KNOWLEDGE BASE EXCERPTS", system_text(calls[0]["system"]))  # RAG is off for a review
         self.assertIn("RECOMMENDATION UNDER REVIEW", calls[0]["messages"][-1]["content"])
 
     async def test_every_pairing_with_the_cmo_works_in_both_directions(self):

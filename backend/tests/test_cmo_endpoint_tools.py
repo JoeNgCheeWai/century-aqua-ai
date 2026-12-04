@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cmo_agent, image_tool  # noqa: E402
 from tests.test_image_tool import (  # noqa: E402
     BLOB_URL, FAKE_BLOB_TOKEN, FAKE_KEY, GuardedTestCase, ScriptedClient, _cmo_answer, _text_reply, _tool_reply,
@@ -68,11 +69,11 @@ class CmoEndpointToolTests(GuardedTestCase):
         # (save_memory writes one lesson under the CMO's own role; see tests/test_executive_memory.py). No repository or publishing write tool.
         self.assertEqual([t["name"] for t in tools], ["generate_image", "read_brand_file", "diagnose_asset_request", "submit_plan_for_approval", "save_memory", "search_memory"])
         self.assertEqual(tools[0]["input_schema"]["required"], ["prompt"])
-        self.assertIn("generate_image", model.calls[0]["system"])  # and the system prompt says it exists
+        self.assertIn("generate_image", system_text(model.calls[0]["system"]))  # and the system prompt says it exists
 
     def test_the_system_prompt_no_longer_tells_the_model_it_has_no_image_tool(self):
         _, model, _ = self.post([_text_reply(_cmo_answer([]))])
-        system = model.calls[0]["system"]
+        system = system_text(model.calls[0]["system"])
         self.assertIn("single exception to the", system)  # the one-tool exception to "You have NO tools"
         self.assertNotIn("mock_generate_image", system)
 

@@ -28,6 +28,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cto_agent, cto_tools, exec_tools  # noqa: E402
 from tests.test_cto_reads_before_writing import ScriptedClient, answer, text_reply  # noqa: E402
 from tests.test_read_file_tool import GuardedTestCase  # noqa: E402
@@ -303,15 +304,15 @@ class RagIsConditionalTests(GuardedTestCase):
         for query in CODE_TASKS:
             fetch, client = self.ask(query)
             fetch.assert_not_awaited()
-            self.assertNotIn("KNOWLEDGE BASE EXCERPTS", client.calls[0]["system"], query)
-            self.assertEqual(client.calls[0]["system"], cto_agent.BASE_SYSTEM_PROMPT, query)
+            self.assertNotIn("KNOWLEDGE BASE EXCERPTS", system_text(client.calls[0]["system"]), query)
+            self.assertEqual(system_text(client.calls[0]["system"]), cto_agent.BASE_SYSTEM_PROMPT, query)
 
     def test_rag_still_runs_when_the_message_asks_for_domain_knowledge_and_the_excerpts_reach_the_model(self):
         for query in DOMAIN_QUESTIONS:
             fetch, client = self.ask(query)
             fetch.assert_awaited_once()
-            self.assertIn("KNOWLEDGE BASE EXCERPTS", client.calls[0]["system"], query)
-            self.assertIn("biofloc.pdf", client.calls[0]["system"], query)
+            self.assertIn("KNOWLEDGE BASE EXCERPTS", system_text(client.calls[0]["system"]), query)
+            self.assertIn("biofloc.pdf", system_text(client.calls[0]["system"]), query)
 
     def test_use_rag_false_still_means_never_even_for_a_domain_question(self):
         client = ScriptedClient([text_reply(plain_answer())])
@@ -338,4 +339,4 @@ class RagIsConditionalTests(GuardedTestCase):
         self.assertFalse(hasattr(cao_agent, "needs_domain_knowledge"))  # the gate is the CTO's alone; the CAO keeps retrieving for its own questions
         fetch, client = self.ask("Add a button", reader=False)
         fetch.assert_not_awaited()
-        self.assertEqual(client.calls[0]["system"], cto_agent.BASE_SYSTEM_PROMPT)
+        self.assertEqual(system_text(client.calls[0]["system"]), cto_agent.BASE_SYSTEM_PROMPT)

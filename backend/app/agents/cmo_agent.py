@@ -32,6 +32,7 @@ from anthropic import AsyncAnthropic
 
 from app.agents import cto_tools, exec_checks, exec_tools, image_tool, language_guard, operational_approval, tools as github_tools
 from app.agents.base_constitution import build_system_prompt
+from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
@@ -40,6 +41,7 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
+from app.memory import controller as memory_controller
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CMO_CHAT_REPLY_PROMPT, CMO_UI_PROMPT
 from app.prompts.cmo_prompt import CMO_REASONING_PROMPT, CMO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CMO_TOOLS_PROMPT
@@ -155,7 +157,7 @@ async def _create_with_image_tool(client, *, model: str, system: str, messages: 
     convo = list(messages)
     produced: set[str] = set()
     made = 0
-    response = await client.messages.create(messages=convo, **common)
+    response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):
         if response.stop_reason != "tool_use":
             return response, produced
@@ -178,14 +180,14 @@ async def _create_with_image_tool(client, *, model: str, system: str, messages: 
         if not results:
             return response, produced
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
-        response = await client.messages.create(messages=convo, **common)
+        response = await llm_cache.create(client, messages=convo, **common)
     if response.stop_reason == "tool_use":
         # Still asking after the last round: one more call with tools switched off so the model must write its answer.
         # Every pending tool_use needs a result, so each is answered with an error.
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."}
                    for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
-        response = await client.messages.create(messages=convo, tool_choice={"type": "none"}, **common)
+        response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
     return response, produced
 
 
@@ -296,7 +298,10 @@ async def get_cmo_result(
 
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CMO's own past approved strategies that bear on this question (never raises)
-        system, _ = await strategy_store.with_memory(system, AGENT_ID, query)
+        system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
+
+    system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
+    # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CMO_MODEL)
@@ -306,7 +311,8 @@ async def get_cmo_result(
         response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages)
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
-        response = await _get_client().messages.create(
+        response = await llm_cache.create(
+            _get_client(),
             model=model_id,
             max_tokens=CMO_MAX_TOKENS,
             system=system,
@@ -385,6 +391,7 @@ async def get_cmo_result(
 
     labels = _source_labels(sources)
     cited = extract_sources(model_text, labels)
+    await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None
     if audit:

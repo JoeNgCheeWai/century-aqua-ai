@@ -24,12 +24,43 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import council  # noqa: E402
 from app.governance import council_store  # noqa: E402
 
 ALL = ["cao", "coo", "cto", "cmo"]
 QUERY = "Should we launch the new customer portal this quarter?"
+
+
+def isolate_governance():
+    """
+    The Council now reads the kill switch before every stage and writes one AdminAuditLog row per session. A test that runs a session with a scripted
+    model must do neither against a real database (the dev database in backend/.env is configured as soon as app.main is imported, and the rows would
+    pile up there). Returns the started patchers; stop them with stop_governance(). test_council_governance.py tests the REAL gate.
+    """
+    patchers = [mock.patch.object(council.governance, "read_kill_state", mock.AsyncMock(return_value={})),
+                mock.patch.object(council.governance, "record_session", mock.AsyncMock(return_value=False))]
+    for patcher in patchers:
+        patcher.start()
+    return patchers
+
+
+def stop_governance(patchers):
+    for patcher in patchers:
+        patcher.stop()
+
+
+_module_patchers = []
+
+
+def setUpModule():
+    _module_patchers.extend(isolate_governance())
+
+
+def tearDownModule():
+    stop_governance(_module_patchers)
+    _module_patchers.clear()
 
 
 def turn(stance="support", position="Proceed with care.", confidence=70, constraints=None, missing=None,
@@ -107,7 +138,7 @@ class FakeModel:
         return "revision" if "THE CHAIR ASKS YOU" in user else "turn"
 
     async def _create(self, **kw):
-        user, system = kw["messages"][0]["content"], kw["system"]
+        user, system = kw["messages"][0]["content"], system_text(kw["system"])
         kind = self._kind(user)
         agent = next((a for a in ALL if f"You are AI_{a.upper()}" in system), "?")
         self.calls.append({"kind": kind, "agent": agent, "max_tokens": kw["max_tokens"], "system": system,
@@ -194,8 +225,8 @@ class HappyPathTests(unittest.IsolatedAsyncioTestCase):
         model = FakeModel()
         await run(model)
         for call in model.calls:
-            self.assertIn("CLAUSE 17", call["system"])
-            self.assertLess(len(call["system"]) // 4, 2500)  # compact role card, not a 5-7k token solo prompt
+            self.assertIn("CLAUSE 17", system_text(call["system"]))
+            self.assertLess(len(system_text(call["system"])) // 4, 2500)  # compact role card, not a 5-7k token solo prompt
 
     async def test_dissent_is_preserved_and_labelled(self):
         model = FakeModel(synth=synthesis(2, dissent_from=["cmo"], unresolved_objection="CMO wants an earlier date"),
@@ -557,7 +588,7 @@ class ParallelFanOutTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_agent_failing_in_round_one_degrades_instead_of_failing_the_session(self):
         class Flaky(FakeModel):
             async def _create(self, **kw):
-                if "AI_CMO" in kw["system"] and "COUNCIL TURN" in kw["messages"][0]["content"]:
+                if "AI_CMO" in system_text(kw["system"]) and "COUNCIL TURN" in kw["messages"][0]["content"]:
                     raise RuntimeError("upstream exploded")
                 return await super()._create(**kw)
 
@@ -703,6 +734,11 @@ class CouncilApiBase(unittest.TestCase):
             mock.patch.dict(os.environ, {"INTERNAL_COUNCIL_KEY": COUNCIL_KEY, **AGENT_KEYS, "GOVERNANCE_DATABASE_URL": "postgres://u:p@localhost:1/x"}),
             mock.patch("app.api.council.council_store", self.store),
             mock.patch.object(council, "_active_sessions", 0),
+            # The fake database URL above makes the Council believe a database is configured, so the per-stage kill-switch read (which FAILS CLOSED when
+            # the state cannot be read) would block every seat. These tests are about the HTTP flow, so the read answers "nobody is killed" and the
+            # session's audit row is not written to a database that does not exist. test_council_governance.py tests the real gate.
+            mock.patch.object(council.governance, "read_kill_state", mock.AsyncMock(return_value={})),
+            mock.patch.object(council.governance, "record_session", mock.AsyncMock(return_value=False)),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -1011,7 +1047,7 @@ class AnyCombinationSessionTests(unittest.IsolatedAsyncioTestCase):
         original = model._create
 
         async def spy(**kw):
-            captured.append((kw["system"], kw["messages"][0]["content"]))
+            captured.append((system_text(kw["system"]), kw["messages"][0]["content"]))
             return await original(**kw)
 
         model.messages.create = spy

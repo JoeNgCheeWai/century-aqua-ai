@@ -22,6 +22,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.governance import operations_log as ol  # noqa: E402
 
 NOW = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
@@ -167,7 +168,7 @@ class TheCooCanGiveTheSummaryInChatTests(unittest.TestCase):
                 self.messages = SimpleNamespace(create=self.create)
 
             async def create(self, **kwargs):
-                seen.append(kwargs["system"])
+                seen.append(system_text(kwargs["system"]))
                 return SimpleNamespace(content=[SimpleNamespace(type="text", text="ok")], stop_reason="end_turn")
 
         async def fake_collect(days=7):

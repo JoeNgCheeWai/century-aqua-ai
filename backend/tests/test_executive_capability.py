@@ -1,4 +1,4 @@
-"""
+﻿"""
 Executive capability parity tests: the read tools, their scope limits, the diagnostics, the self-checks, read-before-write and the
 approve-recommendation flow for the CAO, COO and CMO.
 
@@ -75,6 +75,10 @@ class WithDb(unittest.TestCase):
     def _clean(self):
         _sql('DELETE FROM "FarmRecord" WHERE "importBatch" = %s', (FARM_TAG,))
         _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s', (self.first_log_id, "executive_read"))
+        # The automatic task_event / coo_oversight rows and the learning loop's strategy point at a test audit row without a foreign key: they go FIRST,
+        # while that audit row still exists to say which ids are ours. Scoped to this test's userId only.
+        _sql('DELETE FROM "AdminAuditLog" WHERE "targetType" = %s AND "targetId" IN (SELECT CAST("id" AS text) FROM "AgentAuditLog" WHERE "userId" = %s)', ("AgentAuditLog", TAG))
+        _sql('DELETE FROM "ApprovedStrategies" WHERE "auditLogId" IN (SELECT "id" FROM "AgentAuditLog" WHERE "userId" = %s)', (TAG,))
         _sql('DELETE FROM "AgentAuditLog" WHERE "userId" = %s', (TAG,))
 
     @staticmethod
@@ -158,11 +162,12 @@ class ToolDispatchTests(WithDb):
         # Every role ends with the shared episodic memory (memory_tools.py): save_memory writes one lesson under the caller's own role to its own table and
         # Pinecone namespace (never a repository), search_memory reads. tests/test_executive_memory.py pins that.
         memory = ["save_memory", "search_memory"]
-        self.assertEqual(exec_tools.tool_names("cao"), ["read_farm_records", "read_knowledge_base", "diagnose_recommendation", *memory])
+        self.assertEqual(exec_tools.tool_names("cao"), ["read_farm_records", "read_knowledge_base", "diagnose_recommendation", "submit_plan_for_approval", *memory])
         # The COO's knowledge queue (knowledge_queue.py) writes only to the queue and the knowledge base (never a repository); it is COO-only and
         # switched off by default. tests/test_knowledge_queue.py pins that.
-        self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", *memory])
-        self.assertEqual(exec_tools.tool_names("cmo"), ["read_brand_file", "diagnose_asset_request", *memory])
+        # The COO also holds the approval-authority tools (coo_tools.py); tests/test_coo_approval.py pins their behaviour and that no other role has them.
+        self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", "review_executive_task", "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report", "promote_memory", "consolidate_memories", *memory])
+        self.assertEqual(exec_tools.tool_names("cmo"), ["read_brand_file", "diagnose_asset_request", "submit_plan_for_approval", *memory])
         for role in ("cao", "coo", "cmo"):
             for name in exec_tools.tool_names(role):
                 self.assertNotRegex(name, r"write|create|delete|update|merge|open_pr|approve|publish|send|run_")
@@ -982,6 +987,9 @@ class LearningLoopRealPostgresTests(WithDb):
     def setUp(self):
         super().setUp()
         self.addCleanup(lambda: _sql('DELETE FROM "ApprovedStrategies" WHERE "approvedBy" = %s', (TAG,)))
+        # Saving a strategy goes through the memory controller, which writes a memory_decision audit row about the strategy. It is not tied to this test's audit row,
+        # so _clean cannot find it. Removed by id (only rows made after this test began) and by what they are about, so nothing else is touched.
+        self.addCleanup(lambda: _sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "targetType" = %s', (self.first_log_id, "memory_decision", "ApprovedStrategies")))
 
     def approved_rows(self, role):
         return _sql('SELECT "agentRole","strategySummary","auditLogId" FROM "ApprovedStrategies" WHERE "approvedBy" = %s AND "agentRole" = %s', (TAG, role))

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -36,6 +37,35 @@ _index: Any = None
 def is_configured() -> bool:
     """True if both PINECONE_API_KEY and PINECONE_INDEX are set."""
     return bool(os.getenv("PINECONE_API_KEY") and os.getenv("PINECONE_INDEX"))
+
+
+# ---------------------------------------------------------------------------------------------- the executive-memory namespace
+# The executives' memories live in their OWN namespace so a library search (which uses the index's DEFAULT namespace and has no metadata filter) never returns one.
+# The name is a setting, PINECONE_NAMESPACE, so a second deployment (staging) can use its own namespace and never write into production's. Read at call time.
+#
+#   unset or blank  -> "executive_memory" (the default, and what production uses).
+#   a usable name   -> that name, with surrounding spaces removed.
+#   anything else   -> VectorDBError. NEVER a fallback: a misspelt staging value must stop memory, not quietly write into production's namespace. And never "" or
+#                      "__default__" (Pinecone's name for the default namespace): that is where the document library lives.
+# The pattern below is conservative and is OURS: the Pinecone pages read for this change say namespaces are created on first upsert and that "__default__" names the
+# default namespace, but do not give a naming rule. So a name Pinecone would accept may be refused here; a refused name is reported, never guessed at.
+MEMORY_NAMESPACE_ENV = "PINECONE_NAMESPACE"
+DEFAULT_MEMORY_NAMESPACE = "executive_memory"
+MAX_NAMESPACE_CHARS = 64
+_NAMESPACE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")  # starts with a letter or digit, so "__default__" and any "__x" are refused too
+
+
+def memory_namespace() -> str:
+    """The Pinecone namespace for the executives' memories. See the note above. Raises VectorDBError when PINECONE_NAMESPACE is set to something unusable."""
+    name = (os.getenv(MEMORY_NAMESPACE_ENV) or "").strip()
+    if not name:
+        return DEFAULT_MEMORY_NAMESPACE
+    if len(name) > MAX_NAMESPACE_CHARS or not _NAMESPACE_OK.match(name):
+        raise VectorDBError(
+            f"{MEMORY_NAMESPACE_ENV} is not a usable namespace name ({name[:40]!r}): use 1 to {MAX_NAMESPACE_CHARS} letters, digits, '_', '-' or '.', "
+            "starting with a letter or digit. Memory is switched off until it is fixed."
+        )
+    return name
 
 
 def _create_client(api_key: str) -> Any:

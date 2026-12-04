@@ -27,8 +27,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
-from app.agents import coo_tools, cto_tools, knowledge_queue, memory_tools
+from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools
 from app.governance import admin_store, db, farm_records, operations_log
+from app.memory import controller as memory_controller
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +69,17 @@ class ExecOutcome:
     # The executives' episodic memory (memory_tools.py): how many saves and searches this answer made, so code can bound them.
     memory_saves: int = 0
     memory_searches: int = 0
+    # EPISTEMIC MEMORY (app/memory/controller.py): the citation handles issued for THIS answer ({"M1": {memory_id, vector_id, ...}}), the ones already counted as cited, and
+    # the id code gives the answer (what a memory saved during it records as sourceChatId). All written by code, never by the model.
+    memory_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cited_handles: set[str] = field(default_factory=set)
+    answer_id: str = ""
     # The COO's approval authority (coo_tools.py): how many task decisions, CEO notifications and audit reads or reports this answer made, so code can bound them.
     coo_decisions: int = 0
     ceo_notifications: int = 0
     audit_queries: int = 0
+    memory_promotions: int = 0  # promote_memory (coo_tools.py): how many memories the COO promoted from probation this answer, so code can bound it
+    memory_consolidations: int = 0  # consolidate_memories (coo_tools.py): how many consolidation runs the COO made this answer, so code can bound it
     # submit_plan_for_approval (cto_tools.py) for the CAO and the CMO: the validated request it STAGED. The agent stores it with the answer, because the
     # audit row it belongs to does not exist until the answer is recorded.
     plan_request: dict[str, Any] | None = None
@@ -297,7 +305,7 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             outcome.diagnostic = report
             return _result(block, exec_diagnostics.render_report(report), not report.get("ok"))
         if name in memory_tools.TOOL_NAMES and name in tool_names(role):
-            text, ok, target, rows = await memory_tools.handle(role, name, args, outcome)  # logged by memory_tools; NOT a "read": it must not use the read budget
+            text, ok, target, rows = await memory_controller.handle(role, name, args, outcome)  # gated and logged by the memory controller, then memory_tools; NOT a "read": it must not use the read budget
             return _result(block, text, not ok)
         if name == cto_tools.TOOL_NAME:  # a plan for the COO (CAO and CMO; the CTO has its own router). Staged on the outcome; nothing is written here.
             if name not in tool_names(role):
@@ -345,12 +353,12 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     """
     outcome = ExecOutcome(role)
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
-        return await client.messages.create(model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
+        return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
 
     common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": [*(extra_tools or []), *SPECS[role]]}
     log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix)
     convo = list(messages)
-    response = await client.messages.create(messages=convo, **common)
+    response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):
         if response.stop_reason != "tool_use":
             return response, outcome
@@ -365,10 +373,10 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
         if not results:
             return response, outcome
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
-        response = await client.messages.create(messages=convo, **common)
+        response = await llm_cache.create(client, messages=convo, **common)
     if response.stop_reason == "tool_use":
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."}
                    for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
-        response = await client.messages.create(messages=convo, tool_choice={"type": "none"}, **common)
+        response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
     return response, outcome

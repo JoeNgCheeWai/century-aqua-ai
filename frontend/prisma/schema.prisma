@@ -10,6 +10,7 @@ generator client {
 
 datasource db {
   provider = "postgresql"
+
 }
 
 // Subscription tier. Free users get the small limit; pro/research/enterprise
@@ -135,6 +136,10 @@ model AgentState {
   // saw; a stale epoch means the history was cancelled and is ignored.
   resetEpoch               Int       @default(0)
   lastReset                DateTime?
+  // The kill-switch STATE (separate from a reset): while killedAt is set, the Orchestrator's LLM executor refuses to run this agent.
+  // Set by kill_agent() and cleared by restore_agent() in backend/app/governance/kill_switch.py. NULL = running normally.
+  killedAt                 DateTime?
+  killedBy                 String?
   // Responses whose automatic constitutional score fell below the review threshold.
   constitutionalViolations Int       @default(0)
   updatedAt                DateTime  @updatedAt
@@ -177,6 +182,10 @@ model AgentAuditLog {
   // answered, part of the Clause 6 accountability record.
   humanActionAt           DateTime?
   humanActionBy           String?
+  // Written by the Orchestrator's LLM executor (backend/app/governance/audit.py record_execution), one row per agent it ran or refused to run:
+  // {orchestration_id, status ('success' | 'failed' | 'blocked_by_kill_switch'), input_tokens, output_tokens, cost_usd, attempts (API calls made),
+  //  error (a short code, never raw provider text), user_tier, query_preview (first 50 characters), model, attempt_log}. NULL for every other row.
+  executionMeta           Json?
   timestamp               DateTime    @default(now())
 
   @@index([agentId, timestamp])
@@ -407,7 +416,30 @@ model ExecutiveMemory {
   context      String?
   // Optional: the chat session it came from.
   sourceChatId String?
+  // The lifecycle of the memory (backend/app/memory/controller.py): active (served to readers), probation (saved but held back until a person or
+  // the COO promotes it) or archived (a SOFT delete: kept for the record, never served). A plain string checked in code, like role above.
+  // Rows are never hard-deleted by the memory controller; the default keeps every existing row, and every insert that names no status, active.
+  status       String   @default("active")
+  // CALIBRATION (backend/app/memory/controller.py, calibrate): a plain counter. +1 each time a strategy this memory plainly bears on is APPROVED by a person, -1 each time
+  // one is REJECTED, kept between -10 and 10. It records how often a human agreed and nothing else: no read or write gate uses it yet. Default 0, so every existing row is 0.
+  calibrationScore Int   @default(0)
+  // EPISTEMIC MEMORY (backend/docs/epistemic_memory_design.md; scored by backend/app/memory/controller.py, confidence()). Where a memory came from and how far to trust it.
+  // None of these is the lifecycle: that stays in status above. Every column has a default or is nullable, so every existing row stays valid.
+  // sourceType: peer_reviewed | industry_report | document | blog | user_interaction | system_observation | external_api. A plain string checked in code, like role.
+  //   The model path (save_memory) always writes user_interaction from code; a model can never pick its own source type. Rows that existed before this column get the default.
+  sourceType     String    @default("document")
+  // What it came from (a library document key, a chat or answer id, an audit row id). Optional.
+  sourceId       String?
+  // The epistemic state, NOT the lifecycle: unverified | verified | disputed. Only a person sets verified or disputed.
+  reliability    String    @default("unverified")
+  // When a person last re-checked it. Recency counts from the later of this and createdAt.
+  lastVerifiedAt DateTime?
+  // How many times a search served it to an agent, and how many times an agent's answer cited it by its [M#] handle.
+  recallCount    Int       @default(0)
+  citationCount  Int       @default(0)
   createdAt    DateTime @default(now())
+
+  @@index([role, status])
 }
 
 // A notification for the CEO about a CRITICAL decision the COO escalated (the COO decides everything else). One row per task that needs the CEO.
@@ -428,3 +460,48 @@ model CeoNotification {
   @@index([status, createdAt])
   @@index([auditId])
 }
+
+// ---------- Negative Design Space pipeline ----------
+// A negative-outcome donation that passed the automated screener and that the COO accepted waits here for its challenge window before it
+// can be promoted. Written by the backend (POST /api/donations/negative) with the structured signature as the unique key.
+enum NegativeDonationStatus {
+  staging
+  promoted
+  rejected
+  pending_escalation // the COO escalated it to the CEO; nothing is owed until it is approved
+}
+
+model NegativeDonationStaging {
+  id                   Int                    @id @default(autoincrement())
+  signature            String                 @unique
+  donationData         Json
+  status               NegativeDonationStatus @default(staging)
+  riskLevel            String
+  tokenPayoutImmediate Float
+  tokenPayoutDelayed   Float
+  createdAt            DateTime               @default(now())
+  challengeWindowEnd   DateTime
+  // Who donated it (the X-User-Id the submitting server sent); null when none was sent.
+  contributorId        String?
+  // Set when the CEO approves an escalated donation (PATCH .../approve).
+  approvedAt           DateTime?
+  approvedBy           String?
+
+  @@index([status, challengeWindowEnd])
+}
+
+// The auditable record of every token payout. One row per payout, written in the SAME database transaction that approves the donation.
+// (donationSignature, kind) is UNIQUE, so one donation can never be paid the same kind of payout twice, even if two approvals race.
+// id is generated by the backend (a UUID), like the other String ids here.
+model TokenLedger {
+  id                String   @id @default(uuid())
+  contributorId     String
+  donationSignature String
+  amount            Int
+  kind              String // e.g. 'negative_donation_immediate'
+  createdAt         DateTime @default(now())
+
+  @@unique([donationSignature, kind])
+  @@index([contributorId, createdAt])
+}
+

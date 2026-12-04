@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 from dotenv import dotenv_values  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import cao_agent, cao_reasoning  # noqa: E402
 from app.governance import audit, db  # noqa: E402
@@ -241,7 +242,7 @@ class CaoEndpointTests(unittest.TestCase):
             self.assertIn(key, body)
         self.assertEqual(body["reply"], body["response"])  # old callers keep working
         self.assertIn("Recommendation for human review:", body["response"])
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
         self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": QUERY})
 
     def test_reasoning_chain_has_three_to_five_steps_plus_the_three_closing_entries(self):
@@ -347,6 +348,14 @@ def _query(sql, params=()):
 def _cleanup():
     with db.transaction() as conn:
         cur = conn.cursor()
+        # Rows that point at a test audit row without a foreign key (the automatic task_event / coo_oversight log and the learning loop's strategy) go FIRST,
+        # while the audit row still exists to say which ids are ours. Scoped to the test agent's rows only.
+        cur.execute('DELETE FROM "AdminAuditLog" WHERE "targetType" = %s AND "targetId" IN (SELECT CAST("id" AS text) FROM "AgentAuditLog" WHERE "agentId" = %s)',
+                    ("AgentAuditLog", TEST_AGENT))
+        # The memory controller's decision row for an approval (action memory_decision, targetId = the audit id) points at the audit row the same way.
+        cur.execute('DELETE FROM "AdminAuditLog" WHERE "action" = %s AND "targetType" = %s AND "targetId" IN (SELECT CAST("id" AS text) FROM "AgentAuditLog" WHERE "agentId" = %s)',
+                    ("memory_decision", "ApprovedStrategies", TEST_AGENT))
+        cur.execute('DELETE FROM "ApprovedStrategies" WHERE "auditLogId" IN (SELECT "id" FROM "AgentAuditLog" WHERE "agentId" = %s)', (TEST_AGENT,))
         cur.execute('DELETE FROM "AgentAuditLog" WHERE "agentId" = %s', (TEST_AGENT,))
         cur.execute('DELETE FROM "AgentState" WHERE "agentId" = %s', (TEST_AGENT,))
 

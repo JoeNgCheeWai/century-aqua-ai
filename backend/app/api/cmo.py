@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 from app.agents.cmo_agent import AGENT_ID, get_cmo_result
 from app.api.cao import CAORequest, CAOResponse
 from app.api.cto import ExecutionPlan, PlainSummary
-from app.api.security import require_actor, require_cmo_key
+from app.api.security import require_actor, require_agent_active, require_cmo_key
 from app.governance import audit
 
 router = APIRouter()
@@ -77,6 +77,8 @@ async def cmo(
     # never trigger a model call.
     require_cmo_key(x_internal_cmo_key)
     user_id = require_actor(x_user_id, "X-User-Id", required=False)
+    # Kill switch: a switched-off CMO answers nothing. Before the try below, which would turn this 503 into a 502.
+    await require_agent_active("cmo")
 
     try:
         history_dicts = [{"role": m.role, "content": m.content} for m in request.history]
