@@ -39,6 +39,7 @@ from typing import Any
 
 from app.agents.execution_plan import redact_secrets
 from app.governance import admin_store, db
+from app.memory import handles
 
 logger = logging.getLogger(__name__)
 
@@ -220,7 +221,8 @@ def format_memory_block(rows: list[dict[str, Any]], agent_role: str = "") -> str
         used += len(entry)
     if not lines:
         return ""
-    body = "\n".join(lines).replace("<<<", "< < <").replace(">>>", "> > >")  # the data cannot forge its own delimiters
+    # The data cannot forge its own delimiters, nor (epistemic memory) a citation handle such as [M2]: the only handles a model sees are the ones code issues.
+    body = handles.strip_handles("\n".join(lines)).replace("<<<", "< < <").replace(">>>", "> > >")
     return f"{memory_instructions()}\nThese are earlier approvals for {subject}.\n\n<<<APPROVED_STRATEGIES\n{body}\nAPPROVED_STRATEGIES>>>"
 
 
