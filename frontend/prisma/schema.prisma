@@ -419,6 +419,9 @@ model ExecutiveMemory {
   // the COO promotes it) or archived (a SOFT delete: kept for the record, never served). A plain string checked in code, like role above.
   // Rows are never hard-deleted by the memory controller; the default keeps every existing row, and every insert that names no status, active.
   status       String   @default("active")
+  // CALIBRATION (backend/app/memory/controller.py, calibrate): a plain counter. +1 each time a strategy this memory plainly bears on is APPROVED by a person, -1 each time
+  // one is REJECTED, kept between -10 and 10. It records how often a human agreed and nothing else: no read or write gate uses it yet. Default 0, so every existing row is 0.
+  calibrationScore Int   @default(0)
   createdAt    DateTime @default(now())
 
   @@index([role, status])

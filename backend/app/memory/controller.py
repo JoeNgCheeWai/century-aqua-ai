@@ -1,4 +1,4 @@
-"""
+﻿"""
 The MEMORY CONTROLLER (shadow mode): the one place every memory read and write passes through. It decides, logs, and (only when switched to enforce) refuses.
 
 WHAT IT SITS IN FRONT OF (nothing is replaced; each is called through, so every existing rule, bound and message still holds):
@@ -30,8 +30,12 @@ stays in Pinecone (vector_db can only upsert and query); the read gate hides it 
 WHAT SALIENCE IS: a transparent, deterministic heuristic over the text (rule words, a quantity with a unit, a stated reason, enough detail, minus routine-edit and
 vague wording). It is NOT a model's judgement and cannot tell whether a lesson is TRUE. The thresholds are PROVISIONAL: shadow mode exists to measure them first.
 
-NOT HERE, on purpose: arbitration between executives' conflicting memories (waits for the NovaCode conflict-detection review), a scheduler (nothing decays or is
-consolidated), multi-tenant keys, and any change to the CEO's CONTINUOUS LEARNING directive in the prompts.
+CONSOLIDATION AND CALIBRATION (the end of this file): consolidate() merges similar PROBATION memories into one active memory and archives the raw episodes (never a
+delete); calibrate() / calibrate_for_audit() count a person's approvals and rejections on the memories they bear on (ExecutiveMemory.calibrationScore). Neither runs
+on a timer: consolidation runs when the COO generates its audit report or calls consolidate_memories; calibration runs when a person decides a request.
+
+NOT HERE, on purpose: arbitration between executives' conflicting memories (waits for the NovaCode conflict-detection review), a scheduler (nothing decays, and
+nothing runs on a timer), multi-tenant keys, and any change to the CEO's CONTINUOUS LEARNING directive in the prompts.
 """
 
 from __future__ import annotations
@@ -75,6 +79,12 @@ POLICY: dict[str, Any] = {
     # by min(1, words / full_credit_words), so a 5-word rule and a 20-word rule earn the same. specificity_weight equals the old title bonus. The band thresholds
     # in "write" above are unchanged.
     "salience": {"min_word_count": 3, "full_credit_words": 5, "specificity_weight": 0.10},
+    # CALIBRATION: a decision moves a memory's counter by +/- step, kept within min..max. An approved or rejected request is tied to the ACTIVE memories of the same role
+    # whose words it covers: at least min_shared of the memory's words AND at least min_coverage of them appear in the request (at most max_memories, best first).
+    "calibration": {"step": 1, "min": -10, "max": 10, "min_shared": 3, "min_coverage": 0.5, "max_memories": 3, "candidates": 200},
+    # CONSOLIDATION: probation memories of one role whose title+insight word sets overlap (Jaccard) by at least min_jaccard are one cluster (a chain counts);
+    # a cluster of at least min_cluster is merged into one active memory. At most max_clusters per run (each merge embeds and stores one new memory, so it costs a call).
+    "consolidate": {"min_jaccard": 0.50, "min_cluster": 2, "max_clusters": 5},
     # Who may write, and who reviews what lands on probation. The COO's own memories go to the CEO (the COO never reviews itself, as elsewhere).
     # The CEO is a person: no salience floor, never held back.
     "roles": {
@@ -91,7 +101,7 @@ POLICY: dict[str, Any] = {
 _RULE_WORDS = re.compile(
     r"\b(must|never|always|do not|don't|should not|shouldn't|only when|whenever|means|because|requires?|rule|threshold|limit|incident|caused|"
     r"root cause|resolved|fixed by|lesson|stop|avoid|before|unless)\b", re.I)
-_QUANTITY = re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:mg/l|mg|ppm|ppt|ppb|°c|°f|%|kg|g|ml|l|usd|days?|hours?|hrs?|weeks?|months?|ms|seconds?|minutes?|mins?)(?![a-z])", re.I)
+_QUANTITY = re.compile(r"\b\d+(?:[.,]\d+)?\s?(?:mg/l|mg|ppm|ppt|ppb|Â°c|Â°f|%|kg|g|ml|l|usd|days?|hours?|hrs?|weeks?|months?|ms|seconds?|minutes?|mins?)(?![a-z])", re.I)
 _ROUTINE = re.compile(r"\b(typo|comment|whitespace|formatting|reformat|renamed?|indent(?:ation)?|spelling|lint|docstring|readme|trivial|routine|cosmetic|boilerplate)\b", re.I)
 _VAGUE = re.compile(r"\b(something|stuff|things|maybe|might|perhaps|i think|probably|seems?|somehow)\b", re.I)
 SALIENCE_BASE = 0.10
@@ -602,3 +612,293 @@ async def list_held(limit: int = HELD_LIMIT) -> tuple[list[dict[str, Any]], int]
         items.append({"signature": row["vectorId"], "agent_name": role.lower(), "title": row["title"], "created_at": row["createdAt"],
                       "salience_score": score.score, "salience_band": score.band, "review_by": POLICY["roles"].get(role, {}).get("review", "unknown")})
     return items, total
+
+
+# ------------------------------------------------------------------------------------------------ CONSOLIDATION: similar probation memories become one active memory
+# WHAT IT DOES. Probation memories of ONE role whose title+insight word sets overlap (jaccard >= POLICY["consolidate"]["min_jaccard"]; a chain A~B, B~C is one cluster)
+# are merged: the most salient one (ties: the oldest) becomes the single ACTIVE memory, and the others are ARCHIVED (status only: never a DELETE, the rows and their
+# text stay). One ``memory_consolidation`` AdminAuditLog row per merge, in the same transaction as the status changes.
+# DETERMINISTIC. No model, no embedding, no randomness: the rows are put in a fixed order (role, createdAt, vectorId), the clusters follow from that order, and the head
+# is chosen by salience() then age. The same rows always give the same merge, whatever order the database returned them in.
+# WHAT "DISTILLED" MEANS HERE, honestly: the merged memory's rule is the head's own title and insight, the best-worded of the cluster. Nothing is rewritten or combined,
+# because a rule a model rewrote could say something no one wrote. Its context says how many episodes it stands for. The head keeps its own vector (so no new embedding
+# is paid for); that vector's stored copy of the context is not updated, only the Postgres row is.
+# WHO MAY BE MERGED: only the roles the COO reviews in POLICY["roles"] (the CAO, CTO and CMO). The COO's own memories are the CEO's to review, as with promote().
+def _coo_roles() -> list[str]:
+    return sorted(role for role, policy in POLICY["roles"].items() if policy["review"] == "coo")
+
+
+def _episodes_sync(roles: list[str], limit: int) -> list[dict[str, Any]]:
+    marks = ",".join(["%s"] * len(roles))
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute('SELECT "vectorId","role","title","insight","context","createdAt" FROM "ExecutiveMemory" '
+                        f'WHERE "status" = %s AND "role" IN ({marks}) ORDER BY "createdAt","vectorId" LIMIT %s', (HELD_STATUS, *roles, limit))
+        except Exception as exc:
+            if _undefined_column(exc):
+                raise StatusColumnMissing() from exc
+            raise
+        return db.fetch_all(cur)
+
+
+def cluster_episodes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Group probation memories into merge candidates. PURE and deterministic. Each result is {role, head, members}: ``members`` are the rows of one cluster (at least
+    min_cluster), ``head`` is the one that stays (highest salience, then the oldest). Rows of different roles never share a cluster. Input order does not matter.
+    """
+    cfg = POLICY["consolidate"]
+    ordered = sorted(rows, key=lambda r: (str(r["role"]), str(r["createdAt"]), str(r["vectorId"])))
+    texts = [f"{r['title']} {r['insight']}" for r in ordered]
+    parent = list(range(len(ordered)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(ordered)):
+        for j in range(i + 1, len(ordered)):
+            if ordered[i]["role"] == ordered[j]["role"] and jaccard(texts[i], texts[j]) >= cfg["min_jaccard"]:
+                low, high = sorted((find(i), find(j)))
+                parent[high] = low  # the smaller index is always the root: the same input always gives the same groups
+    groups: dict[int, list[int]] = {}
+    for i in range(len(ordered)):
+        groups.setdefault(find(i), []).append(i)
+    clusters = []
+    for root in sorted(groups):
+        members = groups[root]
+        if len(members) < cfg["min_cluster"]:
+            continue
+        head = max(members, key=lambda k: (salience(ordered[k]["title"], ordered[k]["insight"], ordered[k]["context"] or "").score, -k))
+        clusters.append({"role": str(ordered[head]["role"]), "head": ordered[head], "members": [ordered[k] for k in members]})
+    return clusters
+
+
+def _merged_context(original: Any, archived: list[str], episodes: int) -> str:
+    shown = ", ".join(archived[:5]) + (f" and {len(archived) - 5} more" if len(archived) > 5 else "")
+    note = f"Consolidated from {episodes} similar episodes (the others, archived and kept: {shown})."
+    text = f"{note} Original context: {str(original).strip()}" if original and str(original).strip() else note
+    return text[: memory_tools.MAX_CONTEXT]
+
+
+def _merge_sync(role: str, head: str, archived: list[str], actor: str) -> dict[str, Any]:
+    """One cluster, one transaction: the head becomes active with its context noted, the rest archived, one audit row. Refuses if any row changed since it was read."""
+    sigs = [head, *archived]
+    marks = ",".join(["%s"] * len(sigs))
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(f'SELECT "vectorId","status","context" FROM "ExecutiveMemory" WHERE "vectorId" IN ({marks}) FOR UPDATE', tuple(sigs))
+        rows = {r["vectorId"]: r for r in db.fetch_all(cur)}
+        if len(rows) != len(sigs) or any(r["status"] != HELD_STATUS for r in rows.values()):
+            return {"ok": False, "reason": "changed_meanwhile"}  # someone promoted, archived or removed one of them first: nothing is touched
+        cur.execute('UPDATE "ExecutiveMemory" SET "status" = %s, "context" = %s WHERE "vectorId" = %s', (SERVED_STATUS, _merged_context(rows[head]["context"], archived, len(sigs)), head))
+        cur.execute(f'UPDATE "ExecutiveMemory" SET "status" = %s WHERE "vectorId" IN ({",".join(["%s"] * len(archived))})', ("archived", *archived))
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+                    (actor, "memory_consolidation", "ExecutiveMemory", head[:60],
+                     db.json_param({"role": role, "merged": head, "archived": archived, "episodes": len(sigs), "clusters": 1, "applied": True})))
+        return {"ok": True}
+
+
+async def consolidate(role: str | None = None, *, actor: str = "ai_coo", apply: bool = True) -> dict[str, Any]:
+    """
+    Merge similar PROBATION memories (see the note above). ``role`` narrows it to one of the COO's roles (CAO, CTO, CMO). ``apply=False`` is a PREVIEW: it reads and
+    reports the merges it would make and changes nothing. NEVER RAISES. Returns {ok, applied, considered, clusters: [{role, merged, title, episodes, archive, done, reason}],
+    more_clusters, reason}. At most POLICY["consolidate"]["max_clusters"] merges per call; the rest wait for the next. In SHADOW mode nothing is ever on probation, so
+    this finds nothing.
+    """
+    if not isinstance(actor, str) or not actor.strip():
+        return {"ok": False, "applied": False, "reason": "actor_required"}
+    if not db.is_configured():
+        return {"ok": False, "applied": False, "reason": "database_not_configured"}
+    roles = _coo_roles()
+    if role is not None:
+        wanted = str(role).strip().upper()
+        if wanted not in roles:
+            return {"ok": False, "applied": False, "reason": "role_not_reviewed_by_coo"}
+        roles = [wanted]
+    try:
+        rows = await db.run(_episodes_sync, roles, HELD_LIMIT)
+    except StatusColumnMissing:
+        return {"ok": False, "applied": False, "reason": "status_column_missing"}
+    except Exception as exc:
+        logger.error("memory controller: could not read the probation memories to consolidate (%s)", type(exc).__name__)
+        return {"ok": False, "applied": False, "reason": "database_error"}
+    found = cluster_episodes(rows)
+    cap = POLICY["consolidate"]["max_clusters"]
+    plan = [{"role": c["role"], "merged": str(c["head"]["vectorId"]), "title": str(c["head"]["title"])[:120], "episodes": len(c["members"]),
+             "archive": [str(m["vectorId"]) for m in c["members"] if m is not c["head"]]} for c in found[:cap]]
+    result: dict[str, Any] = {"ok": True, "applied": False, "considered": len(rows), "clusters": plan, "more_clusters": max(0, len(found) - cap), "reason": None}
+    if not apply or not plan:
+        return result
+    result["applied"] = True
+    for item in plan:
+        try:
+            done = await db.run(_merge_sync, item["role"], item["merged"], item["archive"], actor.strip())
+        except Exception as exc:
+            logger.error("memory controller: could not merge a cluster of %s memories (%s)", item["role"], type(exc).__name__)
+            done = {"ok": False, "reason": "database_error"}
+        item["done"], item["reason"] = bool(done.get("ok")), done.get("reason")
+    logger.warning("memory controller: consolidation merged %d of %d cluster(s)", sum(1 for i in plan if i["done"]), len(plan))
+    return result
+
+
+def render_consolidation(result: dict[str, Any]) -> str:
+    """The result of consolidate() as plain text for the COO. Ids and titles of what was merged, never the memory texts."""
+    if not result.get("ok"):
+        return f"Memory consolidation did not run ({result.get('reason')}). Nothing was changed."
+    clusters = result.get("clusters") or []
+    if not clusters:
+        return f"Memory consolidation: nothing to merge ({result.get('considered', 0)} memories on probation were compared; none are similar enough). Nothing was changed."
+    verb = "merged" if result.get("applied") else "WOULD merge (preview, nothing changed)"
+    lines = [f"Memory consolidation {verb} {len(clusters)} cluster(s) from {result.get('considered', 0)} probation memories:"]
+    for c in clusters:
+        state = "" if not result.get("applied") else (" [done]" if c.get("done") else f" [NOT done: {c.get('reason')}]")
+        lines.append(f"- {c['role']}: kept {c['merged']} ('{c['title']}') as the one active memory; archived {len(c['archive'])} similar episode(s) "
+                     f"({', '.join(c['archive'][:3])}{', ...' if len(c['archive']) > 3 else ''}){state}")
+    if result.get("more_clusters"):
+        lines.append(f"{result['more_clusters']} more cluster(s) are waiting for the next run.")
+    lines.append("The archived episodes are kept (status 'archived'); each merge is on the audit record as memory_consolidation.")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------------------------------------ CALIBRATION: a person's approvals and rejections, counted on the memories they bear on
+# WHAT IT IS. ExecutiveMemory.calibrationScore is a plain integer counter: +step when a person APPROVES a request a memory plainly bears on, -step when one is REJECTED,
+# kept within POLICY["calibration"]["min"]..["max"]. It records how often a human agreed. It is NOT a probability, it does not say a memory is true, and NO gate reads it
+# yet (that is the point of a calibration hook: the number has to exist before anything can use it).
+# WHICH MEMORIES A DECISION TOUCHES. An approval has no link to a memory (the learning loop stores strategies, memories are a separate table). So the link is made by
+# words, deterministically: the ACTIVE memories of the same role as the agent that made the request, whose words are covered by the request's own text (action summary,
+# question, purpose, impact): at least min_shared words AND at least min_coverage of the memory's words. Best coverage first, at most max_memories. This is word overlap,
+# not meaning, so it can miss a memory that bears on a request in other words and can touch one that only shares vocabulary. The audit row lists which memory moved.
+# WHO CALIBRATES. A person's decision only: api/authorization.apply_decision calls it when ``remember`` is true (a delegated COO approval is not the CEO's own, the same
+# rule as the learning loop). It never raises and never blocks the decision.
+class CalibrationColumnMissing(Exception):
+    """ExecutiveMemory.calibrationScore does not exist on this database yet (the add_executive_memory_calibration_score migration is not applied)."""
+
+
+OUTCOMES = {"approved": 1, "rejected": -1}
+_OUTCOME_FOR_DECISION = {"approved": "Approved", "rejected": "Rejected"}
+_SIGNATURE = re.compile(r"^mem-[0-9a-f]{32}$")  # memory_tools.vector_id
+
+
+def _clamp_score(value: int) -> int:
+    cfg = POLICY["calibration"]
+    return max(cfg["min"], min(cfg["max"], value))
+
+
+def _calibrate_sync(signature: str, outcome: str, actor: str, audit_id: int | None) -> dict[str, Any]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute('SELECT "vectorId","status","calibrationScore" FROM "ExecutiveMemory" WHERE "vectorId" = %s FOR UPDATE', (signature,))
+        except Exception as exc:
+            if _undefined_column(exc):
+                raise CalibrationColumnMissing() from exc
+            raise
+        rows = db.fetch_all(cur)
+        if not rows:
+            return {"ok": False, "reason": "not_found"}
+        if rows[0]["status"] == "archived":
+            return {"ok": False, "reason": "archived"}
+        before = int(rows[0]["calibrationScore"] or 0)
+        after = _clamp_score(before + OUTCOMES[outcome] * POLICY["calibration"]["step"])
+        cur.execute('UPDATE "ExecutiveMemory" SET "calibrationScore" = %s WHERE "vectorId" = %s', (after, signature))
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+                    (actor, "memory_calibration", "ExecutiveMemory", signature[:60],
+                     db.json_param({"outcome": outcome, "from": before, "to": after, "audit_id": audit_id})))
+        return {"ok": True, "from": before, "to": after, "changed": after != before}
+
+
+async def calibrate(signature: str, outcome: str, actor: str = "ai_calibration", *, audit_id: int | None = None) -> dict[str, Any]:
+    """
+    Move ONE memory's calibrationScore: outcome 'approved' adds the step, 'rejected' subtracts it (clamped). Writes one ``memory_calibration`` AdminAuditLog row in the same
+    transaction (the signature, the outcome, the score before and after, the audit id; never any text). NEVER RAISES: returns {ok, ...} with a short ``reason`` when
+    nothing changed (bad_outcome, bad_signature, actor_required, database_not_configured, not_found, archived, calibration_column_missing, database_error).
+    """
+    if outcome not in OUTCOMES:
+        return {"ok": False, "reason": "bad_outcome"}
+    if not isinstance(signature, str) or not _SIGNATURE.match(signature.strip()):
+        return {"ok": False, "reason": "bad_signature"}
+    if not isinstance(actor, str) or not actor.strip():
+        return {"ok": False, "reason": "actor_required"}
+    if not db.is_configured():
+        return {"ok": False, "reason": "database_not_configured"}
+    keep_id = audit_id if isinstance(audit_id, int) and not isinstance(audit_id, bool) else None
+    try:
+        return await db.run(_calibrate_sync, signature.strip(), outcome, actor.strip()[:100], keep_id)
+    except CalibrationColumnMissing:
+        return {"ok": False, "reason": "calibration_column_missing"}
+    except Exception as exc:
+        logger.error("memory controller: could not calibrate a memory (%s)", type(exc).__name__)
+        return {"ok": False, "reason": "database_error"}
+
+
+def bears_on(memory: dict[str, Any], request_words: set[str]) -> tuple[int, float] | None:
+    """(shared words, coverage) if the request's words cover this memory by the calibration rule, else None. PURE: the whole link between a decision and a memory."""
+    cfg = POLICY["calibration"]
+    own = strategy_store.words(f"{memory.get('title') or ''} {memory.get('insight') or ''}")
+    shared = len(own & request_words)
+    if not own or shared < cfg["min_shared"] or shared / len(own) < cfg["min_coverage"]:
+        return None
+    return shared, round(shared / len(own), 3)
+
+
+def _calibration_rows_sync(audit_id: int, candidates: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "agentId","query","authorizationRequest","humanAction" FROM "AgentAuditLog" WHERE "id" = %s', (audit_id,))
+        found = db.fetch_all(cur)
+        if not found:
+            return None, []
+        cur.execute('SELECT "vectorId","title","insight" FROM "ExecutiveMemory" WHERE "role" = %s AND "status" = %s ORDER BY "createdAt" DESC,"vectorId" LIMIT %s',
+                    (str(found[0]["agentId"]).upper(), SERVED_STATUS, candidates))
+        return found[0], db.fetch_all(cur)
+
+
+def _nothing(reason: str, outcome: str | None = None) -> dict[str, Any]:
+    return {"ok": False, "outcome": outcome, "reason": reason, "matched": [], "moved": []}
+
+
+async def calibrate_for_audit(audit_id: int, outcome: str, actor: str | None = None) -> dict[str, Any]:
+    """
+    A person decided audit entry ``audit_id``: calibrate the active memories of that agent's role that the request bears on (see the note above). NEVER RAISES.
+    Returns {ok, outcome, matched: [signatures], moved: [{signature, from, to}], reason}. It refuses (reason decision_mismatch) when the STORED decision is not the one
+    reported, so a caller cannot move a score for a decision that was not made. No memory bears on most requests: ok with an empty ``matched`` is the common answer.
+    """
+    if outcome not in OUTCOMES:
+        return _nothing("bad_outcome")
+    if not db.is_configured():
+        return _nothing("database_not_configured", outcome)
+    try:
+        row, memories = await asyncio.wait_for(db.run(_calibration_rows_sync, int(audit_id), POLICY["calibration"]["candidates"]), timeout=4.0)
+        if row is None:
+            return _nothing("not_found", outcome)
+        if str(row["humanAction"]) != _OUTCOME_FOR_DECISION[outcome]:
+            return _nothing("decision_mismatch", outcome)
+        kept = strategy_store._summarise(row)
+        if kept is None:
+            return _nothing("no_request", outcome)
+        wanted = strategy_store.words(f"{kept[0]} {kept[1]}")
+        scored = [(found, m) for m in memories if (found := bears_on(m, wanted)) is not None]
+        scored.sort(key=lambda pair: (-pair[0][1], -pair[0][0], str(pair[1]["vectorId"])))
+        chosen = [str(m["vectorId"]) for _, m in scored[: POLICY["calibration"]["max_memories"]]]
+        who = f"ai_calibration:{actor}"[:100] if actor else "ai_calibration"
+        moved: list[dict[str, Any]] = []
+        for signature in chosen:
+            done = await calibrate(signature, outcome, who, audit_id=int(audit_id))
+            if done.get("ok"):
+                moved.append({"signature": signature, "from": done["from"], "to": done["to"]})
+            elif done.get("reason") == "calibration_column_missing":
+                return {"ok": False, "outcome": outcome, "reason": "calibration_column_missing", "matched": chosen, "moved": []}
+        return {"ok": True, "outcome": outcome, "matched": chosen, "moved": moved, "reason": None}
+    except asyncio.TimeoutError:
+        logger.error("memory controller: calibrating for audit #%s timed out; the decision is unaffected", audit_id)
+        return _nothing("timeout", outcome)
+    except Exception as exc:
+        logger.error("memory controller: could not calibrate for audit #%s (%s)", audit_id, type(exc).__name__)
+        return _nothing("database_error", outcome)
+
+
+
+

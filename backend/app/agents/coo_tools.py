@@ -56,7 +56,10 @@ logger = logging.getLogger(__name__)
 REVIEW_TOOL, AUDIT_TOOL = "review_executive_task", "get_all_audit_logs"
 NOTIFY_TOOL, REPORT_TOOL = "notify_ceo_of_critical_decision", "generate_audit_report"
 PROMOTE_TOOL = "promote_memory"
-TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL, PROMOTE_TOOL)
+CONSOLIDATE_TOOL = "consolidate_memories"
+TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL, PROMOTE_TOOL, CONSOLIDATE_TOOL)
+MAX_CONSOLIDATIONS_PER_TURN = 2
+CONSOLIDATE_TIMEOUT_SECONDS = 20.0  # a consolidation reads and writes rows only (no model, no embedding); past this the report is returned without it
 PROMOTE_LOG_ACTION = "coo_memory_promotion"  # this tool's own AdminAuditLog row (the status change itself is the controller's memory_status_change row)
 PROMOTE_ACTOR = "ai_coo"  # who the status change is recorded as (the same ai_<role> pattern the memory tools use)
 PROMOTE_REASON = "promoted from probation by the COO (promote_memory)"
@@ -131,6 +134,12 @@ SPECS: list[dict[str, Any]] = [
           "to you, you cannot guess it. You can promote the CAO's, CTO's and CMO's memories only: your own are the CEO's to review, and an archived memory stays archived. "
           "It needs the same switch as approvals. It records who promoted what, never the memory's text.",
           {"signature": {"type": "string", "description": "The memory's id, e.g. mem-0123456789abcdef0123456789abcdef."}}, ["signature"]),
+    _spec(CONSOLIDATE_TOOL,
+          "Merge SIMILAR executive memories that are on probation into ONE active memory per group, and archive the other episodes (they are kept, never deleted). Similarity is a fixed "
+          "word-overlap rule, so the same memories always merge the same way; the kept memory is the best-worded one, unchanged. Only the CAO's, CTO's and CMO's memories (your own are "
+          "the CEO's). preview=true shows what WOULD merge and changes nothing; otherwise it needs the same switch as approvals. Every merge is on the audit record (memory_consolidation).",
+          {"role": {"type": "string", "enum": ["CAO", "CTO", "CMO"], "description": "Optional: only this role's memories. Left out, all three."},
+           "preview": {"type": "boolean", "description": "True to only show what would be merged."}}, []),
 ]
 
 
@@ -392,9 +401,69 @@ async def notify_ceo_of_critical_decision(task_id: Any, explanation: Any, recomm
 
 
 async def generate_audit_report(period: Any) -> Result:
-    """The code-written audit report for a day, week or month. NEVER RAISES. Returns (text for the model, ok, target, rows)."""
+    """
+    The code-written audit report for a day, week or month. NEVER RAISES. Returns (text for the model, ok, target, rows).
+    A SUCCESSFUL report also triggers the memory consolidation (see _consolidation_after_report): similar probation memories are merged, and the report says so.
+    """
     text, ok = await audit_report.generate(period)
+    if ok:
+        note = await _consolidation_after_report()
+        if note:
+            text = f"{text}\n\n{note}"
     return text, ok, "audit_report", None
+
+
+async def _consolidation_after_report() -> str | None:
+    """
+    The consolidation that runs when the COO generates its audit report. Best effort and never raises: the report must come back whatever happens here.
+    * the COO is switched off, or its kill state cannot be read: nothing runs and nothing is said (a killed agent has no memory access).
+    * COO_AUTO_APPROVAL on: consolidate for real, and report what was merged.
+    * COO_AUTO_APPROVAL off (as shipped): only a PREVIEW, so the report says what is waiting without changing anything.
+    Nothing to merge (the usual answer, and always in shadow mode, where nothing is held) adds no line to the report.
+    """
+    try:
+        if not db.is_configured() or await memory_tools.switched_off(ROLE):
+            return None
+        from app.agents import operational_approval as oa
+
+        live = oa.enabled()
+        result = await asyncio.wait_for(memory_controller.consolidate(actor=PROMOTE_ACTOR, apply=live), timeout=CONSOLIDATE_TIMEOUT_SECONDS)
+        if not result.get("ok") or not result.get("clusters"):
+            return None
+        return memory_controller.render_consolidation(result) + ("" if live else f"\nPreview only: COO approval authority is switched OFF ({oa.ENV_SWITCH} is not on), so nothing was merged.")
+    except Exception as exc:  # the report is already written; consolidation is an extra
+        logger.error("coo_tools: the consolidation after the audit report failed (%s); the report is returned without it", type(exc).__name__)
+        return None
+
+
+async def consolidate_memories(role: Any = None, preview: Any = None) -> Result:
+    """
+    Merge similar PROBATION memories into one active memory and archive the raw episodes (controller.consolidate). NEVER RAISES. Returns (text, ok, target, rows).
+    Refused, with a plain reason and nothing changed: a role the COO does not review, no database, a switched-off COO or an unreadable kill state (fail closed), and, unless
+    ``preview`` is true, the COO_AUTO_APPROVAL switch being off. A preview only reads.
+    """
+    target = "memory:consolidate"
+    wanted = None
+    if role is not None and not (isinstance(role, str) and not role.strip()):
+        wanted = role.strip().upper() if isinstance(role, str) else ""
+        if wanted not in ("CAO", "CTO", "CMO"):
+            return _fail("ERROR: role must be CAO, CTO or CMO (or left out for all three). Your own memories are the CEO's to review. Nothing was changed.", target)
+    if preview is not None and not isinstance(preview, bool):
+        return _fail("ERROR: preview must be true or false. Nothing was changed.", target)
+    if not db.is_configured():
+        return _fail("ERROR: the database is not available, so nothing was consolidated.", target)
+    off = await memory_tools.switched_off(ROLE)  # the kill switch is never shadowed or switched off: a killed COO has no memory access
+    if off:
+        return _fail(f"NOT CONSOLIDATED: {off}", target)
+    from app.agents import operational_approval as oa
+
+    if not preview and not oa.enabled():
+        return _fail(f"NOT CONSOLIDATED: COO approval authority is switched OFF ({oa.ENV_SWITCH} is not on), so nothing was merged. Ask again with preview=true to see what would be "
+                     "merged, and tell the CEO plainly that you could not merge it.", target)
+    result = await memory_controller.consolidate(wanted, actor=PROMOTE_ACTOR, apply=not preview)
+    text = memory_controller.render_consolidation(result)
+    merged = sum(1 for c in (result.get("clusters") or []) if c.get("done"))
+    return text, bool(result.get("ok")), target, merged if result.get("applied") else len(result.get("clusters") or [])
 
 
 # ------------------------------------------------------------------------------------------------ promote_memory
@@ -526,6 +595,11 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> Re
                 return _fail(f"Promotion limit reached ({MAX_PROMOTIONS_PER_TURN} per answer). Tell the CEO which memories are still on probation.", "memory")
             outcome.memory_promotions = getattr(outcome, "memory_promotions", 0) + 1
             return await promote_memory(args.get("signature"))
+        if name == CONSOLIDATE_TOOL:
+            if getattr(outcome, "memory_consolidations", 0) >= MAX_CONSOLIDATIONS_PER_TURN:
+                return _fail(f"Consolidation limit reached ({MAX_CONSOLIDATIONS_PER_TURN} per answer). Tell the CEO which memories are still on probation.", "memory")
+            outcome.memory_consolidations = getattr(outcome, "memory_consolidations", 0) + 1
+            return await consolidate_memories(args.get("role"), args.get("preview"))
         if getattr(outcome, "audit_queries", 0) >= MAX_AUDIT_QUERIES_PER_TURN:
             return _fail(f"Audit-read limit reached ({MAX_AUDIT_QUERIES_PER_TURN} per answer). Work with what you have already read.", "audit_log")
         outcome.audit_queries = getattr(outcome, "audit_queries", 0) + 1

@@ -146,6 +146,13 @@ async def apply_decision(audit_id: int, action: str, actor: str, *, remember: bo
         # runs right after the decision is recorded and BEFORE anything executes. It never raises and never blocks: a failure to
         # remember is logged and the approval, and any pull request, carry on exactly as before. A rejection saves nothing.
         body["strategy_memory"] = await memory_controller.save_approved_strategy(audit_id, actor) if remember else "skipped_delegated"
+    if remember:
+        # CALIBRATION: a person's decision is counted on the memories it bears on (ExecutiveMemory.calibrationScore: +1 approved, -1 rejected). A delegated decision
+        # (remember=False) is not the CEO's own, as with the learning loop above. It never raises and never blocks: the decision is already recorded and stands.
+        try:
+            await memory_controller.calibrate_for_audit(audit_id, "approved" if action == "approve" else "rejected", actor)
+        except Exception as exc:
+            logger.error("authorization: could not calibrate memory for audit #%s (%s)", audit_id, type(exc).__name__)
     if action == "approve":  # a rejection never executes anything
         outcome = await _execute_if_planned(audit_id, actor, str(row["agentId"]))
         if outcome is not None:

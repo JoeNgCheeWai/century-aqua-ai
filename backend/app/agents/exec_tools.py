@@ -74,6 +74,7 @@ class ExecOutcome:
     ceo_notifications: int = 0
     audit_queries: int = 0
     memory_promotions: int = 0  # promote_memory (coo_tools.py): how many memories the COO promoted from probation this answer, so code can bound it
+    memory_consolidations: int = 0  # consolidate_memories (coo_tools.py): how many consolidation runs the COO made this answer, so code can bound it
     # submit_plan_for_approval (cto_tools.py) for the CAO and the CMO: the validated request it STAGED. The agent stores it with the answer, because the
     # audit row it belongs to does not exist until the answer is recorded.
     plan_request: dict[str, Any] | None = None

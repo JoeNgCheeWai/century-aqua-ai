@@ -242,6 +242,8 @@ DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     "agent_kill": ("killedAt",),
     "agent_restore": ("killedBy",),
     "memory_status_change": ("from", "to"),
+    "memory_calibration": ("outcome", "from", "to", "audit_id"),
+    "memory_consolidation": ("role", "merged", "archived", "episodes", "clusters", "applied"),
     "memory_decision": ("mode", "op", "store", "decision", "reasons", "would_block", "enforced", "blocked", "held_on_probation", "salience"),
     "council_governance": ("session_id", "status", "tier", "requested_agents", "seated_agents", "gaps", "stages_gated", "model_calls", "input_tokens",
                            "output_tokens", "logged_turns_by_agent", "flat_cost_usd", "cost_basis", "delivery", "gate"),
