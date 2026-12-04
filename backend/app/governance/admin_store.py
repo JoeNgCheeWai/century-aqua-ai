@@ -334,6 +334,7 @@ def _count_status(status: str) -> str:
 _USAGE_COLUMNS = ", ".join([
     "COUNT(*) AS runs", _sum_meta("attempts") + " AS api_calls", _sum_meta("input_tokens") + " AS input_tokens",
     _sum_meta("output_tokens") + " AS output_tokens", _sum_meta("thinking_tokens") + " AS thinking_tokens", _sum_meta("cost_usd") + " AS cost_usd",
+    _sum_meta("cache_creation_input_tokens") + " AS cache_creation_input_tokens", _sum_meta("cache_read_input_tokens") + " AS cache_read_input_tokens",
     "COUNT(*) FILTER (WHERE \"executionMeta\"->>'cost_usd' IS NULL) AS rows_missing_cost",
     _count_status("success") + " AS success", _count_status("failed") + " AS failed", _count_status("blocked_by_kill_switch") + " AS blocked",
 ])

@@ -28,6 +28,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cao_agent, coo_agent, cmo_agent, cto_agent  # noqa: E402
 from app.governance import strategy_store  # noqa: E402
 from tests.test_mission_control_api import COUNCIL_KEY, DB_READY, LOCAL_URL, TAG, _cleanup, _insert_audit, _sql  # noqa: E402
@@ -50,7 +51,7 @@ class FakeModel:
         self.messages = SimpleNamespace(create=self._create)
 
     async def _create(self, **kwargs):
-        self.systems.append(kwargs.get("system", ""))
+        self.systems.append(system_text(kwargs.get("system", "")))
         return SimpleNamespace(content=[SimpleNamespace(type="text", text=ANSWER)], stop_reason="end_turn")
 
 

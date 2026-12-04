@@ -29,6 +29,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import council  # noqa: E402
 from app.prompts import council_prompts as prompts  # noqa: E402
 from tests.test_council_protocol import ALL, FakeModel, QUERY, run, turn  # noqa: E402
@@ -53,7 +54,7 @@ class RefusingModel(FakeModel):
     """A model that refuses EVERY call, exactly as the production model did."""
 
     async def _create(self, **kw):
-        self.calls.append({"kind": self._kind(kw["messages"][0]["content"]), "agent": "?", "max_tokens": kw["max_tokens"], "system": kw["system"],
+        self.calls.append({"kind": self._kind(kw["messages"][0]["content"]), "agent": "?", "max_tokens": kw["max_tokens"], "system": system_text(kw["system"]),
                            "thinking": kw.get("thinking", "<not sent>")})
         return SimpleNamespace(**REFUSAL)
 
@@ -64,7 +65,7 @@ class RefusesOnlyTheNewWording(FakeModel):
     BANNED = ("private working", "behind a toggle")
 
     async def _create(self, **kw):
-        if any(phrase in kw["messages"][0]["content"] or phrase in kw["system"] for phrase in self.BANNED):
+        if any(phrase in kw["messages"][0]["content"] or phrase in system_text(kw["system"]) for phrase in self.BANNED):
             return SimpleNamespace(**REFUSAL)
         return await super()._create(**kw)
 
@@ -124,7 +125,7 @@ class RefusalIsDiagnosedTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_reason_tells_a_cut_off_reply_from_a_refusal_from_a_crash_from_garbage(self):
         class Mixed(FakeModel):
             async def _create(self, **kw):
-                agent = next(a for a in ALL if f"You are AI_{a.upper()}" in kw["system"])
+                agent = next(a for a in ALL if f"You are AI_{a.upper()}" in system_text(kw["system"]))
                 if agent == "cao":
                     return SimpleNamespace(**REFUSAL)
                 if agent == "cto":
@@ -225,7 +226,7 @@ class NewPromptStructureSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_chair_is_validated_the_session_needs_the_coo_among_the_usable_proposals(self):
         class ChairRefused(FakeModel):
             async def _create(self, **kw):
-                if "You are AI_COO" in kw["system"] and "COUNCIL TURN" in kw["messages"][0]["content"]:
+                if "You are AI_COO" in system_text(kw["system"]) and "COUNCIL TURN" in kw["messages"][0]["content"]:
                     return SimpleNamespace(**REFUSAL)
                 return await super()._create(**kw)
 
@@ -260,7 +261,7 @@ class NewPromptStructureSessionTests(unittest.IsolatedAsyncioTestCase):
 
         class Spy(FakeModel):
             async def _create(self, **kw):
-                seen.append(kw["messages"][0]["content"] + kw["system"])
+                seen.append(kw["messages"][0]["content"] + system_text(kw["system"]))
                 return await super()._create(**kw)
 
         asyncio.run(run(Spy()))

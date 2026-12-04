@@ -393,7 +393,7 @@ class KillSwitchFailsClosedTests(GovernanceTestCase):
 
 
 META_KEYS = {"orchestration_id", "status", "input_tokens", "output_tokens", "thinking_tokens", "cost_usd", "attempts", "error", "user_tier",
-             "query_preview", "model", "attempt_log"}
+             "query_preview", "model", "attempt_log", "cache_creation_input_tokens", "cache_read_input_tokens", "cache_hit"}
 
 
 class AuditEntryTests(GovernanceTestCase):

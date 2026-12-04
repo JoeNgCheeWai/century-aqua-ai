@@ -214,9 +214,11 @@ class TokenLedgerTests(AdminCase):
         self.assertEqual(body["period"]["days"], 30.0)
         self.assertIn("not token pricing", body["cost_basis"])
         self.assertEqual(body["totals"], {"runs": 3, "api_calls": 4, "input_tokens": 300, "output_tokens": 90, "thinking_tokens": 0, "cost_usd": 0.035,
+                                          "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_hit_rate": 0.0,
                                           "rows_missing_cost": 0, "by_status": {"success": 2, "failed": 1, "blocked_by_kill_switch": 0}})
         self.assertEqual(body["group_by"], "agent")
         self.assertEqual(body["groups"], [{"key": "cao", "runs": 3, "api_calls": 4, "input_tokens": 300, "output_tokens": 90, "thinking_tokens": 0, "cost_usd": 0.035,
+                                           "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_hit_rate": 0.0,
                                            "failed": 1, "blocked": 0}])
 
     def test_the_donation_payouts_are_their_own_object_and_never_part_of_the_cost(self):

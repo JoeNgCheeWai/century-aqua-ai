@@ -122,13 +122,15 @@ async def record_session(session_id: str, details: dict[str, Any]) -> bool:
 
 
 async def record_agent_run(agent_id: str, *, session_id: str, stage: str, domain: str | None, status: str, query: str, response: str,
-                           input_tokens: int, output_tokens: int, thinking_tokens: int, tier: str, model: str, error: str | None = None) -> int | None:
+                           input_tokens: int, output_tokens: int, thinking_tokens: int, tier: str, model: str, error: str | None = None,
+                           cache_creation_input_tokens: int = 0, cache_read_input_tokens: int = 0) -> int | None:
     """One AgentAuditLog row for one consultation model call, shaped like an executor run. Returns the audit id, or None. NEVER RAISES."""
     try:
         meta = audit.execution_meta(
             orchestration_id=session_id, status=status, input_tokens=input_tokens, output_tokens=output_tokens, thinking_tokens=thinking_tokens,
             cost_usd=flat_cost(agent_id) if status == "success" or status == "failed" else 0.0, attempts=0 if status == executor.BLOCKED_STATUS else 1,
             error=error, user_tier=tier, query_preview=query[: audit.PREVIEW_CHARS], model=model, attempt_log=[],
+            cache_creation_input_tokens=cache_creation_input_tokens, cache_read_input_tokens=cache_read_input_tokens,
         )
         meta["stage"], meta["domain"] = stage, domain
         return await asyncio.wait_for(audit.record_execution(agent_id, "council", query, response, meta), timeout=AGENT_AUDIT_TIMEOUT_SECONDS)

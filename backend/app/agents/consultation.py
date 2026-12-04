@@ -103,6 +103,7 @@ async def _run_subtask(ctx: ConsultContext, task: ctxmod.SubTask, budget: counci
     if reply is not None:
         turn = council.normalize_turn(task.agent_id, reply.text)
         task.input_tokens, task.output_tokens, task.thinking_tokens = reply.input_tokens, reply.output_tokens, reply.thinking_tokens
+        task.cache_creation_input_tokens, task.cache_read_input_tokens = reply.cache_creation_input_tokens, reply.cache_read_input_tokens
         task.stop_reason = reply.stop_reason
         if turn["valid"] and not reply.truncated:
             task.status, task.turn = ctxmod.COMPLETED, turn
@@ -117,7 +118,8 @@ async def _run_subtask(ctx: ConsultContext, task: ctxmod.SubTask, budget: counci
     task.audit_id = await governance.record_agent_run(
         task.agent_id, session_id=ctx.orchestration_id, stage=STAGE_SUBTASK, domain=task.domain, status=audit_status, query=ctx.query,
         response=(reply.text if reply is not None else "") or "", input_tokens=task.input_tokens, output_tokens=task.output_tokens,
-        thinking_tokens=task.thinking_tokens, tier=ctx.tier, model=council.COUNCIL_MODEL, error=task.error)
+        thinking_tokens=task.thinking_tokens, tier=ctx.tier, model=council.COUNCIL_MODEL, error=task.error,
+        cache_creation_input_tokens=task.cache_creation_input_tokens, cache_read_input_tokens=task.cache_read_input_tokens)
 
 
 def _report(ctx: ConsultContext, status: str, delivery: str, reason: str | None, started: float) -> dict[str, Any]:

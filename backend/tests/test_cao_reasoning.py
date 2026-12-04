@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 from dotenv import dotenv_values  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import cao_agent, cao_reasoning  # noqa: E402
 from app.governance import audit, db  # noqa: E402
@@ -241,7 +242,7 @@ class CaoEndpointTests(unittest.TestCase):
             self.assertIn(key, body)
         self.assertEqual(body["reply"], body["response"])  # old callers keep working
         self.assertIn("Recommendation for human review:", body["response"])
-        self.assertTrue(calls[0]["system"].startswith("EXECUTIVE CONSTITUTION"))
+        self.assertTrue(system_text(calls[0]["system"]).startswith("EXECUTIVE CONSTITUTION"))
         self.assertEqual(calls[0]["messages"][-1], {"role": "user", "content": QUERY})
 
     def test_reasoning_chain_has_three_to_five_steps_plus_the_three_closing_entries(self):

@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import base_constitution as bc  # noqa: E402
 from app.agents import council  # noqa: E402
 from app.governance import council_store  # noqa: E402
@@ -137,7 +138,7 @@ class FakeModel:
         return "revision" if "THE CHAIR ASKS YOU" in user else "turn"
 
     async def _create(self, **kw):
-        user, system = kw["messages"][0]["content"], kw["system"]
+        user, system = kw["messages"][0]["content"], system_text(kw["system"])
         kind = self._kind(user)
         agent = next((a for a in ALL if f"You are AI_{a.upper()}" in system), "?")
         self.calls.append({"kind": kind, "agent": agent, "max_tokens": kw["max_tokens"], "system": system,
@@ -224,8 +225,8 @@ class HappyPathTests(unittest.IsolatedAsyncioTestCase):
         model = FakeModel()
         await run(model)
         for call in model.calls:
-            self.assertIn("CLAUSE 17", call["system"])
-            self.assertLess(len(call["system"]) // 4, 2500)  # compact role card, not a 5-7k token solo prompt
+            self.assertIn("CLAUSE 17", system_text(call["system"]))
+            self.assertLess(len(system_text(call["system"])) // 4, 2500)  # compact role card, not a 5-7k token solo prompt
 
     async def test_dissent_is_preserved_and_labelled(self):
         model = FakeModel(synth=synthesis(2, dissent_from=["cmo"], unresolved_objection="CMO wants an earlier date"),
@@ -587,7 +588,7 @@ class ParallelFanOutTests(unittest.IsolatedAsyncioTestCase):
     async def test_one_agent_failing_in_round_one_degrades_instead_of_failing_the_session(self):
         class Flaky(FakeModel):
             async def _create(self, **kw):
-                if "AI_CMO" in kw["system"] and "COUNCIL TURN" in kw["messages"][0]["content"]:
+                if "AI_CMO" in system_text(kw["system"]) and "COUNCIL TURN" in kw["messages"][0]["content"]:
                     raise RuntimeError("upstream exploded")
                 return await super()._create(**kw)
 
@@ -1046,7 +1047,7 @@ class AnyCombinationSessionTests(unittest.IsolatedAsyncioTestCase):
         original = model._create
 
         async def spy(**kw):
-            captured.append((kw["system"], kw["messages"][0]["content"]))
+            captured.append((system_text(kw["system"]), kw["messages"][0]["content"]))
             return await original(**kw)
 
         model.messages.create = spy

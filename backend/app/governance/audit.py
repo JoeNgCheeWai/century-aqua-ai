@@ -240,6 +240,8 @@ def execution_meta(
     model: str | None = None,
     attempt_log: list[dict[str, Any]] | None = None,
     thinking_tokens: int = 0,
+    cache_creation_input_tokens: int = 0,
+    cache_read_input_tokens: int = 0,
 ) -> dict[str, Any]:
     """
     The executionMeta object. ``attempts`` is the number of API calls made; ``error`` is a short code, never raw provider text.
@@ -247,6 +249,10 @@ def execution_meta(
     ``thinking_tokens`` is the part of ``output_tokens`` the model spent on hidden thinking (usage.output_tokens_details.thinking_tokens), summed
     over every attempt. It is recorded because thinking counts against max_tokens: a model that thinks can use up a whole cap before it writes
     one visible word, and without this number that looks like "the answer was too long".
+
+    ``cache_creation_input_tokens`` and ``cache_read_input_tokens`` are the parts of ``input_tokens`` that were written to and read from Anthropic's
+    prompt cache (``input_tokens`` is the TOTAL input, so the uncached part is the difference). ``cache_hit`` is true when anything was read.
+    They are 0 for a call that did not use the cache, and for every row written before prompt caching existed (those rows simply lack the keys).
     """
     if status not in EXECUTION_STATUSES:
         raise ValueError(f"execution status must be one of {EXECUTION_STATUSES}")
@@ -256,6 +262,9 @@ def execution_meta(
         "input_tokens": int(input_tokens),
         "output_tokens": int(output_tokens),
         "thinking_tokens": int(thinking_tokens or 0),
+        "cache_creation_input_tokens": max(0, int(cache_creation_input_tokens or 0)),
+        "cache_read_input_tokens": max(0, int(cache_read_input_tokens or 0)),
+        "cache_hit": int(cache_read_input_tokens or 0) > 0,
         "cost_usd": round(float(cost_usd), 6),
         "attempts": int(attempts),
         "error": None if error is None else str(error)[:MAX_ERROR_CHARS],

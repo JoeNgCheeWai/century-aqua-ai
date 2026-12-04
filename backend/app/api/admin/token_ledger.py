@@ -38,10 +38,16 @@ def _num(value: Any) -> int:
     return int(value or 0)
 
 
+def _cache(row: dict[str, Any]) -> dict[str, Any]:
+    """Prompt-cache figures. ``input_tokens`` is the TOTAL input, so hit_rate = reads / input. Rows from before caching simply add 0."""
+    written, read, total = _num(row.get("cache_creation_input_tokens")), _num(row.get("cache_read_input_tokens")), _num(row["input_tokens"])
+    return {"cache_creation_input_tokens": written, "cache_read_input_tokens": read, "cache_hit_rate": round(read / total, 4) if total > 0 else 0.0}
+
+
 def _usage(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "runs": _num(row["runs"]), "api_calls": _num(row["api_calls"]), "input_tokens": _num(row["input_tokens"]), "output_tokens": _num(row["output_tokens"]),
-        "thinking_tokens": _num(row["thinking_tokens"]), "cost_usd": round(float(row["cost_usd"] or 0), 4),
+        "thinking_tokens": _num(row["thinking_tokens"]), "cost_usd": round(float(row["cost_usd"] or 0), 4), **_cache(row),
     }
 
 

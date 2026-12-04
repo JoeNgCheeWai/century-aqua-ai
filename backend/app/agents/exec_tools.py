@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
-from app.agents import coo_tools, cto_tools, knowledge_queue, memory_tools
+from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
 
@@ -348,12 +348,12 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     """
     outcome = ExecOutcome(role)
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
-        return await client.messages.create(model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
+        return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
 
     common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": [*(extra_tools or []), *SPECS[role]]}
     log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix)
     convo = list(messages)
-    response = await client.messages.create(messages=convo, **common)
+    response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):
         if response.stop_reason != "tool_use":
             return response, outcome
@@ -368,10 +368,10 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
         if not results:
             return response, outcome
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
-        response = await client.messages.create(messages=convo, **common)
+        response = await llm_cache.create(client, messages=convo, **common)
     if response.stop_reason == "tool_use":
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."}
                    for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
-        response = await client.messages.create(messages=convo, tool_choice={"type": "none"}, **common)
+        response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
     return response, outcome

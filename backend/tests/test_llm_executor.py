@@ -23,6 +23,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from fastapi.testclient import TestClient  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents.registry import AGENTS, PUBLIC_AGENTS, spec  # noqa: E402
 from app.main import app  # noqa: E402
 from app.orchestration import llm_executor as lx  # noqa: E402
@@ -66,7 +67,7 @@ class FakeAnthropic:
     def agent_of(self, params):
         # The JSON-mode prompt is the base prompt plus an appended format instruction, so the base is always a prefix.
         for agent, base in BASE_PROMPTS.items():
-            if params["system"].startswith(base):
+            if system_text(params["system"]).startswith(base):
                 return agent
         raise AssertionError("a call whose system prompt belongs to no known agent")
 
@@ -353,7 +354,7 @@ class SystemPromptTests(ExecutorTestCase):
         fake = FakeAnthropic()
         execute(STRATEGIC, "consultation", fake)
         for call in fake.calls:
-            self.assertEqual(call["system"], BASE_PROMPTS[call["agent"]])  # no JSON note: enforce_json_schema is False here
+            self.assertEqual(system_text(call["system"]), BASE_PROMPTS[call["agent"]])  # no JSON note: enforce_json_schema is False here
         self.assertEqual({c["agent"] for c in fake.calls}, {"cao", "cmo", "coo"})
 
     def test_an_agent_without_a_prompt_module_fails_alone_with_no_api_call(self):
@@ -399,7 +400,7 @@ class JsonSchemaEnforcementTests(ExecutorTestCase):
     def test_the_json_instruction_is_added_to_the_system_prompt_when_enforced(self):
         fake = FakeAnthropic({"cto": [reply(VALID_CTO_JSON)]})
         execute(CODE_EDIT, "internal", fake)
-        system = fake.calls[0]["system"]
+        system = system_text(fake.calls[0]["system"])
         self.assertTrue(system.startswith(BASE_PROMPTS["cto"]))
         self.assertIn(lx.JSON_INSTRUCTION, system)
         self.assertIn('"risk_level"', system)  # the schema text is in the prompt too
@@ -409,7 +410,7 @@ class JsonSchemaEnforcementTests(ExecutorTestCase):
         execute(STRATEGIC, "consultation", fake)
         for call in fake.calls:
             self.assertNotIn("output_config", call)
-            self.assertNotIn(lx.JSON_INSTRUCTION, call["system"])
+            self.assertNotIn(lx.JSON_INSTRUCTION, system_text(call["system"]))
 
     def test_the_flag_in_the_plan_is_what_decides(self):
         fake = FakeAnthropic({"cto": [reply(VALID_CTO_JSON)]})
@@ -418,7 +419,7 @@ class JsonSchemaEnforcementTests(ExecutorTestCase):
         fake = FakeAnthropic()
         execute(FACTUAL, "free", fake, enforce_json_schema=True)
         self.assertNotIn("output_config", fake.calls[0])  # no schema exists for dr_aqua: it is instructed and checked by parsing
-        self.assertIn(lx.JSON_INSTRUCTION, fake.calls[0]["system"])
+        self.assertIn(lx.JSON_INSTRUCTION, system_text(fake.calls[0]["system"]))
 
     def test_a_non_cto_agent_is_json_checked_by_parsing_when_enforced(self):
         fake = FakeAnthropic({"dr_aqua": [reply("not json at all"), reply('{"answer": "ok"}')]})
@@ -430,7 +431,7 @@ class JsonSchemaEnforcementTests(ExecutorTestCase):
         execute(CODE_EDIT, "internal", fake)
         first, second = fake.calls
         self.assertEqual(first["output_config"], second["output_config"])
-        self.assertEqual(first["system"], second["system"])
+        self.assertEqual(system_text(first["system"]), system_text(second["system"]))
         self.assertEqual(first["model"], second["model"])
         self.assertNotEqual(first["max_tokens"], second["max_tokens"])
 

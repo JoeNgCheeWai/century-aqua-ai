@@ -16,6 +16,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import consult_context as cc  # noqa: E402
 from app.agents import consultation, council, decomposer, registry  # noqa: E402
 from app.agents import council_governance as gov  # noqa: E402
@@ -172,8 +173,8 @@ class PipelineTests(PipelineBase):
     async def test_each_sub_task_prompt_carries_its_domain_the_wrapped_question_and_the_councils_own_contract(self):
         _, model, _ = await self.consult()
         for call in model.calls:
-            self.assertIn("CLAUSE 17", call["system"])
-            self.assertLess(len(call["system"]) // 4, 2500)  # the Council's compact prompt, not a solo prompt
+            self.assertIn("CLAUSE 17", system_text(call["system"]))
+            self.assertLess(len(system_text(call["system"])) // 4, 2500)  # the Council's compact prompt, not a solo prompt
             self.assertEqual(call["max_tokens"], council.TURN_MAX_TOKENS)  # the cap is not raised
 
     def test_a_question_cannot_close_the_data_block_early(self):
@@ -219,7 +220,7 @@ class PipelineTests(PipelineBase):
     async def test_a_call_that_raises_is_a_gap_with_the_type_only_never_the_providers_text(self):
         class Boom(FakeModel):
             async def _create(self, **kw):
-                if "You are AI_CMO" in kw["system"]:
+                if "You are AI_CMO" in system_text(kw["system"]):
                     raise RuntimeError("SECRET-PROVIDER-DETAIL")
                 return await super()._create(**kw)
 

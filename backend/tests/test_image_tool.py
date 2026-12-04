@@ -25,6 +25,7 @@ if str(BACKEND_DIR) not in sys.path:
 import requests  # noqa: E402
 from vercel.blob import sync as vercel_blob_sync  # noqa: E402
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cmo_agent, cmo_authorization, image_tool, tools  # noqa: E402
 
 FAKE_KEY = "sk-" + "Z" * 40
@@ -412,7 +413,7 @@ class CmoEndToEndTests(GuardedTestCase):
         result, client = self.ask([_tool_reply("a calm blue hero banner"), _text_reply(_cmo_answer([BLOB_URL]))])
         self.assertEqual(result.authorization_request["mockup_urls"], [BLOB_URL])
         self.assertEqual(self.blob.calls[0]["access"], "public")
-        self.assertIn("generate_image", client.calls[0]["system"])
+        self.assertIn("generate_image", system_text(client.calls[0]["system"]))
         self.assertEqual(result.authorization_request["status"], "pending_human_approval")
         self.assertFalse(result.authorization_request["executed"])
 

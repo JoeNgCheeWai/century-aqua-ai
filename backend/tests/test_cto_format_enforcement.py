@@ -27,6 +27,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents.llm_cache import text_of as system_text  # noqa: E402
 from app.agents import cto_agent, cto_response_validator as v  # noqa: E402
 from app.governance.scoring import score_response  # noqa: E402
 from tests.test_cto_reads_before_writing import QUERY, ScriptedClient, answer, text_reply, tool_reply  # noqa: E402
@@ -145,7 +146,7 @@ class ThroughTheRealCtoTests(GuardedTestCase):
         retry = client.calls[1]
         self.assertNotIn("tools", retry)  # it cannot start a read or a plan submission
         self.assertEqual(retry["max_tokens"], cto_agent.CTO_MAX_TOKENS)
-        self.assertEqual(retry["system"], client.calls[0]["system"])
+        self.assertEqual(system_text(retry["system"]), system_text(client.calls[0]["system"]))
 
     def test_a_too_long_answer_gets_the_length_message(self):
         _, client = self.ask([reply(LONG), reply(SHORT)])

@@ -37,6 +37,8 @@ class SubTask:
     input_tokens: int = 0
     output_tokens: int = 0
     thinking_tokens: int = 0
+    cache_creation_input_tokens: int = 0  # of input_tokens: written to Anthropic's prompt cache
+    cache_read_input_tokens: int = 0  # of input_tokens: read from it
     stop_reason: str | None = None
     audit_id: int | None = None
     error: str | None = None
