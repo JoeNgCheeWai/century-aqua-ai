@@ -42,6 +42,7 @@ from typing import Any
 
 from anthropic import AsyncAnthropic, transform_schema
 
+from app.agents import llm_cache
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cto_schemas import CTOProposalSchema
 from app.agents.model_tiers import tier_model
@@ -146,8 +147,11 @@ def _text_of(response: Any) -> str:
 
 
 def _usage_of(response: Any) -> tuple[int, int]:
+    """(input, output) tokens. ``input`` is the TOTAL input (uncached + cache writes + cache reads, see llm_cache): with no caching it is exactly the
+    API's input_tokens, as before. The cache breakdown is ``llm_cache.cache_usage_of``."""
     usage = getattr(response, "usage", None)
-    return int(getattr(usage, "input_tokens", 0) or 0), int(getattr(usage, "output_tokens", 0) or 0)
+    write, read = llm_cache.cache_usage_of(response)
+    return llm_cache.total_input(int(getattr(usage, "input_tokens", 0) or 0), write, read), int(getattr(usage, "output_tokens", 0) or 0)
 
 
 def _thinking_tokens_of(response: Any) -> int:
@@ -203,6 +207,7 @@ async def run_agent(agent_id: str, query: str, *, model: str, enforce_json: bool
     entry: dict[str, Any] = {
         "name": agent_id, "status": "failed", "response": FAILED_RESPONSE, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0,
         "model": model, "attempts": [], "error": None, "max_output_tokens": max_tokens, "thinking_tokens": 0,
+        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,  # the breakdown of input_tokens (written to / read from Anthropic's prompt cache)
     }
     try:
         system = system_prompt_for(agent_id, enforce_json)
@@ -217,7 +222,8 @@ async def run_agent(agent_id: str, query: str, *, model: str, enforce_json: bool
         if attempt:  # a retry: say what went wrong, and ask for less
             prompt = f"{query}\n\n{RETRY_NOTE if enforce_json else RETRY_NOTE_PROSE}"
             max_tokens = reduce_tokens(max_tokens)
-        params: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": prompt}]}
+        # The whole executor prompt (constitution + role prompt [+ JSON note]) is the same on every call and every retry, so it is all one cached block.
+        params: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": llm_cache.cacheable(system), "messages": [{"role": "user", "content": prompt}]}
         schema_model = _API_SCHEMAS.get(agent_id) if enforce_json else None
         if schema_model is not None:
             params["output_config"] = {"format": {"type": "json_schema", "schema": transform_schema(schema_model.model_json_schema())}}
@@ -225,15 +231,18 @@ async def run_agent(agent_id: str, query: str, *, model: str, enforce_json: bool
         if thinking_setting is not None:
             params["thinking"] = thinking_setting  # keeps hidden thinking from eating the cap; see THINKING_BY_TIER
         try:
-            response = await (client or _get_client()).messages.create(**params)
+            response = await llm_cache.create(client or _get_client(), **params)
         except Exception as exc:  # an API error is not a truncation: no retry, and nothing was billed
             logger.error("llm_executor: %s call failed (%s)", agent_id, type(exc).__name__)
             entry["error"] = f"api_error:{type(exc).__name__}"
             break
         api_calls += 1
         tokens_in, tokens_out = _usage_of(response)
+        cache_write, cache_read = llm_cache.cache_usage_of(response)
         thinking = _thinking_tokens_of(response)
         entry["input_tokens"] += tokens_in
+        entry["cache_creation_input_tokens"] += cache_write
+        entry["cache_read_input_tokens"] += cache_read
         entry["output_tokens"] += tokens_out
         entry["thinking_tokens"] += thinking
         stop = getattr(response, "stop_reason", None)
@@ -244,7 +253,8 @@ async def run_agent(agent_id: str, query: str, *, model: str, enforce_json: bool
         if problem is None and enforce_json:
             problem = _json_problem(agent_id, text)
         entry["attempts"].append({"attempt": attempt + 1, "max_tokens": max_tokens, "stop_reason": stop, "input_tokens": tokens_in,
-                                  "output_tokens": tokens_out, "thinking_tokens": thinking, "problem": problem})
+                                  "output_tokens": tokens_out, "thinking_tokens": thinking, "problem": problem,
+                                  "cache_creation_input_tokens": cache_write, "cache_read_input_tokens": cache_read})
         if problem == "max_tokens" and thinking:
             # The cause that used to hide: the cap was spent on thinking the reader never sees. Say so in the log.
             logger.warning("llm_executor: %s hit max_tokens=%s with %s of its %s output tokens spent on hidden thinking",
@@ -301,6 +311,8 @@ async def _audit(entry: dict, *, plan: dict, query: str, user_tier: str, user_id
             input_tokens=entry["input_tokens"],
             output_tokens=entry["output_tokens"],
             thinking_tokens=entry.get("thinking_tokens", 0),  # the share of output_tokens spent on hidden thinking
+            cache_creation_input_tokens=entry.get("cache_creation_input_tokens", 0),  # the share of input_tokens written to the prompt cache
+            cache_read_input_tokens=entry.get("cache_read_input_tokens", 0),  # the share of input_tokens read from it (the hits)
             cost_usd=entry["cost_usd"],
             attempts=len(entry["attempts"]),  # API calls actually made
             error=None if entry["status"] == "completed" else entry["error"],

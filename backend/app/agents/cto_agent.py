@@ -32,6 +32,7 @@ from anthropic import AsyncAnthropic
 
 from app.agents import cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
 from app.agents.base_constitution import build_system_prompt
+from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import load_json_object, parse_cao_output
 from app.agents.chat_reply import strip_boilerplate, vetted_chat_reply
@@ -190,11 +191,11 @@ async def _logged_create(client, *, call: str, **kwargs):
     the API reports and the seconds the call took. Sizes and names only: never the prompt, the message or any key. The call itself is unchanged.
     """
     sent = kwargs.get("max_tokens")
-    input_chars = len(str(kwargs.get("system") or "")) + sum(len(str(m.get("content"))) for m in kwargs.get("messages") or [] if isinstance(m, dict))
+    input_chars = len(llm_cache.text_of(kwargs.get("system"))) + sum(len(str(m.get("content"))) for m in kwargs.get("messages") or [] if isinstance(m, dict))
     print(f"[CTO DEBUG] Calling model with max_tokens={sent}, env_var={os.getenv('CTO_MAX_TOKENS')} "
           f"(call={call}, model={kwargs.get('model')}, input_chars={input_chars}, tools_offered={len(kwargs.get('tools') or [])})", flush=True)
     started = time.perf_counter()
-    response = await client.messages.create(**kwargs)
+    response = await llm_cache.create(client, **kwargs)
     print(f"[CTO DEBUG] Response complete. stop_reason={getattr(response, 'stop_reason', None)}, usage={getattr(response, 'usage', None)} "
           f"(call={call}, seconds={time.perf_counter() - started:.1f})", flush=True)
     return response
@@ -501,6 +502,9 @@ async def get_cto_result(
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CTO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
+
+    system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
+    # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CTO_MODEL)

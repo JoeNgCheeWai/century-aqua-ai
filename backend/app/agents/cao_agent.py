@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from anthropic import AsyncAnthropic
 
 from app.agents.base_constitution import build_system_prompt
+from app.agents import llm_cache
 from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, language_guard, operational_approval
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
@@ -193,13 +194,17 @@ async def get_cao_result(
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
+    system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
+    # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
+
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CAO_MODEL)
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the CAO's read-only tools (exec_tools). A cross-check review gets none, exactly as before.
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages)
     else:
-        response = await _get_client().messages.create(
+        response = await llm_cache.create(
+            _get_client(),
             model=model_id,
             max_tokens=CAO_MAX_TOKENS,
             system=system,

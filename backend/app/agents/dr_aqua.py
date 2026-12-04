@@ -1,6 +1,7 @@
 import os
 from anthropic import AsyncAnthropic
 
+from app.agents import llm_cache
 from app.prompts.persona import persona_block
 
 SPECIALIST_MODEL = os.getenv("SPECIALIST_MODEL", "claude-sonnet-5-5")
@@ -68,10 +69,11 @@ async def get_aquaculture_answer(query: str, history: list[dict] = None) -> str:
     
     print(f"DEBUG 5: Sending request to Anthropic API with {len(messages)} messages.")
     
-    response = await _get_client().messages.create(
+    response = await llm_cache.create(
+        _get_client(),
         model=SPECIALIST_MODEL,
         max_tokens=4096,
-        system=SYSTEM_PROMPT,
+        system=llm_cache.cacheable(SYSTEM_PROMPT),
         messages=messages,
     )
     

@@ -27,6 +27,7 @@ from anthropic import AsyncAnthropic
 
 from app.agents import exec_checks, exec_requests, exec_tools, language_guard, operational_approval
 from app.agents.base_constitution import build_system_prompt
+from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
@@ -200,13 +201,17 @@ async def get_coo_result(
         # estimated by a model). Only for a real conversation (memory=True): a cross-check review or the operational review itself gets none.
         system, _ = await operations_log.with_facts(system, query)
 
+    system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
+    # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
+
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, COO_MODEL)
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the COO's read-only tools (exec_tools). A cross-check or operational review gets none, exactly as before.
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=COO_MAX_TOKENS, system=system, messages=messages)
     else:
-        response = await _get_client().messages.create(
+        response = await llm_cache.create(
+            _get_client(),
             model=model_id,
             max_tokens=COO_MAX_TOKENS,
             system=system,

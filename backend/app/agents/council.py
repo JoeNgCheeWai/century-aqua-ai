@@ -44,6 +44,7 @@ from typing import Any
 from anthropic import AsyncAnthropic
 
 from app.agents import council_governance as governance
+from app.agents import llm_cache
 from app.agents import registry
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_reasoning import _load_json_object
@@ -152,8 +153,10 @@ class Budget:
     max_input: int = field(default_factory=lambda: MAX_INPUT_TOKENS)
     max_output: int = field(default_factory=lambda: MAX_OUTPUT_TOKENS)
     calls: int = 0
-    input_tokens: int = 0
+    input_tokens: int = 0  # the TOTAL input: uncached + cache writes + cache reads (what max_input is checked against)
     output_tokens: int = 0
+    cache_creation_input_tokens: int = 0  # of input_tokens: written to Anthropic's prompt cache
+    cache_read_input_tokens: int = 0  # of input_tokens: read from it (the hits)
 
     @property
     def total_tokens(self) -> int:
@@ -169,8 +172,12 @@ class Budget:
             raise BudgetExceeded(f"output token ceiling of {self.max_output} reached")
         self.calls += n
 
-    def charge(self, input_tokens: int, output_tokens: int) -> None:
-        self.input_tokens += max(0, input_tokens)
+    def charge(self, input_tokens: int, output_tokens: int, cache_creation_input_tokens: int = 0, cache_read_input_tokens: int = 0) -> None:
+        """``input_tokens`` is the API's UNCACHED input; the two cache counts are added to it, because a cached token is still input the session used.
+        Without this the input ceiling would stop protecting once caching is on (the API's input_tokens then excludes almost the whole prompt)."""
+        self.input_tokens += llm_cache.total_input(input_tokens, cache_creation_input_tokens, cache_read_input_tokens)
+        self.cache_creation_input_tokens += max(0, cache_creation_input_tokens)
+        self.cache_read_input_tokens += max(0, cache_read_input_tokens)
         self.output_tokens += max(0, output_tokens)
 
 
@@ -264,6 +271,8 @@ class TurnReply:
     truncated: bool = False
     stop_reason: str | None = None
     thinking_tokens: int = 0
+    cache_creation_input_tokens: int = 0  # input_tokens is the TOTAL; these are its cache parts
+    cache_read_input_tokens: int = 0
 
 
 def _estimate_tokens(text: str) -> int:
@@ -287,15 +296,16 @@ async def call_model(system: str, user: str, *, max_tokens: int, budget: Budget,
     params: dict[str, Any] = {
         "model": COUNCIL_MODEL,
         "max_tokens": max_tokens,
-        "system": system,
+        "system": llm_cache.cacheable(system),  # a council seat's prompt (constitution + Clause 17 + role card) never varies: one cached block
         "messages": [{"role": "user", "content": user}],
     }
     if THINKING_MODE != "omit":
         params["thinking"] = {"type": THINKING_MODE}  # keep hidden reasoning from eating the turn cap
-    response = await asyncio.wait_for(_get_client().messages.create(**params), timeout=timeout or CALL_TIMEOUT_SECONDS)
+    response = await asyncio.wait_for(llm_cache.create(_get_client(), **params), timeout=timeout or CALL_TIMEOUT_SECONDS)
     text = "".join(block.text for block in response.content if getattr(block, "type", "") == "text")
     usage = getattr(response, "usage", None)
-    in_tokens = getattr(usage, "input_tokens", None) or _estimate_tokens(system) + _estimate_tokens(user)
+    cache_write, cache_read = llm_cache.cache_usage_of(response)
+    in_tokens = llm_cache.total_input(getattr(usage, "input_tokens", 0) or 0, cache_write, cache_read) or _estimate_tokens(system) + _estimate_tokens(user)
     out_tokens = getattr(usage, "output_tokens", None) or _estimate_tokens(text)
     limit_chars = max_tokens * CHARS_PER_TOKEN
     truncated = len(text) > limit_chars
@@ -318,8 +328,9 @@ async def call_model(system: str, user: str, *, max_tokens: int, budget: Budget,
         logger.error("council model call returned no text (stop_reason=%s, thinking_tokens=%s, output_tokens=%s, "
                      "thinking_mode=%s)", stop_reason, thinking_tokens, out_tokens, THINKING_MODE)
     # Charge what the turn is allowed to count as: never more output than the cap, whatever the API reported.
-    budget.charge(in_tokens, min(out_tokens, max_tokens))
-    return TurnReply(text, in_tokens, min(out_tokens, max_tokens), truncated, stop_reason, thinking_tokens)
+    # ``in_tokens`` is already the TOTAL, so charge it with the cache parts for the record only (charge adds them to the uncached count it is given).
+    budget.charge(in_tokens - cache_write - cache_read, min(out_tokens, max_tokens), cache_write, cache_read)
+    return TurnReply(text, in_tokens, min(out_tokens, max_tokens), truncated, stop_reason, thinking_tokens, cache_write, cache_read)
 
 
 
@@ -967,6 +978,8 @@ def build_result(s: Session) -> dict[str, Any]:
         "escalation_reason": s.reason,
         "model_calls": s.budget.calls,
         "input_tokens": s.budget.input_tokens,
+        "cache_creation_input_tokens": s.budget.cache_creation_input_tokens,  # additive: the cache parts of input_tokens
+        "cache_read_input_tokens": s.budget.cache_read_input_tokens,
         "output_tokens": s.budget.output_tokens,
         "total_tokens": s.budget.total_tokens,
         "turns": s.turns,
