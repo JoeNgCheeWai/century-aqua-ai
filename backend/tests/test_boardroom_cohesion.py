@@ -24,6 +24,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.agents import council  # noqa: E402
 from app.prompts import council_prompts as prompts  # noqa: E402
 from tests.test_council_protocol import ALL, FakeModel, QUERY, cross_reply, moderation, run, turn  # noqa: E402
+from tests.test_council_protocol import setUpModule, tearDownModule  # noqa: E402,F401  (no real kill-switch read or audit row in these sessions)
 
 FLOOR = [{"constraint": "Passwords must be hashed", "source": "security policy"}]
 CONCISE = "be concise but thorough enough to address"

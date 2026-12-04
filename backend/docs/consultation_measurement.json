@@ -1,0 +1,127 @@
+{
+  "tier": "consultation",
+  "query": "Evaluate 5-year market expansion viability for marine tilapia in high-salinity zones",
+  "seats": [
+    "cao",
+    "coo",
+    "cmo"
+  ],
+  "council_model": "claude-sonnet-5-5",
+  "status": "RESOLVED",
+  "escalation_reason": null,
+  "total_seconds": 46.5,
+  "model_calls": 9,
+  "input_tokens": 37305,
+  "output_tokens": 8919,
+  "total_tokens": 46224,
+  "flat_cost_usd": 0.07,
+  "flat_cost_basis": "registry cost_per_query_usd per model call (not token pricing)",
+  "unattributed_calls_charged_to_coo": 0,
+  "ceilings": {
+    "max_calls": 16,
+    "max_input": 80000,
+    "max_output": 28000,
+    "deadline_s": 240.0
+  },
+  "calls": [
+    {
+      "phase": "initial_positions",
+      "start_s": 0.0,
+      "input_chars": 9332,
+      "seconds": 9.75,
+      "input_tokens": 3501,
+      "output_tokens": 895,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "initial_positions",
+      "start_s": 0.26,
+      "input_chars": 9331,
+      "seconds": 8.6,
+      "input_tokens": 3498,
+      "output_tokens": 859,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "initial_positions",
+      "start_s": 0.26,
+      "input_chars": 9303,
+      "seconds": 8.52,
+      "input_tokens": 3490,
+      "output_tokens": 808,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "cross_response",
+      "start_s": 9.76,
+      "input_chars": 13955,
+      "seconds": 12.6,
+      "input_tokens": 5089,
+      "output_tokens": 1297,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "cross_response",
+      "start_s": 9.76,
+      "input_chars": 14003,
+      "seconds": 10.97,
+      "input_tokens": 5109,
+      "output_tokens": 1222,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "cross_response",
+      "start_s": 9.76,
+      "input_chars": 13941,
+      "seconds": 15.45,
+      "input_tokens": 5093,
+      "output_tokens": 1505,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "moderation",
+      "start_s": 25.22,
+      "input_chars": 12202,
+      "seconds": 8.1,
+      "input_tokens": 4408,
+      "output_tokens": 909,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "synthesis",
+      "start_s": 33.32,
+      "input_chars": 11849,
+      "seconds": 7.26,
+      "input_tokens": 4276,
+      "output_tokens": 866,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    },
+    {
+      "phase": "red_team",
+      "start_s": 40.59,
+      "input_chars": 7616,
+      "seconds": 5.93,
+      "input_tokens": 2841,
+      "output_tokens": 558,
+      "thinking_tokens": 0,
+      "stop_reason": "end_turn",
+      "truncated": false
+    }
+  ]
+}

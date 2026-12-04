@@ -32,6 +32,7 @@ if str(BACKEND_DIR) not in sys.path:
 from app.agents import council  # noqa: E402
 from app.prompts import council_prompts as prompts  # noqa: E402
 from tests.test_council_protocol import ALL, FakeModel, QUERY, run, turn  # noqa: E402
+from tests.test_council_protocol import setUpModule, tearDownModule  # noqa: E402,F401  (no real kill-switch read or audit row in these sessions)
 
 # What the real API returned for the refused calls (captured live): no text, one output token, stop_reason "refusal".
 REFUSAL = dict(content=[], stop_reason="refusal", usage=SimpleNamespace(input_tokens=3200, output_tokens=1, output_tokens_details=SimpleNamespace(thinking_tokens=0)))

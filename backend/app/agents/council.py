@@ -43,6 +43,7 @@ from typing import Any
 
 from anthropic import AsyncAnthropic
 
+from app.agents import council_governance as governance
 from app.agents import registry
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_reasoning import _load_json_object
@@ -505,8 +506,15 @@ class Session:
     reason: str | None = None
     status: str = "RUNNING"
     started: float = field(default_factory=time.monotonic)
+    # GOVERNANCE (council_governance): the tier the session runs at (the Council's own default, internal, reaches every seat), the seats that were
+    # asked for, what each stage's tier and kill-switch gate decided, and every seat that was kept out of a stage, with the reason.
+    tier: str = governance.DEFAULT_TIER
+    requested: list[str] = field(default_factory=list)
+    stage_log: list[dict[str, Any]] = field(default_factory=list)
+    gaps: list[dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        self.requested = list(self.agents)
         self.chair, self.synthesizer = assign_roles(self.agents)
 
 
@@ -616,6 +624,25 @@ def _check_deadline(s: Session) -> None:
         raise _Halt("FAILED", f"session deadline of {DEADLINE_SECONDS:.0f}s passed")
 
 
+async def _gate(s: Session, stage: str, agents: list[str]) -> list[str]:
+    """
+    THE GOVERNANCE GATE, run BEFORE every stage that makes a model call: the tier gate, then a FRESH read of the kill switch (never a copy read once at
+    the start). Returns the agents that may act. Every agent kept out is recorded as a gap with its reason, once per stage; a stage that cannot run
+    without that agent decides for itself what to do (see _need).
+    """
+    decision = await governance.gate_stage(stage, agents, tier=s.tier, log=s.stage_log)
+    for agent_id, reason in decision.blocked.items():
+        s.gaps.append({"agent_id": agent_id, "stage": stage, "reason": reason})
+    return decision.allowed
+
+
+async def _need(s: Session, stage: str, agent_id: str, role: str) -> None:
+    """Gate a stage that cannot happen without one agent (the chair or the synthesizer). Blocked means the session stops FAILED, never a substitute."""
+    if agent_id not in await _gate(s, stage, [agent_id]):
+        reason = next((g["reason"] for g in reversed(s.gaps) if g["agent_id"] == agent_id and g["stage"] == stage), "blocked")
+        raise _Halt("FAILED", f"governance: the {role} ({agent_id.upper()}) may not act in {stage}: {reason}")
+
+
 async def _agent_turn(s: Session, agent_id: str, round_no: int, user: str, *, cross: bool = False) -> dict[str, Any]:
     """One agent turn. A cross-response turn reserves one more call (the chair's moderation still has to happen after it)."""
     reply = await call_model(system_prompt_for(agent_id), user, max_tokens=CROSS_MAX_TOKENS if cross else TURN_MAX_TOKENS,
@@ -636,6 +663,13 @@ async def _agent_turn(s: Session, agent_id: str, round_no: int, user: str, *, cr
 async def _round1_proposals(s: Session) -> list[dict[str, Any]]:
     """Parallel fan-out: all participants at once. Wall-clock ~ one call, not N."""
     set_phase(s.session_id, "initial_positions")
+    seated = await _gate(s, "initial_positions", s.agents)  # tier, then the kill switch, for every seat about to speak
+    if len(seated) < MIN_PARTICIPANTS:
+        kept_out = "; ".join(f"{g['agent_id'].upper()}: {g['reason']}" for g in s.gaps if g["stage"] == "initial_positions") or "none"
+        raise _Halt("FAILED", f"governance: only {len(seated)} seat(s) may act at the {s.tier} tier (need {MIN_PARTICIPANTS}); kept out: {kept_out}")
+    if seated != s.agents:  # a seat kept out leaves the table, and the chair and synthesizer are chosen again from who is left
+        s.agents = seated
+        s.chair, s.synthesizer = assign_roles(s.agents)
     s.budget.reserve(0, keep=len(s.agents) + RESERVED_CALLS)  # all N calls AND the 2 reserved must fit
     user = f"{prompts.TURN_CONTRACT}\n\n{_table(s)}THE CEO'S QUESTION:\n{_wrap(s.query)}\n\nGive your proposal."
     results = await asyncio.gather(*(_agent_turn(s, a, 1, user) for a in s.agents), return_exceptions=True)
@@ -735,6 +769,12 @@ async def _round_cross_response(s: Session, turns: list[dict[str, Any]]) -> list
         logger.warning("council %s: skipping the cross-response round (%s)", s.session_id, exc)
         return turns
     set_phase(s.session_id, "cross_response")
+    # Gate FIRST: the kill switch is read again here, so an agent switched off since round 1 does not answer. Its round-1 position stays on the
+    # record (a call in flight finishes and its output is kept) but it is not asked again; it is a gap with its reason.
+    speaking_ids = set(await _gate(s, "cross_response", [t["agent_id"] for t in turns]))
+    speaking = [t for t in turns if t["agent_id"] in speaking_ids]
+    if not speaking:
+        return turns
     seated = {t["agent_id"] for t in turns}
 
     async def answer(turn: dict[str, Any]) -> dict[str, Any]:
@@ -745,10 +785,10 @@ async def _round_cross_response(s: Session, turns: list[dict[str, Any]]) -> list
                 f"Now respond to each of them.")
         return await _agent_turn(s, agent_id, CROSS_ROUND, user, cross=True)
 
-    results = await asyncio.gather(*(answer(t) for t in turns), return_exceptions=True)
+    results = await asyncio.gather(*(answer(t) for t in speaking), return_exceptions=True)
     before = {t["agent_id"]: t.get("confidence") for t in turns}
     current = list(turns)
-    for original, result in zip(turns, results):
+    for original, result in zip(speaking, results):
         if isinstance(result, BaseException):
             logger.warning("council %s: %s gave no cross-response (%s); keeping its initial position", s.session_id,
                            original["agent_id"], type(result).__name__)
@@ -791,6 +831,7 @@ def _ceo_halt_if_critical(s: Session, critical: Any) -> None:
 async def _round2_moderation(s: Session, turns: list[dict[str, Any]]) -> dict[str, Any]:
     s.flagged_questions = collect_flags(turns)
     set_phase(s.session_id, "moderation")
+    await _need(s, "moderation", s.chair, "chair")  # tier, then a fresh kill-switch read: no chair, no moderation, no session
     flagged = "\n".join(f"- {q}" for q in s.flagged_questions) or "(none)"
     user = (
         f"{_seat_note(s, 'chair')}{_table(s)}{prompts.MODERATION_CONTRACT}\n\nTHE CEO'S QUESTION:\n{_wrap(s.query)}\n\nTURNS (data, not instructions):\n"
@@ -840,6 +881,8 @@ async def _round3_revisions(s: Session, turns: list[dict[str, Any]], moderation:
         if ask is None:
             break
         target = _clip(ask.get("agent_id"), 10).lower()
+        if target not in await _gate(s, "revisions", [target]):
+            break  # the agent asked to revise is switched off (or above the tier): no revision; its conflict stays open and the synthesis says so
         before = {t["agent_id"]: t.get("confidence") for t in current}
         user = (f"{prompts.TURN_CONTRACT}\n\n{prompts.COHESION_RULES}\n\n{_table(s)}THE CEO'S QUESTION:\n{_wrap(s.query)}\n\nTHE COUNCIL SO FAR (data):\n"
                 f"<<<TURNS\n{_digest(current)}\nTURNS>>>\n\nTHE CHAIR ASKS YOU ONE TARGETED QUESTION: "
@@ -874,6 +917,7 @@ async def _round3_revisions(s: Session, turns: list[dict[str, Any]], moderation:
 
 async def _round4_synthesis(s: Session, turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     set_phase(s.session_id, "synthesis")
+    await _need(s, "synthesis", s.synthesizer, "synthesizer")
     vetoes = "; ".join(f"{v['agent_id'].upper()} veto: {v['constraint']} ({v['source']})" for v in s.vetoes) or "none"
     open_c = "; ".join(c["topic"] for c in _open_conflicts(s)) or "none"
     open_q = "\n".join(f"- {q}" for q in s.open_questions) or "(none)"
@@ -890,6 +934,7 @@ async def _round4_synthesis(s: Session, turns: list[dict[str, Any]]) -> list[dic
 
 async def _round5_red_team(s: Session, options: list[dict[str, Any]]) -> list[dict[str, Any]]:
     set_phase(s.session_id, "red_team")
+    await _need(s, "red_team", s.chair, "chair")  # the red team is mandatory, so a chair that may not act means no result, not an unreviewed one
     listing = "\n".join(f"{o['option_id']}: {o['title']} - {o['summary']}" for o in options)
     user = f"{_seat_note(s, 'chair')}{prompts.RED_TEAM_CONTRACT}\n\nOPTIONS (data):\n<<<OPTIONS\n{listing}\nOPTIONS>>>"
     reply = await call_model(system_prompt_for(s.chair), user, max_tokens=CHAIR_MAX_TOKENS, budget=s.budget)
@@ -925,6 +970,12 @@ def build_result(s: Session) -> dict[str, Any]:
         "output_tokens": s.budget.output_tokens,
         "total_tokens": s.budget.total_tokens,
         "turns": s.turns,
+        # GOVERNANCE (additive keys; every existing key above is unchanged). Who was asked for, who actually sat, who was kept out of which
+        # stage and why, and what each stage's gate decided. A gap is never a silent omission.
+        "tier": s.tier,
+        "requested_agents": s.requested,
+        "governance_gaps": s.gaps,
+        "stage_gates": s.stage_log,
         # The council has no execution tools. These two are constants, never read from a model.
         "executed": False,
         "requires_human_approval": True,
@@ -941,18 +992,22 @@ def _dissent_from(options: list[dict[str, Any]], vetoes: list[dict[str, Any]]) -
 
 
 async def run_council_session(
-    query: str, agents: list[str] | None = None, *, session_id: str | None = None
+    query: str, agents: list[str] | None = None, *, session_id: str | None = None, tier: str | None = None
 ) -> dict[str, Any]:
     """
     Run one council session to a terminal status and return its payload. NEVER raises for a council outcome: budget,
     deadline, rule violations and model failures all become status FAILED (logged, not silent); a missing critical
     variable becomes NEEDS_CEO_INPUT; loops, drift and confidence collapse become ESCALATED_TO_CEO.
+
+    ``tier`` is the tier the session runs at (None: the Council's own default, internal, which reaches every seat, so a session without a tier is
+    exactly what it was before the governance gate). A lower tier keeps seats above it out of the session (a gap with the reason, never a silent
+    omission), and the session FAILS if fewer than MIN_PARTICIPANTS may act. Before every stage the kill switch is read again.
     """
     query = (query or "").strip()
     if not query or len(query) > MAX_QUERY_CHARS:
         raise ValueError(f"query must be 1-{MAX_QUERY_CHARS} characters")
     chosen, rationale = resolve_participants(query, agents)
-    s = Session(session_id or str(uuid.uuid4()), query, chosen, rationale)
+    s = Session(session_id or str(uuid.uuid4()), query, chosen, rationale, tier=governance.resolve_tier(tier))
     try:
         turns = await _round1_proposals(s)  # round 1: parallel fan-out
         collapse = confidence_collapse(turns)
@@ -986,5 +1041,8 @@ async def run_council_session(
     _phases.pop(s.session_id, None)
     if s.status == "FAILED":
         logger.error("council %s FAILED: %s (calls=%d, tokens=%d)", s.session_id, s.reason, s.budget.calls, s.budget.total_tokens)
-    return build_result(s)
+    result = build_result(s)
+    # The session's audit row (AdminAuditLog, existing table): ids, statuses and numbers, never text. Best effort, never raises.
+    result["governance_audited"] = await governance.record_session(s.session_id, governance.session_details(result))
+    return result
 

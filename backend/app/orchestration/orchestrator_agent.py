@@ -113,15 +113,57 @@ def _data_donation_classification(user_tier: str) -> ClassifiedQuery:
 def _query_preview(classification: ClassifiedQuery, query: str) -> str:
     return DONATION_PREVIEW if classification.query_type == "data_donation" else query[:50]
 
+# ------------------------------------------------------------
+# Keyword matching: WHOLE WORDS, never substrings
+# ------------------------------------------------------------
+# The classifier used to test `word in query_lower`, so "descri-ption" was a code edit ("script"), "bar-code" and "de-code" were code
+# edits ("code"), "super-market" was strategic and "asterisks" was analytical ("risks"). Code edits are checked first and go to the CTO only,
+# so a real strategic question could silently never reach the boardroom.
+#
+# A keyword now matches only when it is not glued to another letter or digit on either side. An underscore, hyphen, dot or slash IS a
+# separator, so "cto_prompt.py" and "run_script" still match "prompt" and "script". Each keyword lists the inflected forms it accepts
+# explicitly (bugs, bugfix, commented, refactoring, ...): the common inflections the old substring test accepted are kept, and the accidental
+# matches inside other words are dropped. A word the old test matched only by accident and that is not listed (e.g. "coder") no longer matches.
+# The match order, the keywords and the agents they route to are unchanged.
+def _keyword_pattern(*forms: str) -> "re.Pattern[str]":
+    body = "|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True))
+    return re.compile(rf"(?<![^\W_])(?:{body})(?![^\W_])")
+
+_COMMENT_WORDS = _keyword_pattern("comment", "comments", "commented", "commenting")
+_CODE_EDIT_WORDS = _keyword_pattern(
+    "comment", "comments", "commented", "commenting",
+    "refactor", "refactors", "refactored", "refactoring",
+    "bug", "bugs", "bugged", "buggy", "bugfix", "bugfixes", "debug", "debugs", "debugged", "debugging", "debugger", "debuggers",
+    "code", "codes", "coded", "coding", "codebase", "codebases",
+    "prompt", "prompts", "prompted", "prompting",
+    "script", "scripts", "scripted", "scripting",
+)
+_STRATEGIC_WORDS = _keyword_pattern(
+    "viability", "5-year",
+    "expand", "expands", "expanded", "expanding",
+    "market", "markets", "marketed", "marketing",
+    "strategic", "strategically",
+)
+_ANALYTICAL_WORDS = _keyword_pattern(
+    "analyze", "analyzes", "analyzed", "analyzing",
+    "compare", "compares", "compared", "comparing",
+    "evaluate", "evaluates", "evaluated", "evaluating",
+    "assess", "assesses", "assessed", "assessing", "assessment", "assessments",
+    "risks",
+)
+
+def _has_word(pattern: "re.Pattern[str]", text: str) -> bool:
+    return pattern.search(text) is not None
+
 def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
     query_lower = query.lower()
     
-    # Code edit detection (CTO-specific) - FIXED: Check individual keywords
-    if any(word in query_lower for word in ["comment", "refactor", "bug", "code", "prompt", "script"]):
+    # Code edit detection (CTO-specific): whole words only (see _keyword_pattern)
+    if _has_word(_CODE_EDIT_WORDS, query_lower):
         return ClassifiedQuery(
             query_type="code_edit",
             user_tier=user_tier,
-            risk_level="low" if "comment" in query_lower else "medium",
+            risk_level="low" if _has_word(_COMMENT_WORDS, query_lower) else "medium",
             suggested_agents=["cto"],
             max_tool_rounds=2,
             max_output_tokens=800,
@@ -129,7 +171,7 @@ def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
         )
     
     # Strategic / consultation detection
-    if any(word in query_lower for word in ["viability", "5-year", "expand", "market", "strategic"]):
+    if _has_word(_STRATEGIC_WORDS, query_lower):
         return ClassifiedQuery(
             query_type="strategic",
             user_tier=user_tier,
@@ -141,7 +183,7 @@ def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
         )
     
     # Analytical detection
-    if any(word in query_lower for word in ["analyze", "compare", "evaluate", "assess", "risks"]):
+    if _has_word(_ANALYTICAL_WORDS, query_lower):
         return ClassifiedQuery(
             query_type="analytical",
             user_tier=user_tier,

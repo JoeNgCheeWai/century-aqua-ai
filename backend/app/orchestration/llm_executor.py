@@ -288,6 +288,10 @@ async def _killed_among(agents: list[str]) -> dict[str, dict]:
     return {a: {"killed_at": v.get("killed_at"), "reason": BLOCKED_STATUS} for a, v in found.items() if a in agents}
 
 
+# The same function under a public name, so another governed pipeline (the Council) reads the kill state with the SAME fail-closed rule instead of a copy.
+killed_among = _killed_among
+
+
 async def _audit(entry: dict, *, plan: dict, query: str, user_tier: str, user_id: str | None) -> None:
     """One AgentAuditLog row for this agent's run. NON-BLOCKING: anything that goes wrong is logged and the execution carries on."""
     try:

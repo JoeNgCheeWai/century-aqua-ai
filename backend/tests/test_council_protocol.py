@@ -32,6 +32,36 @@ ALL = ["cao", "coo", "cto", "cmo"]
 QUERY = "Should we launch the new customer portal this quarter?"
 
 
+def isolate_governance():
+    """
+    The Council now reads the kill switch before every stage and writes one AdminAuditLog row per session. A test that runs a session with a scripted
+    model must do neither against a real database (the dev database in backend/.env is configured as soon as app.main is imported, and the rows would
+    pile up there). Returns the started patchers; stop them with stop_governance(). test_council_governance.py tests the REAL gate.
+    """
+    patchers = [mock.patch.object(council.governance, "read_kill_state", mock.AsyncMock(return_value={})),
+                mock.patch.object(council.governance, "record_session", mock.AsyncMock(return_value=False))]
+    for patcher in patchers:
+        patcher.start()
+    return patchers
+
+
+def stop_governance(patchers):
+    for patcher in patchers:
+        patcher.stop()
+
+
+_module_patchers = []
+
+
+def setUpModule():
+    _module_patchers.extend(isolate_governance())
+
+
+def tearDownModule():
+    stop_governance(_module_patchers)
+    _module_patchers.clear()
+
+
 def turn(stance="support", position="Proceed with care.", confidence=70, constraints=None, missing=None,
          action=None, objections=None):
     return json.dumps({
@@ -703,6 +733,11 @@ class CouncilApiBase(unittest.TestCase):
             mock.patch.dict(os.environ, {"INTERNAL_COUNCIL_KEY": COUNCIL_KEY, **AGENT_KEYS, "GOVERNANCE_DATABASE_URL": "postgres://u:p@localhost:1/x"}),
             mock.patch("app.api.council.council_store", self.store),
             mock.patch.object(council, "_active_sessions", 0),
+            # The fake database URL above makes the Council believe a database is configured, so the per-stage kill-switch read (which FAILS CLOSED when
+            # the state cannot be read) would block every seat. These tests are about the HTTP flow, so the read answers "nobody is killed" and the
+            # session's audit row is not written to a database that does not exist. test_council_governance.py tests the real gate.
+            mock.patch.object(council.governance, "read_kill_state", mock.AsyncMock(return_value={})),
+            mock.patch.object(council.governance, "record_session", mock.AsyncMock(return_value=False)),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
