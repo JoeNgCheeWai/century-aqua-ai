@@ -75,7 +75,9 @@ class DecomposerTests(unittest.TestCase):
             self.assertNotIn(banned, source)
 
     def test_every_domain_has_a_brief_that_tells_the_agent_not_to_invent_data(self):
-        self.assertEqual(set(decomposer.DOMAINS), set(registry.AGENTS))
+        # The CSO is registered but deliberately NOT one of the decomposer's four domains yet: it joins the consultation in a later step. Until then the decomposer's
+        # domains are the registry's executives minus the CSO, so a fifth agent is never half-wired by accident.
+        self.assertEqual(set(decomposer.DOMAINS), set(registry.AGENTS) - {"cso"})
         for agent_id, (domain, brief) in decomposer.DOMAINS.items():
             self.assertTrue(domain and brief, agent_id)
         for agent_id in ("cmo", "coo", "cto"):
@@ -83,7 +85,7 @@ class DecomposerTests(unittest.TestCase):
 
     def test_the_tier_caps_are_untouched(self):
         self.assertEqual({a: registry.spec(a).min_tier for a in registry.AGENTS},
-                         {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation"})
+                         {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation", "cso": "enterprise"})
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
         self.assertEqual((council.TURN_MAX_TOKENS, council.MAX_CALLS, council.MAX_INPUT_TOKENS, council.MAX_OUTPUT_TOKENS), (2048, 16, 80000, 28000))
 
