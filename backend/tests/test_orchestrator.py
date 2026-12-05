@@ -32,7 +32,7 @@ class RegistryWiringTests(unittest.TestCase):
         self.assertIs(oa.is_known, registry.is_known)
 
     def test_dr_aqua_is_public_only_and_the_roster_is_unchanged(self):
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo"})
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})  # the CSO was added to the roster; it is not routed to yet (tests/test_cso_agent.py)
         self.assertIn("dr_aqua", registry.PUBLIC_AGENTS)
         self.assertNotIn("dr_aqua", registry.AGENTS)
         self.assertTrue(registry.is_known("dr_aqua"))

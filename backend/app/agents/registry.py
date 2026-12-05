@@ -4,7 +4,8 @@ The roster of executive agents that sit under the Executive Constitution.
 Adding an agent means: add an entry here, write its agent module (build its system
 prompt with base_constitution.build_system_prompt), and set its key. The governance
 layer (audit log, kill switch, cross-validation) then works for it without further
-changes. The CAO, the COO, the CTO and the CMO are built (Phases 1 to 4 of the AI Executive Team).
+changes. The CAO, the COO, the CTO and the CMO are built (Phases 1 to 4 of the AI Executive Team), and so is the CSO (Chief Science Officer: fish health, vaccines
+and scientific synthesis). The CSO is registered here and answers through app/agents/cso_agent.py; it is NOT yet in the orchestrator's routing or the boardroom.
 
 An agent is "available" when its answer function exists. A planned agent is listed
 with ``answer_path=None`` so that the kill switch can already be armed for it and so
@@ -31,6 +32,8 @@ class AgentSpec:
     cost_per_query_usd: float = 0.01
     max_output_tokens: int = 4000
     model_tier: Literal["haiku", "sonnet", "opus"] = "sonnet"
+    # What the agent is for, as plain labels (the CSO's brief lists them). Descriptive only: nothing routes on it yet. Empty for the agents that predate it.
+    capabilities: tuple[str, ...] = ()
 
     @property
     def available(self) -> bool:
@@ -56,6 +59,14 @@ AGENTS: dict[str, AgentSpec] = {
     "cmo": AgentSpec(
         "cmo", "Chief Marketing & Media Officer", "INTERNAL_CMO_KEY", "app.agents.cmo_agent:get_cmo_answer",
         min_tier="consultation", cost_per_query_usd=0.01, max_output_tokens=4000,
+    ),
+    # The Chief Science Officer: aquatic pathology, immunology, vaccinology, diagnostics, biosecurity and literature synthesis. Its own key (INTERNAL_CSO_KEY) is reserved
+    # for an endpoint that does not exist yet; reach is decided by min_tier, which the orchestrator and the council gates read from here. cost_per_query_usd is the
+    # brief's "flat_cost" (the repo has no per-token price).
+    "cso": AgentSpec(
+        "cso", "Chief Science Officer", "INTERNAL_CSO_KEY", "app.agents.cso_agent:get_cso_answer",
+        min_tier="enterprise", cost_per_query_usd=0.01, max_output_tokens=4000, model_tier="sonnet",
+        capabilities=("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"),
     ),
 }
 
