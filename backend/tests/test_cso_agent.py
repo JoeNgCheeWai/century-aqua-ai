@@ -390,10 +390,13 @@ class TierEnforcementTests(CsoCase):
             plan = oa.enforce_tier_limits(oa.classify_query("5-year viability of a RAS farm", tier)).suggested_agents
             self.assertEqual(plan, expected, tier)  # the CSO is in none of the existing plans: the orchestrator's routing was not touched
 
-    def test_the_classifier_does_not_route_to_the_cso_yet(self):
-        for query in (VACCINE_QUERY, "analyze the disease risks", "5-year viability of a RAS farm", "refactor this script"):
+    def test_the_classifier_routes_health_questions_to_the_cso_but_never_the_strategic_or_code_paths(self):
+        # The CSO was wired into the orchestrator after this file was written (tests/test_cso_endpoint.py covers the routing in full). What must STILL be true: the
+        # strategic (boardroom) and code-edit paths do not include the CSO, because it is kept out of the council until the Tier 4 consultation step.
+        for query in ("5-year viability of a RAS farm", "refactor this script", "Evaluate 5-year market expansion viability for tilapia vaccines"):
             for tier in ("free", "pro", "enterprise", "consultation", "internal"):
                 self.assertNotIn("cso", oa.classify_query(query, tier).suggested_agents, (query, tier))
+        self.assertEqual(oa.classify_query(VACCINE_QUERY, "enterprise").suggested_agents, ["cso"])
 
     def test_the_csos_own_answer_function_checks_no_tier_so_the_gates_above_are_the_enforcement(self):
         import inspect
