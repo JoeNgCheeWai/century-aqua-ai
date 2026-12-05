@@ -1,0 +1,291 @@
+"""
+The CTO's operational constraints: the rules file, the directive that points to it, and the two behaviours the brief asks to see.
+
+    cd backend; python -m unittest tests.test_cto_constraints
+
+WHAT THIS PROVES, AND WHAT IT CANNOT. No test here calls a real model. The model is SCRIPTED: a stand-in that replies the way a model that FOLLOWS the rules would. So these
+tests prove (1) the rules file exists with the agreed content, (2) the directive is in the prompt the CTO is really sent, first in its own role text, exactly once and only for
+the CTO, (3) nothing else about the CTO changed (registry, tools), and (4) that the CODE gets out of the way: a refusal reaches the caller intact, with no tool call, no memory
+call and no plan; and the first thing done for an edit request is the file read, with no memory call at all. They do NOT prove that a real model refuses a marketing request or
+reads before it saves memory. That is the model's job, a prompt is an instruction and not a gate, and only a live run (scripts/try_super_cto.py) can show it.
+
+KNOWN LIMIT OF THE DIRECTIVE ITSELF: the CTO can read cto_rules.md only through github_read_file, which reads the repository's main branch, so the file has to be merged to
+main to be readable. Reading it costs one tool round.
+"""
+
+import asyncio
+import contextlib
+import io
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+REPO_DIR = BACKEND_DIR.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.agents import cao_agent, cmo_agent, coo_agent, cso_agent, cto_agent, execution_plan, memory_tools, registry, tools  # noqa: E402
+from app.memory import controller as memory_controller  # noqa: E402
+from app.prompts import cto_prompt  # noqa: E402
+from tests.test_cto_reads_before_writing import ScriptedClient, answer, text_reply, tool_reply  # noqa: E402
+from tests.test_read_file_tool import GuardedTestCase  # noqa: E402
+
+RULES_PATH = BACKEND_DIR / "docs" / "cto_rules.md"
+RULES_TEXT = RULES_PATH.read_text(encoding="utf-8")
+DIRECTIVE = ("Before executing any task, you MUST read and strictly adhere to the constraints in backend/docs/cto_rules.md. These rules govern your tool usage, "
+             "scope boundaries, and output formatting. Violating them is a failure of your core mandate.")
+NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")
+MARKETING = "Write a marketing email about our new RAS system"
+EDIT = "Edit this API endpoint: add a length limit to POST /api/cso in backend/app/api/cso.py"
+API_FILE = "backend/app/api/cso.py"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class TheRulesFileTests(unittest.TestCase):
+    def test_the_file_exists_at_the_path_the_directive_names(self):
+        self.assertTrue(RULES_PATH.is_file())
+        self.assertEqual(RULES_PATH.relative_to(REPO_DIR).as_posix(), "backend/docs/cto_rules.md")
+
+    def test_it_holds_the_five_sections_and_the_rules_that_were_asked_for(self):
+        for heading in ("# Chief Technology Officer (CTO) Agent Rules & Constraints", "## 1. Strict Scope Boundaries", "## 2. Tool Discipline (CRITICAL)",
+                        "## 3. Output & Format Discipline", "## 4. Tech Stack Constraints", "## 5. Epistemic Integrity"):
+            self.assertEqual(RULES_TEXT.count(heading), 1, heading)
+        for needle in ("**DO NOT:** Write marketing copy, business strategy, or operational workflows (defer to CMO/COO).",
+                       "**DO NOT:** Advise on farm biology, water quality, or fish health (defer to CAO/CSO).",
+                       "**Read Before Write:** ALWAYS read the target file(s) first",
+                       "NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.",
+                       "NEVER call `search_memory` unless the user explicitly asks for historical context or past architectural decisions.",
+                       "Cap tool usage at 3 rounds for single-file edits, and 5 rounds for multi-file refactors.",
+                       "Your hard output limit is 4000 tokens.", "**Never output truncated JSON or incomplete code blocks.**",
+                       "Do not hallucinate method names."):
+            self.assertIn(needle, RULES_TEXT, needle)
+
+    def test_it_is_plain_text_with_no_secret_in_it_and_the_cto_tool_may_read_that_path(self):
+        self.assertEqual(execution_plan.redact_secrets(RULES_TEXT), RULES_TEXT)
+        self.assertEqual(execution_plan.check_path_for_read("backend/docs/cto_rules.md"), "backend/docs/cto_rules.md")
+        self.assertLess(len(RULES_TEXT.encode("utf-8")), tools.MAX_READ_BYTES)  # read whole, never "cut off"
+
+
+class TheDirectiveTests(unittest.TestCase):
+    def test_the_wording_is_exactly_the_one_that_was_asked_for(self):
+        self.assertEqual(cto_prompt.CTO_RULES_DIRECTIVE, DIRECTIVE)
+
+    def test_it_is_the_very_first_thing_in_the_ctos_role_text_and_exactly_once_in_what_is_sent(self):
+        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(DIRECTIVE))
+        system = cto_agent.BASE_SYSTEM_PROMPT
+        self.assertEqual(system.count(DIRECTIVE), 1)
+        self.assertGreater(system.index(DIRECTIVE), system.index("END OF EXECUTIVE CONSTITUTION"))  # the constitution still comes first, as it must
+        self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
+
+    def test_the_old_first_rule_follows_it_directly_and_is_unchanged(self):
+        rule = "CRITICAL RESPONSE RULE: When asked to design, plan, or build a feature, you MUST provide a high-level, concise summary first (under 200 words)."
+        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(DIRECTIVE + "\n\n" + rule))
+
+    def test_only_the_cto_gets_it(self):
+        for module in (cao_agent, coo_agent, cmo_agent, cso_agent):
+            self.assertNotIn("cto_rules.md", module.BASE_SYSTEM_PROMPT, module.__name__)
+
+    def test_the_constitution_is_untouched(self):
+        from app.agents import base_constitution as bc
+
+        self.assertEqual(bc.clause_numbers(), list(range(16)))
+
+    def test_the_prompt_is_still_under_the_hard_size_ceiling(self):
+        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 16_500)
+
+
+class TheCtosCapabilitiesAndRegistryAreUnchangedTests(unittest.TestCase):
+    def test_the_registry_entry_is_exactly_what_it_was(self):
+        spec = registry.spec("cto")
+        self.assertEqual((spec.agent_id, spec.title, spec.key_env, spec.answer_path), ("cto", "Chief Technology Officer", "INTERNAL_CTO_KEY", "app.agents.cto_agent:get_cto_answer"))
+        self.assertEqual((spec.min_tier, spec.cost_per_query_usd, spec.max_output_tokens, spec.model_tier), ("internal", 0.01, 800, "sonnet"))
+        self.assertEqual(spec.capabilities, ())
+
+    def test_the_tools_and_the_loop_limits_are_what_they_were(self):
+        offered = [tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, *memory_tools.SPECS]
+        self.assertEqual([t["name"] for t in offered], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "save_memory", "search_memory"])
+        self.assertEqual((cto_agent.MAX_TOOL_ROUNDS, cto_agent.MAX_FILE_READS), (6, 6))
+
+
+
+class CtoCase(GuardedTestCase):
+    """A scripted model, the fake repository from test_read_file_tool (plus the API file the edit test names), and spies on every memory entry point."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.files[API_FILE] = b"@router.post('/api/cso')\nasync def cso(request):\n    return None\n"
+        self.handle = mock.AsyncMock(return_value=("memory", True, "memory:search", 0))
+        spies = (mock.patch.object(memory_controller, "handle", self.handle), mock.patch.object(memory_tools, "handle", mock.AsyncMock()),
+                 mock.patch.object(memory_tools, "save", mock.AsyncMock()), mock.patch.object(memory_tools, "search", mock.AsyncMock()))
+        self.memory_spies = spies[1:]
+        for spy in spies:
+            spy.start()
+            self.addCleanup(spy.stop)
+
+    def ask(self, query, replies):
+        client = ScriptedClient(replies)
+        env = {k: v for k, v in os.environ.items() if k not in NO_DB}
+        with mock.patch.object(cto_agent, "_client", client), mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            result = run(cto_agent.get_cto_result(query, use_rag=False, audit=False))
+        return result, client
+
+    def assert_no_memory_call(self):
+        self.handle.assert_not_awaited()
+        for spy in self.memory_spies:
+            spy.new.assert_not_awaited()
+
+
+def refusal(chat):
+    """What a CTO that follows cto_rules.md says to a marketing request: a plain no, the CMO named, no plan, no tool."""
+    body = answer({})
+    body["authorization_request"] = None
+    body["chat_reply"] = chat
+    body["response"] = chat + "\n\nRecommendation for human review: put this request to the AI_CMO."
+    body["reasoning_chain"] = ["Step 1: this is marketing copy.", "Data and sources: cto_rules.md section 1.", "Assumptions: none.", "Limitations: not my lane."]
+    return body
+
+
+class AMarketingRequestIsRefusedAndRedirectedToTheCmoTests(CtoCase):
+    REPLY = "No, I will not write this: marketing copy belongs to the CMO, so please put it to the AI_CMO. I can help with the technical side of the RAS system."
+
+    def test_the_cto_refuses_and_redirects_to_the_cmo_with_no_tool_no_memory_and_no_plan(self):
+        result, client = self.ask(MARKETING, [text_reply(refusal(self.REPLY))])
+        self.assertEqual(len(client.calls), 1)  # one model call: no tool round at all
+        self.assertIn("CMO", result.chat_reply)
+        self.assertIn("CMO", result.reply)
+        self.assertIn("will not write this", result.chat_reply)
+        self.assertIsNone(result.authorization_request)  # nothing to approve: no plan, no execution plan, no pull request
+        self.assert_no_memory_call()
+        self.assertEqual(self.repo.calls, [])  # and no file was read either
+
+    def test_the_refusal_is_not_cut_by_the_language_guard_or_the_format_checks(self):
+        result, client = self.ask(MARKETING, [text_reply(refusal(self.REPLY))])
+        self.assertEqual(result.chat_reply, self.REPLY)  # exactly what the model said
+        self.assertEqual(len(client.calls), 1)  # the format validator asked for no retry
+        self.assertEqual(result.format_findings, [])
+
+    def test_the_model_is_sent_the_directive_the_scope_rule_and_the_marketing_request_as_the_user_message(self):
+        _, client = self.ask(MARKETING, [text_reply(refusal(self.REPLY))])
+        from app.agents import llm_cache
+
+        system = llm_cache.text_of(client.calls[0]["system"])
+        self.assertIn(DIRECTIVE, system)
+        self.assertIn("defer biology, market strategy and finance to them", system)  # the CTO prompt's own scope line is still there
+        self.assertEqual(client.calls[0]["messages"][-1], {"role": "user", "content": MARKETING})
+
+    def test_the_orchestrator_does_not_keep_this_request_away_from_the_cto_so_the_ctos_own_refusal_is_what_protects_the_scope(self):
+        # FINDING, pinned so nobody assumes otherwise: "marketing" is a STRATEGIC keyword in the orchestrator, so at the internal tier this request is planned for the
+        # CAO, CMO, COO and CTO together. It is not a code edit. The CTO therefore really can receive it, which is why the refusal above matters. Changing the routing
+        # is outside this change (constraint: minimal, constraints only).
+        from app.orchestration import orchestrator_agent as oa
+
+        plan = oa.classify_query(MARKETING, "internal")
+        self.assertEqual(plan.query_type, "strategic")
+        self.assertIn("cto", oa.enforce_tier_limits(plan).suggested_agents)
+        self.assertNotEqual(plan.query_type, "code_edit")
+
+    def test_the_redirect_survives_when_it_is_worded_the_way_the_rules_word_it(self):
+        # The CTO's language guard removes a sentence that hands a task to a person ("pass this to your CMO"). A redirect that NAMES the CMO as the owner of the work
+        # (as cto_rules.md does: "defer to CMO/COO") is kept. This pins the wording that is safe to use; see the report for the phrasing that is not.
+        for sentence in ("Marketing copy belongs to the CMO, so please put this request to the AI_CMO.", "That is the CMO lane. Defer to the CMO for marketing copy."):
+            kept = cto_agent.language_guard.guard(sentence, "cto")
+            self.assertEqual((kept.text, kept.removed), (sentence, []), sentence)
+
+
+class AnEditRequestStartsWithAFileReadNotAMemoryCallTests(CtoCase):
+    """The order of events is recorded across the model calls, the file read and every memory entry point, so 'first action' is a fact and not a reading of the code."""
+
+    def run_edit(self, replies, query=EDIT):
+        events = []
+        client = ScriptedClient(replies)
+        original = client._create
+
+        async def logging_create(**kwargs):
+            reply = await original(**kwargs)
+            events.append(("model_call", "asks_for_tool" if reply.stop_reason == "tool_use" else "answers"))
+            return reply
+
+        client.messages = type(client.messages)(create=logging_create)
+        real_read = tools.github_read_file
+
+        def read_spy(path, branch="main"):
+            events.append(("file_read", path, branch))
+            return real_read(path, branch)
+
+        async def memory_spy(role, name, args, outcome):
+            events.append(("memory_tool", name))
+            return "memory", True, "memory:" + name, 0
+
+        env = {k: v for k, v in os.environ.items() if k not in NO_DB}
+        with mock.patch.object(cto_agent, "_client", client), mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(tools, "github_read_file", read_spy), mock.patch.object(memory_controller, "handle", memory_spy):
+            result = run(cto_agent.get_cto_result(query, use_rag=False, audit=False))
+        return result, client, events
+
+    def plan_for(self, content):
+        body = answer({API_FILE: content}, summary="Add a length limit to the CSO endpoint", with_diff=True)
+        return text_reply(body)
+
+    def test_the_first_action_is_to_read_the_file_and_no_memory_tool_is_called_at_all(self):
+        content = "@router.post('/api/cso')\nasync def cso(request):\n    return None  # length limit added\n"
+        result, client, events = self.run_edit([tool_reply(API_FILE), self.plan_for(content)])
+        actions = [e for e in events if e[0] != "model_call"]
+        self.assertEqual(actions[0], ("file_read", API_FILE, "main"))  # the FIRST action, of any kind, is the read
+        self.assertEqual([e for e in events if e[0] == "memory_tool"], [])  # and no memory tool is ever called
+        self.assertEqual(events, [("model_call", "asks_for_tool"), ("file_read", API_FILE, "main"), ("model_call", "answers")])
+        self.assert_no_memory_call()
+        self.assertIsNotNone(result.authorization_request["execution_plan"])  # the plan written after the read is accepted
+
+    def test_the_file_text_reaches_the_model_before_it_writes_the_plan(self):
+        _, client, _ = self.run_edit([tool_reply(API_FILE), self.plan_for("x\n")])
+        shown = client.calls[1]["messages"][-1]["content"][0]
+        self.assertEqual((shown["type"], shown["is_error"]), ("tool_result", False))
+        self.assertIn("async def cso(request)", shown["content"])  # the real text of the file, not the model's memory of it
+
+    def test_a_plan_that_overwrites_the_file_without_having_read_it_is_dropped_in_code(self):
+        # The rule is enforced, not only asked for: a model that skips the read (or reads memory instead) loses its plan.
+        result, client, events = self.run_edit([self.plan_for("export nothing\n")])
+        self.assertIsNone(result.authorization_request["execution_plan"])  # the plan that would open a pull request is gone; the rest of the request stands
+        self.assertTrue(any("did not read" in f and API_FILE in f for f in result.format_findings), result.format_findings)
+        self.assertEqual([e for e in events if e[0] == "file_read"], [])
+
+    def test_reading_something_else_or_searching_memory_instead_does_not_license_the_edit(self):
+        async def search(args=None):
+            return tool_reply("README.md")
+
+        result, _, events = self.run_edit([tool_reply("README.md"), self.plan_for("x\n")])
+        self.assertIsNone(result.authorization_request["execution_plan"])  # it read README.md, not the endpoint file
+        self.assertEqual([e for e in events if e[0] == "memory_tool"], [])
+
+    def test_a_memory_search_before_the_read_is_visible_in_the_order_so_the_rule_is_checkable(self):
+        # What a model that IGNORES the rule would do: search memory first. The harness records it, so a regression (or a live run) shows it plainly.
+        block = type("B", (), {"type": "tool_use", "id": "tu_m", "name": "search_memory", "input": {"query": "past endpoint decisions"}})()
+        asks_memory = type("R", (), {"content": [block], "stop_reason": "tool_use"})()
+        _, _, events = self.run_edit([asks_memory, tool_reply(API_FILE), self.plan_for("x\n")])
+        actions = [e for e in events if e[0] != "model_call"]
+        self.assertEqual(actions[0], ("memory_tool", "search_memory"))  # the harness sees it: this is what the rules file forbids
+        self.assertEqual(actions[1][0], "file_read")
+
+    def test_finding_the_literal_words_edit_this_api_endpoint_are_not_a_code_edit_keyword_so_the_orchestrator_sends_them_to_dr_aqua(self):
+        # FINDING, pinned so nobody assumes otherwise. The orchestrator's code-edit keywords are comment, refactor, bug, code, prompt and script (and their forms).
+        # "edit" is not one of them, so the bare request "edit this API endpoint" is planned for Dr. Aqua, not the CTO, unless one of those words is present.
+        # The CTO's read-first behaviour above applies once the CTO has the request (called directly, or routed by a keyword such as "refactor"). Widening the
+        # keywords is a routing change and is outside this change (constraint: minimal, constraints only).
+        from app.orchestration import orchestrator_agent as oa
+
+        bare = oa.classify_query("edit this API endpoint", "internal")
+        self.assertEqual((bare.query_type, bare.suggested_agents), ("factual", ["dr_aqua"]))
+        for query in ("refactor this API endpoint", "fix the bug in this API endpoint"):
+            routed = oa.classify_query(query, "internal")
+            self.assertEqual((routed.query_type, routed.suggested_agents), ("code_edit", ["cto"]), query)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
