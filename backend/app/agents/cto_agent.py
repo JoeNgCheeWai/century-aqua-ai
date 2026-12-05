@@ -177,6 +177,31 @@ async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
 MAX_FILE_READS = 6  # a hard cap on file reads in ONE answer (each is a network call and fills the model's context)
 MAX_TOOL_ROUNDS = 6  # a hard stop on the model-calls-tool loop, whatever the model asks for
 
+# HARD GUARD AGAINST MEMORY SAVES FOR ROUTINE EDITS. cto_rules.md and the prompt tell the CTO never to call save_memory for a routine edit, but a live run saved one for a
+# comment edit: a prompt is an instruction, not a gate, and in shadow mode (the production default) the memory controller only LOGS a save it would refuse. So the loop
+# itself refuses the call. The task is the USER'S message (not the model's words), judged by a short list of plain keywords: a comment, docstring, typo, spelling, whitespace,
+# formatting. A user who plainly asks to remember something keeps that choice. LIMITS: a keyword check, not a judgement. The answer's risk level is NOT used: it does not exist
+# until the answer is written, after the save. An unusual wording of a routine task is not caught, and a real lesson in the same message as a routine word is saved only if the
+# message asks for it. search_memory is not affected.
+_ROUTINE_EDIT_TASK = re.compile(r"\b(?:comments?|docstrings?|typos?|spelling|whitespace|formatting|reformat\w*|cosmetic|trivial)\b", re.IGNORECASE)
+_MEMORY_ASKED_FOR = re.compile(r"\b(?:remember|save_memory|lessons?|(?:save|store|record|log|write)\b[^.\n]{0,30}\bmemor(?:y|ies))\b", re.IGNORECASE)
+ROUTINE_EDIT_SAVE_REFUSED = ("Memory not saved: this task is a routine edit (a comment, docstring, typo or formatting change), and routine edits are never saved to "
+                             "memory. Carry on with the task.")
+
+
+def is_routine_edit_task(task) -> bool:
+    """True when the user's message is a routine edit and does not ask for anything to be remembered."""
+    text = task if isinstance(task, str) else ""
+    return bool(_ROUTINE_EDIT_TASK.search(text)) and not _MEMORY_ASKED_FOR.search(text)
+
+
+def _task_text(messages: list[dict]) -> str:
+    """The user's latest message: the task. '' when there is none (then the guard never fires)."""
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "user" and isinstance(message.get("content"), str):
+            return message["content"]
+    return ""
+
 
 def log_tools_available(tool_list: list[dict]) -> None:
     """One line at the start of every CTO answer: the tools offered to the model (a print, not logger.info, so Render shows it)."""
@@ -239,6 +264,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
               "tools": [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, *memory_tools.SPECS]}
     log_tools_available(common["tools"])
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
+    routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     convo = list(messages)
     outcome = ToolOutcome()
     memory_counts.memory_handles = outcome.memory_handles  # one dict: what the controller issues while the loop runs is what the answer is scanned against
@@ -266,6 +292,9 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                                                     args.get("run_probe") is not False)
                 outcome.diagnostic = report
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not report.get("ok"), "content": diagnostics.render_report(report)})
+            elif routine_task and getattr(block, "name", None) == memory_tools.SAVE_TOOL:
+                logger.warning("CTO memory guard: save_memory refused, the task is a routine edit (nothing was saved; task of %d characters)", len(_task_text(messages)))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True, "content": ROUTINE_EDIT_SAVE_REFUSED})
             elif getattr(block, "name", None) in memory_tools.TOOL_NAMES:
                 text, ok, _, _ = await memory_controller.handle(AGENT_ID, block.name, args, memory_counts)  # through the memory controller
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})

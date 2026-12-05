@@ -20,6 +20,7 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -336,6 +337,209 @@ class AnEditRequestStartsWithAFileReadNotAMemoryCallTests(CtoCase):
         for query in ("refactor this API endpoint", "fix the bug in this API endpoint"):
             routed = oa.classify_query(query, "internal")
             self.assertEqual((routed.query_type, routed.suggested_agents), ("code_edit", ["cto"]), query)
+
+
+COMMENT_TASK = "Add a comment above the reset handler in AgentChat.tsx explaining why it clears the draft"
+SAVE_ARGS = {"title": "Comment edit", "insight": "Added a comment to the reset handler.", "context": "routine comment edit"}
+
+
+def save_memory_reply(args=None, name="save_memory"):
+    block = SimpleNamespace(type="tool_use", id="tu_mem", name=name, input=dict(args or SAVE_ARGS))
+    return SimpleNamespace(content=[block], stop_reason="tool_use")
+
+
+def plain_answer():
+    body = answer({})
+    body["authorization_request"] = None
+    return body
+
+
+class TheCtoCannotSaveMemoryForARoutineEditTests(CtoCase):
+    """HARD GUARD (cto_agent._create_with_reader): the loop refuses save_memory when the user's task is a routine edit. The model here is SCRIPTED to ignore the
+    rule and call save_memory anyway, which is exactly what the live run did, so these tests prove the CODE stops it, not the prompt."""
+
+    def test_a_save_memory_call_for_a_comment_edit_is_refused_and_never_reaches_the_memory_controller(self):
+        with self.assertLogs("app.agents.cto_agent", level="WARNING") as logs:
+            _, client = self.ask(COMMENT_TASK, [save_memory_reply(), text_reply(plain_answer())])
+        self.assert_no_memory_call()  # nothing reached the controller, memory_tools.handle, save or search
+        shown = client.calls[1]["messages"][-1]["content"][0]  # what the model was told about its call
+        self.assertEqual((shown["type"], shown["tool_use_id"], shown["is_error"]), ("tool_result", "tu_mem", True))
+        self.assertEqual(shown["content"], cto_agent.ROUTINE_EDIT_SAVE_REFUSED)
+        self.assertTrue(any("save_memory refused" in line and "routine edit" in line for line in logs.output), logs.output)
+
+    def test_the_warning_names_no_text_from_the_task_or_the_memory(self):
+        with self.assertLogs("app.agents.cto_agent", level="WARNING") as logs:
+            self.ask(COMMENT_TASK, [save_memory_reply(), text_reply(plain_answer())])
+        joined = " ".join(logs.output)
+        self.assertNotIn("reset handler", joined)
+        self.assertNotIn(SAVE_ARGS["insight"], joined)
+
+    def test_the_docstring_typo_and_formatting_tasks_are_all_guarded(self):
+        for task in ("Update the docstring of get_cto_result", "Fix the typo in the page heading", "Fix the spelling in the README and the formatting of the table"):
+            self.assertTrue(cto_agent.is_routine_edit_task(task), task)
+            self.handle.reset_mock()
+            with self.assertLogs("app.agents.cto_agent", level="WARNING"):
+                self.ask(task, [save_memory_reply(), text_reply(plain_answer())])
+            self.handle.assert_not_awaited()
+
+    def test_a_task_that_is_not_a_routine_edit_still_reaches_the_memory_controller_unchanged(self):
+        task = "Design a retry policy for the fetch queue"
+        self.assertFalse(cto_agent.is_routine_edit_task(task))
+        self.ask(task, [save_memory_reply({"title": "Retry policy", "insight": "Retry the fetch queue three times with backoff.", "context": ""}), text_reply(plain_answer())])
+        self.handle.assert_awaited_once()
+        self.assertEqual(self.handle.await_args.args[:2], ("cto", "save_memory"))
+
+    def test_searching_memory_is_not_blocked_for_a_routine_edit(self):
+        self.ask(COMMENT_TASK, [save_memory_reply({"query": "past decisions about the reset handler"}, name="search_memory"), text_reply(plain_answer())])
+        self.handle.assert_awaited_once()
+        self.assertEqual(self.handle.await_args.args[:2], ("cto", "search_memory"))
+
+    def test_a_person_who_plainly_asks_for_something_to_be_remembered_keeps_that_choice(self):
+        for task in (COMMENT_TASK + ", and remember that we always explain resets", "Fix the typo, and save this lesson to memory"):
+            self.assertFalse(cto_agent.is_routine_edit_task(task), task)
+        self.ask(COMMENT_TASK + ", and remember that we always explain resets", [save_memory_reply(), text_reply(plain_answer())])
+        self.handle.assert_awaited_once()
+
+    def test_the_task_is_the_users_latest_message_and_the_models_own_words_cannot_switch_the_guard_off(self):
+        history = [{"role": "user", "content": "Add a comment to the handler"}, {"role": "assistant", "content": "Done."}]
+        self.assertEqual(cto_agent._task_text([*history, {"role": "user", "content": "Design a retry policy"}]), "Design a retry policy")
+        self.assertEqual(cto_agent._task_text([{"role": "assistant", "content": "x"}]), "")  # no user message: the guard stays quiet
+        self.assertFalse(cto_agent.is_routine_edit_task(None))
+        self.assertFalse(cto_agent.is_routine_edit_task(""))
+
+    def test_the_prompt_and_the_rules_file_were_not_touched_by_the_guard(self):
+        self.assertEqual(cto_prompt.CTO_RULES_DIRECTIVE, DIRECTIVE)
+        self.assertIn("NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.", RULES_TEXT)
+        self.assertNotIn("ROUTINE_EDIT_SAVE_REFUSED", cto_agent.BASE_SYSTEM_PROMPT)  # the guard is code, not prompt text
+
+
+# ================================================================================================ THE STRAY MEMORY: the clean-up script (backend/scripts/cleanup_stray_cto_memory.py)
+# WHAT THESE PROVE, AND WHAT THEY CANNOT. They prove the SCRIPT: what it picks, that it archives (never deletes), that it writes the audit row, and that it refuses a remote
+# database without --allow-remote. The database tests run on a row the TEST creates in the LOCAL database. They cannot show that the stray memory of the live run is gone: that
+# row is in the database the live backend uses, which the clean-up has to be run against. When the local database is not up, the database tests are skipped, not passed.
+NEEDS_LOCAL_DB = "needs the LOCAL prisma dev database (cd frontend; npx prisma dev start caip-local). Never runs against Neon."
+LESSON = ("When dissolved oxygen is below 4.0 mg/L, do not increase the feed ration: fish cannot use it and the water gets worse.", "The CEO set this rule after the pond 3 incident.")
+
+if str(BACKEND_DIR / "scripts") not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR / "scripts"))
+import cleanup_stray_cto_memory as cleanup_script  # noqa: E402
+
+
+class TheCleanupScriptPicksOnlyStraysTests(unittest.TestCase):
+    def test_a_placeholder_note_and_a_routine_comment_note_are_strays(self):
+        self.assertEqual(cleanup_script.why_stray("Placeholder", "placeholder text", ""), cleanup_script.WHY_PLACEHOLDER)
+        self.assertEqual(cleanup_script.why_stray("Comment edit", "Added a comment to the reset handler.", "routine comment edit"), cleanup_script.WHY_ROUTINE)
+
+    def test_a_real_lesson_is_not_a_stray(self):
+        self.assertIsNone(cleanup_script.why_stray("DO below 4.0 means no feed increase", LESSON[0], LESSON[1]))
+
+    def test_missing_fields_do_not_crash_it(self):
+        self.assertEqual(cleanup_script.why_stray(None, None, None), cleanup_script.WHY_ROUTINE)  # nothing durable in nothing
+
+    def test_an_apply_against_a_database_that_is_not_on_this_machine_is_refused_before_it_connects(self):
+        err = io.StringIO()
+        with mock.patch.object(cleanup_script.db, "database_url", return_value="postgresql://u:p@db.example.com:5432/prod"), \
+                mock.patch.object(cleanup_script.db, "is_configured", return_value=True), \
+                mock.patch.object(cleanup_script, "cleanup", side_effect=AssertionError("must not connect")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = cleanup_script.main(["--apply"])
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-remote", err.getvalue())
+
+    def test_a_look_at_a_remote_database_is_allowed_and_prints_no_password(self):
+        out = io.StringIO()
+        with mock.patch.object(cleanup_script.db, "database_url", return_value="postgresql://user:s3cretpw@db.example.com:5432/prod"), \
+                mock.patch.object(cleanup_script.db, "is_configured", return_value=True), \
+                mock.patch.object(cleanup_script, "cleanup", mock.AsyncMock(return_value=[])), \
+                contextlib.redirect_stdout(out):
+            code = cleanup_script.main([])
+        self.assertEqual(code, 0)
+        self.assertIn("db.example.com:5432/prod", out.getvalue())
+        self.assertNotIn("s3cretpw", out.getvalue())
+        self.assertIn("DRY RUN", out.getvalue())
+
+
+class TheStrayMemoryIsNoLongerActiveInTheDatabaseTests(unittest.TestCase):
+    """The REAL local database: a stray CTO memory (the kind the live run saved) is archived by the script, the row is kept, and the audit rows are written."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tests.test_mission_control_api import DB_READY, LOCAL_URL, _sql
+
+        if not DB_READY:
+            raise unittest.SkipTest(NEEDS_LOCAL_DB)
+        cls.local_url, cls.sql = LOCAL_URL, staticmethod(_sql)
+        with mock.patch.dict(os.environ, {"GOVERNANCE_DATABASE_URL": LOCAL_URL}):
+            try:
+                _sql('SELECT "status","createdAt" FROM "ExecutiveMemory" LIMIT 1')
+            except Exception:
+                raise unittest.SkipTest(NEEDS_LOCAL_DB)
+
+    def setUp(self):
+        import uuid
+
+        patcher = mock.patch.dict(os.environ, {"GOVERNANCE_DATABASE_URL": self.local_url})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tag = "memtest"  # the tag the other memory tests clean up, so a crashed run is swept by them too
+        self.memory_id, self.vector_id = str(uuid.uuid4()), "mem-" + uuid.uuid4().hex
+        self.first_log_id = self.sql('SELECT COALESCE(MAX("id"),0) AS m FROM "AdminAuditLog"')[0]["m"]
+        self.addCleanup(self._clean)
+        self.sql('INSERT INTO "ExecutiveMemory" ("id","vectorId","role","title","insight","context") VALUES (%s,%s,%s,%s,%s,%s)',
+                 (self.memory_id, self.vector_id, "CTO", f"{self.tag} comment edit", "Added a comment to the reset handler.", "routine comment edit"))
+
+    def _clean(self):
+        self.sql('DELETE FROM "ExecutiveMemory" WHERE "id" = %s', (self.memory_id,))
+        self.sql('DELETE FROM "AdminAuditLog" WHERE "id" > %s AND "actorId" = %s AND "action" IN (%s,%s) AND "targetId" = %s',
+                 (self.first_log_id, cleanup_script.ACTOR, cleanup_script.ACTION, "memory_status_change", self.vector_id))
+
+    def row(self):
+        return self.sql('SELECT "status" FROM "ExecutiveMemory" WHERE "id" = %s', (self.memory_id,))
+
+    def others(self):
+        return [r for r in asyncio.run(cleanup_script.find_strays(1)) if r["id"] != self.memory_id]
+
+    def test_the_stray_is_active_before_a_dry_run_leaves_it_alone_and_archived_after_apply(self):
+        if self.others():
+            self.skipTest("the local database holds another stray CTO memory from the last hour; this test will not archive a row it did not create")
+        self.assertEqual(self.row()[0]["status"], "active")
+        found = asyncio.run(cleanup_script.cleanup(1, apply=False))
+        self.assertEqual([r["id"] for r in found], [self.memory_id])
+        self.assertEqual(self.row()[0]["status"], "active")  # a dry run changes nothing
+        done = asyncio.run(cleanup_script.cleanup(1, apply=True))
+        self.assertEqual([(r["id"], r["archived"]) for r in done], [(self.memory_id, True)])
+        rows = self.row()
+        self.assertEqual(len(rows), 1)  # the row is KEPT: a soft delete, never a DELETE
+        self.assertNotEqual(rows[0]["status"], "active")
+        self.assertEqual(rows[0]["status"], "archived")
+
+    def test_the_removal_is_in_the_admin_audit_log_as_memory_cleanup_with_what_and_why(self):
+        if self.others():
+            self.skipTest("the local database holds another stray CTO memory from the last hour")
+        asyncio.run(cleanup_script.cleanup(1, apply=True))
+        logged = self.sql('SELECT "actorId","targetType","targetId","details" FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s', (self.first_log_id, "memory_cleanup"))
+        self.assertEqual(len(logged), 1)
+        row = logged[0]
+        self.assertEqual((row["actorId"], row["targetType"], row["targetId"]), ("cli", "ExecutiveMemory", self.vector_id))
+        details = row["details"]
+        self.assertEqual((details["removed"], details["vector_id"], details["role"]), (self.memory_id, self.vector_id, "CTO"))
+        self.assertEqual((details["previous_status"], details["now_status"], details["soft_delete"]), ("active", "archived", True))
+        self.assertEqual(details["reason"], cleanup_script.WHY_ROUTINE)
+        changes = self.sql('SELECT "details" FROM "AdminAuditLog" WHERE "id" > %s AND "action" = %s AND "targetId" = %s', (self.first_log_id, "memory_status_change", self.vector_id))
+        self.assertEqual([c["details"]["to"] for c in changes], ["archived"])  # the controller's own row for the status change
+
+    def test_a_second_apply_finds_nothing_more_and_a_real_lesson_is_never_touched(self):
+        if self.others():
+            self.skipTest("the local database holds another stray CTO memory from the last hour")
+        import uuid
+
+        lesson_id = str(uuid.uuid4())
+        self.sql('INSERT INTO "ExecutiveMemory" ("id","vectorId","role","title","insight","context") VALUES (%s,%s,%s,%s,%s,%s)',
+                 (lesson_id, "mem-" + uuid.uuid4().hex, "CTO", f"{self.tag} DO below 4.0 means no feed increase", LESSON[0], LESSON[1]))
+        self.addCleanup(self.sql, 'DELETE FROM "ExecutiveMemory" WHERE "id" = %s', (lesson_id,))
+        asyncio.run(cleanup_script.cleanup(1, apply=True))
+        self.assertEqual(asyncio.run(cleanup_script.cleanup(1, apply=True)), [])
+        self.assertEqual(self.sql('SELECT "status" FROM "ExecutiveMemory" WHERE "id" = %s', (lesson_id,))[0]["status"], "active")
 
 
 if __name__ == "__main__":
