@@ -61,15 +61,67 @@ class TheRulesFileTests(unittest.TestCase):
                        "**Read Before Write:** ALWAYS read the target file(s) first",
                        "NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.",
                        "NEVER call `search_memory` unless the user explicitly asks for historical context or past architectural decisions.",
-                       "Cap tool usage at 3 rounds for single-file edits, and 5 rounds for multi-file refactors.",
+                       "The system enforces a hard cap of 6 tool rounds. Aim to solve tasks within 3-5 rounds.",
                        "Your hard output limit is 4000 tokens.", "**Never output truncated JSON or incomplete code blocks.**",
-                       "Do not hallucinate method names."):
+                       "Do not hallucinate function names."):
             self.assertIn(needle, RULES_TEXT, needle)
 
     def test_it_is_plain_text_with_no_secret_in_it_and_the_cto_tool_may_read_that_path(self):
         self.assertEqual(execution_plan.redact_secrets(RULES_TEXT), RULES_TEXT)
         self.assertEqual(execution_plan.check_path_for_read("backend/docs/cto_rules.md"), "backend/docs/cto_rules.md")
         self.assertLess(len(RULES_TEXT.encode("utf-8")), tools.MAX_READ_BYTES)  # read whole, never "cut off"
+
+
+class TheRulesMatchTheCodeTests(unittest.TestCase):
+    """DRIFT GUARD. Every concrete claim cto_rules.md makes about this codebase is checked against the code, so the file cannot quietly
+    contradict the repository again (it once said 'Prisma Python client', 3/5 round caps and an 800-token limit)."""
+
+    def test_the_round_cap_it_states_is_the_real_one(self):
+        self.assertEqual(cto_agent.MAX_TOOL_ROUNDS, 6)
+        self.assertIn("hard cap of %d tool rounds" % cto_agent.MAX_TOOL_ROUNDS, RULES_TEXT)
+        self.assertIn("If you cannot solve it within %d rounds" % cto_agent.MAX_TOOL_ROUNDS, RULES_TEXT)
+
+    def test_the_output_limit_it_states_is_the_ctos_real_ceiling(self):
+        self.assertEqual(cto_agent.CTO_MAX_TOKENS_CEILING, 4000)
+        self.assertLessEqual(cto_agent.CTO_MAX_TOKENS, cto_agent.CTO_MAX_TOKENS_CEILING)
+        self.assertIn("hard output limit is %d tokens" % cto_agent.CTO_MAX_TOKENS_CEILING, RULES_TEXT)
+
+    def test_the_database_layer_it_names_is_real_and_is_pg8000_not_prisma_python(self):
+        from app.governance import db
+
+        self.assertIn("`app.governance.db`", RULES_TEXT)
+        self.assertTrue(all(callable(getattr(db, name)) for name in ("connect", "transaction", "fetch_all", "run")))
+        self.assertIn("pg8000", RULES_TEXT)
+        self.assertIn("pg8000", (BACKEND_DIR / "requirements.txt").read_text(encoding="utf-8"))
+        self.assertNotIn("Prisma", RULES_TEXT)
+        self.assertNotIn("require_tier", RULES_TEXT)  # no such function: the gates in app.api.security are require_*_key and require_agent_active
+
+    def test_the_security_and_audit_names_it_gives_exist(self):
+        from app.api import security
+        from app.governance import audit
+
+        self.assertIn("`app.api.security`", RULES_TEXT)
+        self.assertTrue(callable(security.require_cto_key) and callable(security.require_agent_active))
+        self.assertIn("`audit.record_execution(...)`", RULES_TEXT)
+        self.assertTrue(asyncio.iscoroutinefunction(audit.record_execution))
+
+    def test_the_two_models_it_allows_are_the_configured_tiers_and_opus_is_not_recommended(self):
+        from app.agents import model_tiers
+
+        for tier in ("sonnet", "haiku"):
+            self.assertIn("`%s`" % model_tiers._TIER_MODELS[tier][1], RULES_TEXT, tier)  # the default id the tier maps to
+        self.assertIn("`claude-sonnet-5-5`", RULES_TEXT)
+        self.assertIn("`claude-haiku-5-5`", RULES_TEXT)
+        self.assertIn("Do not use `claude-opus`", RULES_TEXT)
+
+    def test_the_tools_it_restrains_are_real_names(self):
+        for name in ("save_memory", "search_memory"):
+            self.assertIn("`%s`" % name, RULES_TEXT)
+            self.assertIn(name, (BACKEND_DIR / "app" / "agents" / "memory_tools.py").read_text(encoding="utf-8"))
+
+    def test_the_stated_python_floor_is_met_by_the_interpreter_running_the_suite(self):
+        self.assertIn("Python 3.11+", RULES_TEXT)
+        self.assertGreaterEqual(sys.version_info[:2], (3, 11))
 
 
 class TheDirectiveTests(unittest.TestCase):
