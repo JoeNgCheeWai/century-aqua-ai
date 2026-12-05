@@ -36,6 +36,9 @@ CTO_KEY_HEADER = "X-Internal-CTO-Key"
 # And for the CMO (Phase 4): its own key, its own header.
 CMO_KEY_ENV = "INTERNAL_CMO_KEY"
 CMO_KEY_HEADER = "X-Internal-CMO-Key"
+# And for the Chief Science Officer: its own key, its own header. No other agent's key opens /api/cso, and the CSO key opens nothing else.
+CSO_KEY_ENV = "INTERNAL_CSO_KEY"
+CSO_KEY_HEADER = "X-Internal-CSO-Key"
 # And for the Council Protocol (Phase 5): its own key, its own header. No agent key opens /api/council.
 COUNCIL_KEY_ENV = "INTERNAL_COUNCIL_KEY"
 COUNCIL_KEY_HEADER = "X-Internal-Council-Key"
@@ -80,6 +83,11 @@ def require_cto_key(provided: str | None) -> None:
 def require_cmo_key(provided: str | None) -> None:
     """The CMO endpoint's gate: INTERNAL_CMO_KEY in the X-Internal-CMO-Key header. Fails closed (503) if unset."""
     require_internal_key(provided, CMO_KEY_ENV, CMO_KEY_HEADER)
+
+
+def require_cso_key(provided: str | None) -> None:
+    """The CSO endpoint's gate: INTERNAL_CSO_KEY in the X-Internal-CSO-Key header. Fails closed (503) if unset."""
+    require_internal_key(provided, CSO_KEY_ENV, CSO_KEY_HEADER)
 
 
 def require_council_key(provided: str | None) -> None:

@@ -33,7 +33,9 @@ _UNREACHABLE_LEVEL = len(TIER_HIERARCHY)
 # COMPONENT 2: QUERY CLASSIFIER
 # ============================================================
 class ClassifiedQuery(BaseModel):
-    query_type: Literal["factual", "analytical", "strategic", "chitchat", "code_edit", "data_donation"]
+    # "scientific" is a fish-health / vaccine / pathology question for the Chief Science Officer. It is its own type (and not "factual") so the executor runs it on
+    # Sonnet: the executor picks the model from the query type, and "factual" means Haiku.
+    query_type: Literal["factual", "analytical", "strategic", "chitchat", "code_edit", "data_donation", "scientific"]
     user_tier: Literal["free", "pro", "enterprise", "consultation", "internal"]
     risk_level: Literal["low", "medium", "high"]
     suggested_agents: List[str]
@@ -152,8 +154,30 @@ _ANALYTICAL_WORDS = _keyword_pattern(
     "risks",
 )
 
+# Fish health and fish-disease science: the Chief Science Officer's domain. Whole words, like every list above.
+_HEALTH_WORDS = _keyword_pattern(
+    "fish health", "fish-health",
+    "disease", "diseases", "diseased",
+    "pathology", "pathologies", "pathologist", "pathologists", "pathogen", "pathogens", "pathogenic",
+    "vaccine", "vaccines", "vaccination", "vaccinations", "vaccinate", "vaccinated", "vaccinating",
+    "immunology", "immunological", "immunologist", "immune", "immunity", "immunisation", "immunization",
+    "biosecurity", "biosecure",
+    "tilv", "khv", "wssv",
+)
+# "Diagnostics" alone is ambiguous ("run diagnostics on the server" is not fish health), so it counts only next to an aquatic or lab word.
+_DIAGNOSTIC_WORDS = _keyword_pattern("diagnostic", "diagnostics", "diagnosis", "diagnose", "diagnosed", "diagnosing")
+_HEALTH_CONTEXT_WORDS = _keyword_pattern(
+    "fish", "shrimp", "prawn", "tilapia", "salmon", "carp", "aquatic", "aquaculture", "hatchery", "broodstock", "pond", "ponds",
+    "pcr", "assay", "assays", "histopathology", "lesion", "lesions", "mortality", "mortalities",
+)
+
 def _has_word(pattern: "re.Pattern[str]", text: str) -> bool:
     return pattern.search(text) is not None
+
+def is_health_query(query: str) -> bool:
+    """True when the query is about fish health, disease, pathology, vaccines, immunology, biosecurity or (in an aquatic or lab setting) diagnostics."""
+    text = query.lower() if isinstance(query, str) else ""
+    return _has_word(_HEALTH_WORDS, text) or (_has_word(_DIAGNOSTIC_WORDS, text) and _has_word(_HEALTH_CONTEXT_WORDS, text))
 
 def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
     query_lower = query.lower()
@@ -182,16 +206,34 @@ def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
             reasoning="Strategic query. Requires multi-agent boardroom synthesis."
         )
     
+    # Fish-health content is the CSO's. It is checked AFTER code edits and strategic questions on purpose: a strategic question still goes to the boardroom path
+    # exactly as before (the CSO joins that path in a later step), and a code edit is still the CTO's.
+    health = is_health_query(query)
+
     # Analytical detection
     if _has_word(_ANALYTICAL_WORDS, query_lower):
         return ClassifiedQuery(
             query_type="analytical",
             user_tier=user_tier,
             risk_level="medium",
-            suggested_agents=["cao", "coo"],
+            # A health question that is also analytical keeps the CAO and the COO and ADDS the CSO (last, so the existing order is unchanged).
+            suggested_agents=["cao", "coo", "cso"] if health else ["cao", "coo"],
             max_tool_rounds=5,
             max_output_tokens=4000,
-            reasoning="Analytical query. Requires the CAO; the COO adds an operational view."
+            reasoning=("Analytical query on fish health. Requires the CAO; the COO adds an operational view and the CSO the science."
+                       if health else "Analytical query. Requires the CAO; the COO adds an operational view.")
+        )
+
+    # Scientific detection (the CSO). Its tier gate is the registry's min_tier, applied by enforce_tier_limits: a user below it is downgraded to Dr. Aqua with a note.
+    if health:
+        return ClassifiedQuery(
+            query_type="scientific",
+            user_tier=user_tier,
+            risk_level="low",  # advice only, like the factual path it replaces for these questions: no approval metadata is added
+            suggested_agents=["cso"],
+            max_tool_rounds=0,  # the CSO has no tools
+            max_output_tokens=4000,
+            reasoning="Fish health, disease or vaccine question. Route to the Chief Science Officer."
         )
     
     # Default: factual / chitchat
@@ -283,6 +325,12 @@ def enforce_tier_limits(classification: ClassifiedQuery) -> ClassifiedQuery:
         classification.max_output_tokens = min(
             classification.max_output_tokens, spec(FALLBACK_AGENT).max_output_tokens
         )
+        if classification.query_type == "scientific":
+            # A fish-health question the user's tier cannot send to the CSO is answered by Dr. Aqua exactly as it was before the CSO existed: a factual question.
+            # Left as "scientific" it would be run on Sonnet (the executor picks the model from the type), a cost the free and pro tiers never had.
+            classification.query_type = "factual"
+            classification.max_tool_rounds = 3
+            _add_note(classification, "Fish-health questions are answered by the Chief Science Officer on the enterprise tier and above; Dr. Aqua answers them here.")
 
     classification.suggested_agents = allowed_agents
     return classification

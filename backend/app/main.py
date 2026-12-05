@@ -36,6 +36,7 @@ from app.api.coo import router as coo_router
 from app.api.council import router as council_router
 from app.api.council_sessions import router as council_sessions_router
 from app.api.cross_check import router as cross_check_router
+from app.api.cso import router as cso_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
@@ -54,6 +55,8 @@ app.include_router(cao_router)
 app.include_router(coo_router)
 app.include_router(cto_router)
 app.include_router(cmo_router)
+# AI_CSO (Chief Science Officer: fish health, vaccines, pathology; internal only, POST /api/cso) has its own INTERNAL_CSO_KEY and refuses callers below the enterprise tier.
+app.include_router(cso_router)
 # The council sessions LIST (GET /api/council/sessions) MUST be registered BEFORE the council router, or
 # /api/council/{session_id} would capture "sessions" as an id. A test pins this order.
 app.include_router(council_sessions_router)
