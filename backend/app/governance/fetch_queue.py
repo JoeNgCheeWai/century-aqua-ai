@@ -91,6 +91,50 @@ def list_requests(status: str = "PENDING", limit: int = MAX_LIST) -> list[dict[s
         return None
 
 
+def _list_tagged_sync(status: str, prefix: str, limit: int) -> list[dict[str, Any]]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(f'SELECT {_COLUMNS} FROM "FetchRequest" WHERE "status" = CAST(%s AS "FetchStatus") AND LEFT("query", %s) = %s '
+                    'ORDER BY CASE "priority" WHEN CAST(%s AS "FetchPriority") THEN 0 WHEN CAST(%s AS "FetchPriority") THEN 1 ELSE 2 END, "createdAt", "id" LIMIT %s',
+                    (status, len(prefix), prefix, "HIGH", "MED", limit))
+        return db.fetch_all(cur)
+
+
+def list_tagged(prefix: str, status: str = "PENDING", limit: int = MAX_LIST) -> list[dict[str, Any]] | None:
+    """
+    The requests with ``status`` whose query STARTS WITH ``prefix``, in the same order as ``list_requests``. The fetcher orchestration (app/orchestration) marks its own
+    requests with a query prefix, and this is how it finds them again without touching the ones the executives asked for. None when the database is unavailable.
+    """
+    if status not in STATUSES or not isinstance(prefix, str) or not prefix or not db.is_configured():
+        return None
+    try:
+        return _list_tagged_sync(status, prefix, max(1, min(MAX_PENDING, int(limit))))  # up to MAX_PENDING: a caller must be able to see ALL of its own waiting requests
+    except Exception as exc:
+        logger.error("fetch_queue: could not list tagged requests (%s)", type(exc).__name__)
+        return None
+
+
+def _query_counts_sync(prefix: str) -> dict[str, int]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "query", COUNT(*) AS n FROM "FetchRequest" WHERE LEFT("query", %s) = %s GROUP BY "query"', (len(prefix), prefix))
+        return {row["query"]: int(row["n"]) for row in db.fetch_all(cur)}
+
+
+def query_counts(prefix: str) -> dict[str, int] | None:
+    """
+    How many requests (of ANY status) each distinct query has had, for the queries that start with ``prefix``. The fetcher orchestration uses it to rotate through a
+    domain's topics (least asked first) instead of asking for the same one every day. None when the database is unavailable.
+    """
+    if not isinstance(prefix, str) or not prefix or not db.is_configured():
+        return None
+    try:
+        return _query_counts_sync(prefix)
+    except Exception as exc:
+        logger.error("fetch_queue: could not count queries (%s)", type(exc).__name__)
+        return None
+
+
 def _get_sync(request_id: int) -> dict[str, Any] | None:
     with db.transaction() as conn:
         cur = conn.cursor()

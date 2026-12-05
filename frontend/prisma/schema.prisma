@@ -395,9 +395,17 @@ model IngestedSource {
   title          String
   chunks         Int      @default(0)
   fetchRequestId Int?
+  // EPISTEMIC TAGS (backend/app/orchestration/epistemic_tagger.py), written at ingestion by CODE, never by a model. NULL on pages ingested before the
+  // add_ingested_source_epistemic_fields migration. domain is the knowledge domain (aquaculture_general, fish_health, aquaculture_technology,
+  // scholar_academic) the fetcher was filling; sourceType uses the same vocabulary as ExecutiveMemory.sourceType; reliability is a 0..1 source-class
+  // score, NOT a verification (nothing here checks that a page is true).
+  domain         String?
+  sourceType     String?
+  reliability    Float?
   createdAt      DateTime @default(now())
 
   @@index([fetchRequestId])
+  @@index([domain])
 }
 
 // EXECUTIVE EPISODIC MEMORY: a lesson, operational rule or critical insight the executives chose to keep, found again by meaning in later chats.
