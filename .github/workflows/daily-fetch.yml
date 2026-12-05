@@ -1,0 +1,56 @@
+# Daily fetch cycle: asks the backend to fill the four knowledge domains (aquaculture general, fish health, aquaculture technology, scholar/academic).
+#
+# This only CALLS the backend's POST /api/fetch-orchestration/run (backend/app/api/fetch_orchestration.py). The work, and the decision whether to do any, is the backend's:
+# the endpoint starts a cycle only when KNOWLEDGE_INGEST is on and TAVILY_API_KEY is set on the server, and answers 200 {"started": false, "reason": ...} otherwise. That is
+# "nothing to do", not a failure, so this job succeeds on it and prints the reason.
+#
+# Two repository secrets are needed (Settings > Secrets and variables > Actions). With either missing the job says so and exits cleanly:
+#   BACKEND_URL           the backend's public address, e.g. https://caip-backend.onrender.com (no trailing slash)
+#   INTERNAL_ADMIN_KEY    the SAME value as the backend's INTERNAL_ADMIN_KEY (sent as X-Internal-Admin-Key). It is never printed.
+#
+# Render's free plan sleeps when idle, so the first request can take about a minute to wake it: the call retries, and waits up to 90 seconds each time.
+# Run it by hand from the Actions tab with "Run workflow".
+
+name: Daily fetch cycle
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC every day (an off-the-hour minute, because GitHub delays jobs queued exactly on the hour)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-fetch
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    name: Trigger the fetch cycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Call the backend
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          INTERNAL_ADMIN_KEY: ${{ secrets.INTERNAL_ADMIN_KEY }}
+        run: |
+          if [ -z "$BACKEND_URL" ] || [ -z "$INTERNAL_ADMIN_KEY" ]; then
+            echo "BACKEND_URL and INTERNAL_ADMIN_KEY must both be set as repository secrets; nothing was called."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            status=$(curl --silent --show-error --output response.json --write-out "%{http_code}" --max-time 90 \
+              --request POST --header "X-Internal-Admin-Key: $INTERNAL_ADMIN_KEY" "${BACKEND_URL%/}/api/fetch-orchestration/run" || echo "000")
+            echo "attempt $attempt: HTTP $status"
+            cat response.json 2>/dev/null || true
+            echo
+            case "$status" in
+              200|202) exit 0 ;;
+              401|503) echo "The backend refused the call (401 wrong key, 503 key not set on the server). Retrying will not help."; exit 1 ;;
+            esac
+            sleep 30
+          done
+          echo "The backend did not answer with 200 or 202 after 3 attempts."
+          exit 1

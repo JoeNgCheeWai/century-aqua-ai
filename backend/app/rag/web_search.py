@@ -35,9 +35,11 @@ WIKI_URL = "https://en.wikipedia.org/w/api.php"
 MAX_RESULTS = 5
 MAX_SNIPPET_CHARS = 4000
 MAX_QUERY_CHARS = 300
+MAX_DOMAINS = 5
 TIMEOUT_SECONDS = 20
 USER_AGENT = "century-aqua-ai-knowledge-fetcher"
 _TAGS = re.compile(r"<[^>]+>")
+_HOST = re.compile(r"[a-z0-9][a-z0-9.\-]{2,99}")
 
 
 @dataclass
@@ -79,10 +81,18 @@ def _hit(title: Any, url: Any, snippet: Any) -> Hit | None:
     return Hit(name or link, link, text) if text else None
 
 
-def _tavily(query: str, key: str) -> SearchResult:
-    response = requests.post(TAVILY_URL, json={"query": query, "max_results": MAX_RESULTS, "search_depth": "basic", "include_answer": False,
-                                               "include_raw_content": False}, headers={"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT},
-                             timeout=TIMEOUT_SECONDS)
+def _domains(include_domains: Any) -> list[str]:
+    """The hosts a search may be limited to: at most MAX_DOMAINS plain host names (letters, digits, dots, hyphens); anything else is dropped."""
+    if not isinstance(include_domains, (list, tuple)):
+        return []
+    return [d.strip().lower() for d in include_domains if isinstance(d, str) and _HOST.fullmatch(d.strip().lower())][:MAX_DOMAINS]
+
+
+def _tavily(query: str, key: str, include_domains: list[str] | None = None) -> SearchResult:
+    payload: dict[str, Any] = {"query": query, "max_results": MAX_RESULTS, "search_depth": "basic", "include_answer": False, "include_raw_content": False}
+    if include_domains:  # only sent when asked for, so a plain search is exactly the request it always was
+        payload["include_domains"] = include_domains
+    response = requests.post(TAVILY_URL, json=payload, headers={"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}, timeout=TIMEOUT_SECONDS)
     if response.status_code != 200:
         return SearchResult(False, "tavily", error=f"Tavily answered {response.status_code}" + (" (check TAVILY_API_KEY)" if response.status_code in (401, 403) else ""))
     hits = [h for r in (response.json().get("results") or []) if isinstance(r, dict) for h in [_hit(r.get("title"), r.get("url"), r.get("content"))] if h]
@@ -100,8 +110,13 @@ def _wikipedia(query: str) -> SearchResult:
     return SearchResult(True, "wikipedia-fallback", hits[:MAX_RESULTS])
 
 
-def web_search(query: str) -> SearchResult:
-    """Top results for ``query`` (at most 5), each with a clean snippet and a source URL. Blocking (HTTP): call it from a worker thread."""
+def web_search(query: str, include_domains: list[str] | None = None) -> SearchResult:
+    """
+    Top results for ``query`` (at most 5), each with a clean snippet and a source URL. Blocking (HTTP): call it from a worker thread.
+
+    ``include_domains`` (optional, at most MAX_DOMAINS host names) limits a Tavily search to those sites: the fetcher orchestration uses it to read only its curated
+    sources. The keyless Wikipedia fallback cannot honour it and ignores it, so a caller that needs the limit must check ``backend_name() == "tavily"`` first.
+    """
     try:
         text = " ".join(str(query or "").split())[:MAX_QUERY_CHARS]
         if len(text) < 3:
@@ -109,7 +124,7 @@ def web_search(query: str) -> SearchResult:
         backend = backend_name()
         if backend == "off":
             return SearchResult(False, "off", error="web search is switched off (SEARCH_BACKEND=off)")
-        return _tavily(text, os.getenv("TAVILY_API_KEY", "").strip()) if backend == "tavily" else _wikipedia(text)
+        return _tavily(text, os.getenv("TAVILY_API_KEY", "").strip(), _domains(include_domains)) if backend == "tavily" else _wikipedia(text)
     except requests.Timeout:
         return SearchResult(False, backend_name(), error="the search did not answer in time")
     except requests.RequestException as exc:

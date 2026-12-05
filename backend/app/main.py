@@ -39,6 +39,7 @@ from app.api.cross_check import router as cross_check_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
+from app.api.fetch_orchestration import router as fetch_orchestration_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
 from app.api.orchestrate import router as orchestrate_router
@@ -79,6 +80,9 @@ app.include_router(admin_token_ledger_router, prefix="/api/admin")
 app.include_router(admin_escalations_router, prefix="/api/admin")
 # The memory review queue (GET /api/memory/held: what the memory controller holds on probation): the same INTERNAL_ADMIN_KEY as the kill switch; 503 until it is set.
 app.include_router(memory_router)
+# The fetcher orchestration (POST /api/fetch-orchestration/run starts a daily cycle, GET /api/fetch-orchestration/coverage reads the per-domain document counts): the same
+# INTERNAL_ADMIN_KEY; 503 until it is set. Fetching itself also needs KNOWLEDGE_INGEST=on and TAVILY_API_KEY.
+app.include_router(fetch_orchestration_router)
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)
