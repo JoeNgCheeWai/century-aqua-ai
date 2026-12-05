@@ -31,6 +31,7 @@ from app.api.authorization import router as authorization_router
 from app.api.cao import router as cao_router
 from app.api.ceo_notifications import router as ceo_notifications_router
 from app.api.cmo import router as cmo_router
+from app.api.consult import router as consult_router
 from app.api.coo_decisions import router as coo_decisions_router
 from app.api.coo import router as coo_router
 from app.api.council import router as council_router
@@ -93,6 +94,8 @@ app.include_router(documents_router)
 app.include_router(donations_router)
 # The Orchestrator's LLM execution (POST /api/orchestrate/execute) has its OWN INTERNAL_ORCHESTRATION_KEY; it answers 503 until set.
 app.include_router(orchestrate_router)
+# The Tier 4 consultation (POST /api/orchestrate/consult) has its OWN INTERNAL_CONSULT_KEY; it answers 503 until set.
+app.include_router(consult_router)
 
 # Comma-separated list of allowed frontend origins (no trailing slashes).
 # Defaults keep local development working.
