@@ -31,12 +31,52 @@ T = TypeVar("T")
 CONNECT_TIMEOUT_SECONDS = 10.0
 
 
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+ALLOW_REMOTE_ENV = "ALLOW_REMOTE_GOVERNANCE_DB"  # set to "1" for ONE command to let a non-Render process reach a remote database (see check_boot_guard)
+
+
 class GovernanceDBError(Exception):
     """The governance database is not configured or a query failed. Never carries the URL."""
 
 
+class BootGuardError(GovernanceDBError):
+    """
+    The boot-guard refused to connect: this process is not on Render and the database host is not on this machine. It is a GovernanceDBError, so every existing
+    handler still catches it, but a caller that retries another driver (the cleanup script's psycopg2 fallback) must re-raise it first: it is a refusal, not a failed connection.
+    """
+
+
 def database_url() -> str:
     return os.getenv("GOVERNANCE_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
+
+
+def running_on_render() -> bool:
+    """True only on Render, which sets RENDER=true on every service. Fails closed: anything else (a laptop, CI, another host) counts as a local environment."""
+    return os.getenv("RENDER") == "true"
+
+
+def describe_target(args: dict[str, Any]) -> str:
+    """host:port/dbname from parsed connect arguments. Never the user or the password; the only form of the database that is safe to log."""
+    return f"{args['host']}:{args['port']}/{args['database']}"
+
+
+def check_boot_guard(args: dict[str, Any]) -> None:
+    """
+    D4 boot-guard. A process that is NOT on Render must not reach a database that is not on this machine, so a remote GOVERNANCE_DATABASE_URL left in a shell can never
+    quietly point local work at production. Raises BootGuardError (host only, never the URL) unless the host is local, the process is on Render, or the override
+    ALLOW_REMOTE_GOVERNANCE_DB=1 is set. An override that is used logs one warning with the redacted target (host:port/dbname).
+    Set the override for a single command, never export it: an exported override recreates the leak the guard exists to stop.
+    """
+    host = args["host"]
+    if host in LOCAL_HOSTS or running_on_render():
+        return
+    if os.getenv(ALLOW_REMOTE_ENV) == "1":
+        logger.warning("Boot-guard override active (%s=1): this local process is connecting to the remote governance database %s", ALLOW_REMOTE_ENV, describe_target(args))
+        return
+    raise BootGuardError(
+        f"Boot-guard: local environment refusing remote governance host ({host}). "
+        f"Point GOVERNANCE_DATABASE_URL / DATABASE_URL at a local database, or, if this really is intended, set {ALLOW_REMOTE_ENV}=1 for that one command only."
+    )
 
 
 def is_configured() -> bool:
@@ -51,7 +91,7 @@ def parse_url(url: str) -> dict[str, Any]:
     query = {key: values[-1] for key, values in parse_qs(parts.query).items()}
     sslmode = (query.get("sslmode") or "").lower()
     host = parts.hostname
-    local = host in ("localhost", "127.0.0.1", "::1")
+    local = host in LOCAL_HOSTS
     # sslmode=disable (the local `prisma dev` server) must skip the SSL handshake, or pg8000
     # waits forever. Everything else, including every hosted database, uses verified TLS.
     use_tls = not (sslmode == "disable" or (local and sslmode == ""))
@@ -66,11 +106,12 @@ def parse_url(url: str) -> dict[str, Any]:
 
 
 def connect():
-    """Open a new connection. Raises GovernanceDBError (without secrets) on any failure."""
+    """Open a new connection. Raises GovernanceDBError (without secrets) on any failure, and BootGuardError, before any network access, when the boot-guard refuses the host."""
     url = database_url()
     if not url:
         raise GovernanceDBError("GOVERNANCE_DATABASE_URL / DATABASE_URL is not configured.")
     args = parse_url(url)
+    check_boot_guard(args)
     tls = args.pop("tls")
     try:
         import pg8000.dbapi as pg
