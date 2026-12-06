@@ -67,6 +67,9 @@ COUNCIL_MODEL = os.getenv("COUNCIL_MODEL", "claude-sonnet-5-5")
 TURN_MAX_TOKENS = _int_env("COUNCIL_TURN_MAX_TOKENS", 2048)  # one agent turn in round 1 or a revision; distinct from the solo 16384
 CROSS_MAX_TOKENS = _int_env("COUNCIL_CROSS_MAX_TOKENS", 3072)  # a cross-response turn: reasoning + an answer to each other executive
 CHAIR_MAX_TOKENS = _int_env("COUNCIL_CHAIR_MAX_TOKENS", 1200)  # COO moderation / red team, CAO synthesis
+# The consultation SYNTHESIS MEMO only (consult_synthesis.py: the four-section memo that merges the domain answers). NOT a Council turn: seats keep TURN_MAX_TOKENS, and
+# nothing else reads this. It exists because a memo with a sub-section per domain does not fit in a seat turn's 2048 (the first live run was cut off at exactly that cap).
+SYNTHESIS_MAX_TOKENS = _int_env("COUNCIL_SYNTHESIS_MAX_TOKENS", 4096)
 # 16 calls: 4 proposals + 4 cross-responses + moderation + 2 revisions + synthesis + red team = 13, with room to spare.
 MAX_CALLS = _int_env("COUNCIL_MAX_CALLS", 16)
 # Raised with the call ceiling: 13 calls of ~3k input tokens and up to ~2k output each would hit the old 40000 / 10000 session ceilings

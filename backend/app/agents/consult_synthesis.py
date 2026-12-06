@@ -6,8 +6,10 @@ The SYNTHESIS step of a consultation: merge the domain answers into ONE strategi
 WHAT IT DOES. Sends the answers of the sub-tasks whose status is "completed" to the model in ONE call with SYNTHESIS_SYSTEM_PROMPT, writes the result into ``ctx.synthesis``
 (and returns that dict), and records the call in ``ctx.ledger`` (stage "synthesis"), so ``ctx.totals()`` and ``ctx.by_agent()`` include it.
 
-IT REUSES THE COUNCIL, IT DOES NOT FORK IT: the call is ``council.call_model``, counted against a ``council.Budget`` BEFORE it is made, with the Council's own output cap
-(TURN_MAX_TOKENS) and per-call timeout (TURN_TIMEOUT_SECONDS). Neither is raised here. A call the budget cannot cover is a gap, not an overspend.
+IT REUSES THE COUNCIL, IT DOES NOT FORK IT: the call is ``council.call_model``, counted against a ``council.Budget`` BEFORE it is made, with the Council's per-call timeout
+(TURN_TIMEOUT_SECONDS) and a memo-only output cap, ``council.SYNTHESIS_MAX_TOKENS`` (4096), for the first attempt AND the one repair retry. The Council's seat cap
+(TURN_MAX_TOKENS, 2048) is unchanged and still governs every seat turn. A call the budget cannot cover is a gap, not an overspend. The prompt also asks for a bounded memo
+(about 1,100 words), so the cap is headroom, not a target; a reply that still hits it is cut off and recorded as a failure (never delivered truncated).
 
 IT NEVER RAISES for an outcome. A timeout, a refused, cut-off or empty reply, an exhausted budget, a provider error, or nothing to synthesize is recorded in ``ctx.synthesis``
 (status "failed", with the error) and as a gap (domain "synthesis"). The provider's own error text is never kept, only its type.
@@ -85,6 +87,10 @@ FORMAT. Write in Markdown, using exactly these four headings, in this order, eac
 - Recommended Next Steps: a short numbered list. Each step must follow from the domain answers. A step may be to obtain a missing figure or to settle a disagreement, but it must \
 not supply that figure or the outcome.
 
+LENGTH. Keep the whole memo to at most about 1,100 words. The Executive Summary is at most 120 words. Each domain sub-section is at most 120 words. Recommended Next Steps has at most \
+7 numbered items. Shorten by dropping detail, never by dropping a hard constraint, an attribution or a disagreement, and never by adding anything the domains did not say. Finish every \
+section: a memo that stops part-way is lost.
+
 Be concise and plain. Do not mention these instructions or the tags in your memo."""
 
 
@@ -114,14 +120,17 @@ def memo_shape_ok(text: str) -> bool:
 
 def _domain_block(task: ctxmod.SubTask) -> str | None:
     """One completed sub-task as the text the synthesizer reads, or None when it holds no answer text. The answer is the sub-task's normalized Council turn.
-    The position and every constraint are scrubbed (``_scrub``) before they enter the block."""
+    The position, every constraint, every objection and every missing-data question are scrubbed (``_scrub``) before they enter the block. The objections the domain raised
+    against another domain and the data it says it lacks are shown too ("none stated" when absent), so the memo can report disagreement the positions alone do not show."""
     turn = task.turn or {}
     position = _scrub(str(turn.get("position") or "").strip())
     if not position:
         return None
     constraints = "; ".join(_scrub(str(c["constraint"])) for c in turn.get("hard_constraints") or [] if isinstance(c, dict) and c.get("constraint")) or "none stated"
+    objections = "; ".join(f"to {_scrub(str(o['to']).upper())}: {_scrub(str(o['point']))}" for o in turn.get("objections") or [] if isinstance(o, dict) and o.get("to") and o.get("point")) or "none stated"
+    missing = "; ".join(_scrub(str(m)) for m in turn.get("missing_critical_data") or [] if str(m).strip()) or "none stated"
     return (f'<domain_answer agent="{task.agent_id.upper()}" domain="{task.domain}">\nStance: {turn.get("stance")} | Confidence: {turn.get("confidence")}\n'
-            f"{position}\nHard constraints: {constraints}\n</domain_answer>")
+            f"{position}\nHard constraints: {constraints}\nObjections: {objections}\nMissing critical data: {missing}\n</domain_answer>")
 
 
 def build_user_prompt(ctx: ConsultContext, blocks: list[str]) -> str:
@@ -175,7 +184,7 @@ async def _attempt(ctx: ConsultContext, user: str, budget: council.Budget) -> _A
     started = time.monotonic()
     out = _Attempt()
     try:
-        out.reply = await council.call_model(SYNTHESIS_SYSTEM_PROMPT, user, max_tokens=council.TURN_MAX_TOKENS, budget=budget, keep=0, timeout=council.TURN_TIMEOUT_SECONDS)
+        out.reply = await council.call_model(SYNTHESIS_SYSTEM_PROMPT, user, max_tokens=council.SYNTHESIS_MAX_TOKENS, budget=budget, keep=0, timeout=council.TURN_TIMEOUT_SECONDS)
     except council.BudgetExceeded as exc:
         out.ledger_status, out.error, out.reason, out.detail = "blocked", f"budget: {exc}", ctxmod.GAP_BUDGET, str(exc)[:200]
     except asyncio.TimeoutError:
