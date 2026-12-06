@@ -103,8 +103,9 @@ class ParseVerdictTests(unittest.TestCase):
         bad = {"empty": "", "spaces": "   ", "none": None, "no json": "I approve this memo.", "invalid json": '{"approved": true,', "array": "[1, 2]",
                "approved missing": json.dumps({"violations": [], "reason": "r"}), "approved is a string": json.dumps({"approved": "true", "violations": [], "reason": "r"}),
                "approved is 1": json.dumps({"approved": 1, "violations": [], "reason": "r"}), "violations missing": json.dumps({"approved": True, "reason": "r"}),
-               "violations not a list": json.dumps({"approved": True, "violations": "none", "reason": "r"}), "reason missing": json.dumps({"approved": True, "violations": []}),
-               "reason blank": json.dumps({"approved": True, "violations": [], "reason": "  "}), "reason not a string": json.dumps({"approved": True, "violations": [], "reason": 5}),
+               "violations not a list": json.dumps({"approved": True, "violations": "none", "reason": "r"}),
+               "reason not a string": json.dumps({"approved": True, "violations": [], "reason": 5}), "reason null": json.dumps({"approved": True, "violations": [], "reason": None}),
+               "reason a list": json.dumps({"approved": False, "violations": [], "reason": ["r"]}),
                "violation a string": json.dumps({"approved": False, "violations": ["bad"], "reason": "r"}),
                "violation without detail": json.dumps({"approved": False, "violations": [{"type": "faithfulness"}], "reason": "r"}),
                "violation without type": json.dumps({"approved": False, "violations": [{"detail": "d"}], "reason": "r"}),
@@ -129,6 +130,109 @@ class ParseVerdictTests(unittest.TestCase):
         v = qg.parse_gate_verdict('{"approved": "' + SECRET + '"')
         self.assertNotIn(SECRET, v.failure)
 
+
+VIOLATION = {"type": "faithfulness", "detail": "A figure no domain answer gives."}
+
+
+def no_reason(approved, violations=(), **extra):
+    """A verdict with NO reason key at all (the model forgot it), unless ``reason=`` is passed in ``extra``."""
+    return json.dumps({"approved": approved, "violations": list(violations), **extra})
+
+
+class MissingReasonTests(unittest.TestCase):
+    """``reason`` explains a decision, it is not part of it: forgotten or blank, it gets a fixed wording and the verdict stands. Everything else stays strict."""
+
+    def test_the_two_default_wordings_are_exactly_the_agreed_ones(self):
+        self.assertEqual((qg.DEFAULT_REASON_APPROVED, qg.DEFAULT_REASON_REJECTED), ("No violations identified", "Rejected but no specific reason provided"))
+
+    def test_approved_true_with_no_reason_passes_with_the_default_reason(self):
+        v = qg.parse_gate_verdict(no_reason(True))
+        self.assertEqual((v.approved, v.violations, v.reason, v.failure), (True, [], "No violations identified", ""))
+
+    def test_approved_false_with_no_reason_rejects_with_the_default_reason(self):
+        v = qg.parse_gate_verdict(no_reason(False, [VIOLATION]))
+        self.assertEqual((v.approved, v.reason, v.failure), (False, "Rejected but no specific reason provided", ""))
+        self.assertEqual(v.violations, [VIOLATION])  # the violations are kept: only the sentence was defaulted
+
+    def test_approved_true_with_an_empty_or_blank_reason_passes_with_the_default_reason(self):
+        for label, reason in (("empty", ""), ("spaces", "   "), ("newline and tab", "\n\t ")):
+            with self.subTest(label):
+                v = qg.parse_gate_verdict(no_reason(True, reason=reason))
+                self.assertEqual((v.approved, v.reason, v.failure), (True, "No violations identified", ""))
+
+    def test_approved_false_with_an_empty_or_blank_reason_rejects_with_the_default_reason(self):
+        for label, reason in (("empty", ""), ("spaces", "   "), ("newline and tab", "\n\t ")):
+            with self.subTest(label):
+                v = qg.parse_gate_verdict(no_reason(False, [VIOLATION], reason=reason))
+                self.assertEqual((v.approved, v.reason, v.failure), (False, "Rejected but no specific reason provided", ""))
+
+    def test_a_rejection_with_no_violations_and_no_reason_is_still_a_rejection(self):
+        v = qg.parse_gate_verdict(no_reason(False))  # not approved, nothing listed, nothing said: never read as a pass
+        self.assertEqual((v.approved, v.violations, v.reason, v.failure), (False, [], "Rejected but no specific reason provided", ""))
+
+    def test_a_reason_the_model_did_write_is_kept_and_never_replaced_by_a_default(self):
+        self.assertEqual(qg.parse_gate_verdict(no_reason(True, reason="  Every claim traces.  ")).reason, "Every claim traces.")
+        self.assertEqual(qg.parse_gate_verdict(no_reason(False, [VIOLATION], reason="Invented.")).reason, "Invented.")
+
+    def test_the_default_reason_never_changes_the_decision(self):
+        for approved in (True, False):
+            with_reason = qg.parse_gate_verdict(no_reason(approved, reason="Some reason."))
+            without = qg.parse_gate_verdict(no_reason(approved))
+            self.assertEqual((with_reason.approved, with_reason.violations), (without.approved, without.violations), approved)
+
+    def test_a_reason_that_is_present_but_not_a_string_is_still_unusable(self):
+        for label, reason in (("number", 5), ("null", None), ("list", ["r"]), ("object", {"r": 1}), ("true", True)):
+            for approved in (True, False):
+                with self.subTest(label, approved=approved):
+                    v = qg.parse_gate_verdict(no_reason(approved, [] if approved else [VIOLATION], reason=reason))
+                    self.assertEqual((v.approved, v.reason), (False, ""))
+                    self.assertEqual(v.failure, "'reason' was not a string")
+
+
+class EverythingElseStaysStrictTests(unittest.TestCase):
+    """The leniency is for ``reason`` ONLY. A broken verdict never gets through because its reason is missing, blank or fine."""
+
+    def test_every_other_defect_still_fails_closed_with_the_reason_present_missing_or_blank(self):
+        broken = {"approved missing": {"violations": []}, "approved a string": {"approved": "true", "violations": []}, "approved 1": {"approved": 1, "violations": []},
+                  "approved null": {"approved": None, "violations": []}, "violations missing": {"approved": True}, "violations a string": {"approved": True, "violations": "none"},
+                  "violations null": {"approved": True, "violations": None}, "violation a string": {"approved": False, "violations": ["bad"]},
+                  "violation without detail": {"approved": False, "violations": [{"type": "t"}]}, "violation without type": {"approved": False, "violations": [{"detail": "d"}]},
+                  "approved with a violation": {"approved": True, "violations": [VIOLATION]}}
+        for label, body in broken.items():
+            for reason_label, extra in (("good reason", {"reason": "A reason."}), ("no reason", {}), ("blank reason", {"reason": "  "})):
+                with self.subTest(label, reason=reason_label):
+                    v = qg.parse_gate_verdict(json.dumps({**body, **extra}))
+                    self.assertEqual((v.approved, v.violations, v.reason), (False, [], ""))
+                    self.assertTrue(v.failure)
+
+    def test_malformed_json_prose_and_an_empty_reply_still_fail_closed(self):
+        for label, text in (("truncated", '{"approved": true, "violations": ['), ("prose", "approved, no violations"), ("empty", ""), ("none", None), ("array", "[true]"),
+                            ("trailing comma", '{"approved": true, "violations": [],}')):
+            with self.subTest(label):
+                v = qg.parse_gate_verdict(text)
+                self.assertEqual((v.approved, v.reason), (False, ""))
+                self.assertTrue(v.failure)
+
+
+class MissingReasonThroughTheGateTests(GateBase):
+    """The same rule seen from run_quality_gate: a verdict that forgot its reason is a pass or a rejection with the default wording, not an error."""
+
+    async def test_an_approval_with_no_reason_passes_the_gate_with_the_default_reason_and_costs_one_call(self):
+        ctx = make()
+        out, calls = await self.run_gate(ctx, [reply(no_reason(True))])
+        self.assertEqual((out["status"], out["reason"], out["decided_by"], out["error"], len(calls)), ("passed", "No violations identified", "coo_model", None, 1))
+        self.assertEqual([e[2] for e in gate_ledger(ctx)], ["ok"])  # the call itself succeeded: a forgotten reason is not a failed call
+
+    async def test_a_rejection_with_no_reason_is_rejected_with_its_violations_and_the_default_reason(self):
+        out, _ = await self.run_gate(make(INVENTED), [reply(no_reason(False, [VIOLATION], reason=""))])
+        self.assertEqual((out["status"], out["reason"], out["violations"], out["decided_by"]), ("rejected", "Rejected but no specific reason provided", [VIOLATION], "coo_model"))
+
+    async def test_a_verdict_with_a_broken_required_field_is_still_an_error_even_without_a_reason(self):
+        for label, text in (("approved missing", json.dumps({"violations": []})), ("violations missing", json.dumps({"approved": True})),
+                            ("approved a string", json.dumps({"approved": "yes", "violations": []}))):
+            with self.subTest(label):
+                out, calls = await self.run_gate(make(), [reply(text)])
+                self.assertEqual((out["status"], out["decided_by"], len(calls)), ("error", None, 1))  # one call, no retry, fails closed
 
 
 class CodeCheckTests(unittest.TestCase):
@@ -209,7 +313,7 @@ class OutcomeTests(GateBase):
 
 class FailClosedTests(GateBase):
     async def test_a_malformed_verdict_fails_closed_is_an_error_not_a_pass_and_is_never_retried(self):
-        cases = {"prose": "Looks good to me, approved.", "truncated json": '{"approved": true, "violations": [', "missing reason": json.dumps({"approved": True, "violations": []}),
+        cases = {"prose": "Looks good to me, approved.", "truncated json": '{"approved": true, "violations": [', "reason of the wrong type": json.dumps({"approved": True, "violations": [], "reason": 5}),
                  "approved as text": json.dumps({"approved": "yes", "violations": [], "reason": "r"}), "blank": "   "}
         for label, text in cases.items():
             with self.subTest(label):
