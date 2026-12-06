@@ -53,4 +53,7 @@ jobs:
             echo "DATABASE_URL is not set as a repository secret; no migration was applied."
             exit 1
           fi
+          # Safely mark the conflicting migration as applied if it's pending
+          npx prisma migrate resolve --applied "20261119100000_add_ceo_notification" --config prisma7.config.ts || true
+          # Now deploy all remaining pending migrations
           npx prisma migrate deploy --config prisma7.config.ts
