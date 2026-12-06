@@ -1,0 +1,56 @@
+# Apply pending Prisma migrations to the production database (frontend/prisma/migrations), by hand.
+#
+# Why this exists: the backend runs from a Docker image on Render's free plan, which has no Node.js, cannot see frontend/prisma, and has no pre-deploy command. So the
+# migrations are applied from here instead. Start it from the Actions tab with "Run workflow". It never runs on its own.
+#
+# One repository secret is needed (Settings > Secrets and variables > Actions):
+#   DATABASE_URL   the production Postgres connection string. Use the DIRECT (non-pooled) address: `prisma migrate deploy` takes a database lock, which a
+#                  connection pooler can refuse. The value is only ever passed to the migrate step as an environment variable and is never printed.
+#
+# `prisma migrate deploy` only applies migrations that are not yet recorded as applied, in order, and never creates or resets anything. Running it twice is safe: the
+# second run says there is nothing to apply. It uses frontend/prisma7.config.ts, which reads DATABASE_URL.
+
+name: Prisma migrate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prisma-migrate
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    name: Apply Prisma migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend # the same as `cd frontend` in every step
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      # `npm ci` installs exactly what package-lock.json says. It also runs the postinstall script (prisma generate), which does not touch the database.
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply the migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "DATABASE_URL is not set as a repository secret; no migration was applied."
+            exit 1
+          fi
+          npx prisma migrate deploy --config prisma7.config.ts
