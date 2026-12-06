@@ -164,7 +164,7 @@ class MissingStatusColumnFallsBackToDeleteTests(ScriptTestCase):
         conn = self.use(FakeConnection(has_status=False))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = script.main([])
+            code = script.main(["--allow-remote"])  # URL is a remote (neon.tech) host: since D4 even a dry run needs --allow-remote
         self.assertEqual(code, 0)
         self.assertEqual(set(conn.verbs()), {"SELECT"})
         self.assertIn("DRY RUN", out.getvalue())
@@ -322,7 +322,7 @@ class Pg8000FailureFallsBackToPsycopg2Tests(ScriptTestCase):
         self.fake_psycopg2(error=RuntimeError("nope"))
         err = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertLogs("cleanup_stray_cto_memory", level="WARNING"):
-            code = script.main([])
+            code = script.main(["--allow-remote"])  # remote URL: --allow-remote gets it past the D4 boot-guard so the driver failure is what is tested
         self.assertEqual(code, 1)
         self.assertIn("Both pg8000 and psycopg2 failed", err.getvalue())
 

@@ -9,8 +9,10 @@ WHY THIS EXISTS. A live CTO run saved a memory for a routine comment edit, which
 
 THE DATABASE. The one the backend uses: GOVERNANCE_DATABASE_URL (or DATABASE_URL) from the environment, else backend/.env. The first line printed says WHICH database it is
 (host, port and name only, never the password). WATCH THAT LINE: a DATABASE_URL left in the shell wins over backend/.env, so the script can reach production without being told
-to. A stray memory made by a live run is in the LIVE database, so point it there on purpose (set GOVERNANCE_DATABASE_URL for one command). Looking is allowed anywhere;
---apply on a database that is not on this machine also needs --allow-remote.
+to. A stray memory made by a live run is in the LIVE database, so point it there on purpose (set GOVERNANCE_DATABASE_URL for one command). ANY run, a dry run included, against
+a database that is not on this machine needs --allow-remote, or it stops before it connects (exit 2). This is the D4 boot-guard (app/governance/db.py): a process that is not
+on Render refuses a remote host unless ALLOW_REMOTE_GOVERNANCE_DB=1 is set, and --allow-remote sets that variable for THIS process only (it is put back when the script ends).
+Never export ALLOW_REMOTE_GOVERNANCE_DB in your shell: that would re-open the leak the guard closes.
 
 WHAT COUNTS AS STRAY. A memory of the CTO, created in the last --hours hours (default 24), that is not already archived, and either contains the word "placeholder" (or a close
 relative) or is scored "reject" by the memory controller's own salience heuristic (app/memory/controller.py: a routine-edit word such as comment, docstring or typo, or vague
@@ -35,10 +37,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import os
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -116,6 +120,8 @@ def open_connection() -> Any:
     if _DRIVER["pg8000_error"] is None:
         try:
             return db.connect()
+        except db.BootGuardError:
+            raise  # a refusal, not a failed connection: psycopg2 must NOT be tried with the same URL
         except Exception as exc:
             if not db.is_configured():
                 raise
@@ -249,16 +255,33 @@ def describe_database() -> str:
 def is_local_database() -> bool:
     """True only for a database on this machine. Anything unreadable counts as NOT local."""
     try:
-        return db.parse_url(db.database_url())["host"] in ("localhost", "127.0.0.1", "::1")
+        return db.parse_url(db.database_url())["host"] in db.LOCAL_HOSTS
     except Exception:
         return False
+
+
+@contextlib.contextmanager
+def remote_allowed(allowed: bool) -> Iterator[None]:
+    """With ``allowed``, sets the boot-guard override (ALLOW_REMOTE_GOVERNANCE_DB=1) for this process only, and puts the variable back as it was afterwards."""
+    if not allowed:
+        yield
+        return
+    previous = os.environ.get(db.ALLOW_REMOTE_ENV)
+    os.environ[db.ALLOW_REMOTE_ENV] = "1"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(db.ALLOW_REMOTE_ENV, None)
+        else:
+            os.environ[db.ALLOW_REMOTE_ENV] = previous
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="List (and with --apply, archive or, without a status column, delete) the CTO's recent routine-edit or placeholder memories.")
     parser.add_argument("--hours", type=int, default=DEFAULT_HOURS, metavar="N", help=f"look back N hours (default {DEFAULT_HOURS})")
     parser.add_argument("--apply", action="store_true", help="archive (or, when the table has no status column, DELETE) what is found and write the audit rows (default: look only)")
-    parser.add_argument("--allow-remote", action="store_true", help="needed for --apply on any database that is not on this machine (for example production)")
+    parser.add_argument("--allow-remote", action="store_true", help="needed for ANY run, a dry run too, on a database that is not on this machine (for example production)")
     args = parser.parse_args(argv)
     if args.hours < 1:
         print("error: --hours must be 1 or more.", file=sys.stderr)
@@ -271,12 +294,13 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
     print(f"Database: {describe_database()}  |  {'APPLY' if args.apply else 'DRY RUN (nothing changes)'}  |  CTO memories from the last {args.hours} hour(s)")
-    if args.apply and not args.allow_remote and not is_local_database():
-        print("error: that database is not on this machine. Check the host above, then add --allow-remote to change it.", file=sys.stderr)
+    if not args.allow_remote and db.is_configured() and not is_local_database():
+        print("error: that database is not on this machine. Check the host above, then add --allow-remote to look at it or change it.", file=sys.stderr)
         return 2
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     try:
-        strays = asyncio.run(cleanup(args.hours, args.apply, say=print))
+        with remote_allowed(args.allow_remote):
+            strays = asyncio.run(cleanup(args.hours, args.apply, say=print))
     except DriverError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
