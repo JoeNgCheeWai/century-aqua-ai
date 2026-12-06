@@ -192,6 +192,10 @@ _TOPICS: dict[str, tuple[str, ...]] = {
             "messaging", "advertis", "media", "pricing", "promotion", "outreach", "claim"),
 }
 ORDER = ("cao", "coo", "cto", "cmo")
+# Who an OBJECTION may be addressed to (normalize_turn keeps an objection only if its target is here). This is NOT the seat list: ORDER stays the four Council seats and drives
+# seat selection, role assignment, the full-table check and the options' supported_by / dissent_from, none of which may change. The CSO is a Tier 4 consultation domain
+# (decomposer.DOMAIN_ORDER) that is never seated in a Council session, so an objection raised against it is kept here and was dropped when this was ORDER.
+OBJECTION_TARGETS = (*ORDER, "cso")
 MIN_PARTICIPANTS = 2
 
 # Who fills the two procedural seats when the usual holder is not at the table. The COO chairs (round 2 moderation, round 5
@@ -389,7 +393,7 @@ def normalize_turn(agent_id: str, raw: str) -> dict[str, Any]:
             constraints.append({"constraint": _clip(item.get("constraint"), 300), "source": _clip(item.get("source"), 300)})
     objections = []
     for item in data.get("objections") if isinstance(data.get("objections"), list) else []:
-        if isinstance(item, dict) and item.get("to") in ORDER and _clip(item.get("point")):
+        if isinstance(item, dict) and item.get("to") in OBJECTION_TARGETS and _clip(item.get("point")):
             objections.append({"to": item["to"], "point": _clip(item.get("point"), 300)})
     stance = data.get("stance") if data.get("stance") in ("support", "oppose", "conditional") else "conditional"
     return {

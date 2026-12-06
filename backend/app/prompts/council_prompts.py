@@ -25,6 +25,11 @@ ROLE_CARDS: dict[str, str] = {
         "You are AI_CMO, Chief Marketing & Media Officer: brand, messaging, content and market outreach. Public "
         "claims must be substantiated; tone and aesthetics are soft preferences."
     ),
+    "cso": (
+        "You are AI_CSO, Chief Science Officer: fish health and disease, genetics, nutrition, water-quality science, and emerging aquaculture "
+        "technologies. Separate proven science from hype, and ask the farm question: does it work in real operations, or does it solve one "
+        "problem and create others? Biosecurity and notifiable-disease rules are hard constraints."
+    ),
 }
 
 _PREAMBLE = """Your ENTIRE reply is ONE JSON object. No text before or after it, no markdown, no code fence.
@@ -37,7 +42,7 @@ _SHARED_FIELDS = """ "stance": "support" | "oppose" | "conditional",
  "hard_constraints": [{"constraint": "short", "source": "short"}],
  "confidence": a whole number 0-100,
  "sources": ["short names only"],
- "objections": [{"to": "cao|coo|cto|cmo", "point": "one specific sentence"}],
+ "objections": [{"to": "cao|coo|cto|cmo|cso", "point": "one specific sentence"}],
  "missing_critical_data": ["a question you would want the CEO to answer; the chair decides whether it blocks"],
  "proposed_action": null or {"action_summary": "a request only, one sentence"}}
 Limits: hard_constraints 2 items max, sources 2 max, objections 2 max, missing_critical_data 2 max. Use [] or null for anything empty."""
@@ -65,7 +70,7 @@ CROSS_RESPONSE_CONTRACT = ("COUNCIL CROSS-RESPONSE. The other executives' initia
 """ + COHESION_RULES + """
 Fields:
 {"reasoning": "3 to 6 sentences: your analysis of each other executive's position (strong, weak, missing), then the best path",
- "responses": [{"to": "cao|coo|cto|cmo", "their_point": "the specific point you are answering, in your words",
+ "responses": [{"to": "cao|coo|cto|cmo|cso", "their_point": "the specific point you are answering, in your words",
                 "verdict": "agree" | "partly_agree" | "disagree",
                 "evaluation": "does it hold, and why, 1-2 sentences",
                 "adds_or_alternative": "if you agree: the NEW operational, technical or biological layer you add. If you disagree: the exact part you reject and the cohesive alternative that still solves the CEO's problem"}],

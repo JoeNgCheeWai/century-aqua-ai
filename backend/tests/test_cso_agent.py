@@ -352,7 +352,7 @@ class TierEnforcementTests(CsoCase):
 
     def reach(self, tier):
         classification = oa.classify_query("What is the feasibility of an oral TiLV vaccine?", tier)
-        classification.suggested_agents = ["cso"]  # the classifier does not route to the CSO yet (that is the next step): ask the gate directly
+        classification.suggested_agents = ["cso"]  # this query is a strategic one, which the classifier does not send to the CSO: ask the tier gate directly
         return oa.enforce_tier_limits(classification)
 
     def test_a_free_or_pro_user_cannot_invoke_the_cso_and_falls_back_to_dr_aqua(self):
@@ -388,11 +388,12 @@ class TierEnforcementTests(CsoCase):
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
         for tier, expected in (("pro", []), ("enterprise", ["cao", "coo"]), ("consultation", ["cao", "cmo", "coo"]), ("internal", ["cao", "cmo", "coo", "cto"])):
             plan = oa.enforce_tier_limits(oa.classify_query("5-year viability of a RAS farm", tier)).suggested_agents
-            self.assertEqual(plan, expected, tier)  # the CSO is in none of the existing plans: the orchestrator's routing was not touched
+            self.assertEqual(plan, expected, tier)  # the CSO is in none of the PLANNER's plans: the consultation adds it itself (consultation.CONSULTATION_EXTRA_AGENTS), so this path is untouched
 
     def test_the_classifier_routes_health_questions_to_the_cso_but_never_the_strategic_or_code_paths(self):
         # The CSO was wired into the orchestrator after this file was written (tests/test_cso_endpoint.py covers the routing in full). What must STILL be true: the
-        # strategic (boardroom) and code-edit paths do not include the CSO, because it is kept out of the council until the Tier 4 consultation step.
+        # PLANNER's strategic and code-edit lists do not include the CSO. The Tier 4 consultation adds it to its own agents after planning (tests/test_consultation_decomposition.py),
+        # so the plain orchestrate-and-execute path, which runs every listed agent with no synthesis, does not gain a sixth voice.
         for query in ("5-year viability of a RAS farm", "refactor this script", "Evaluate 5-year market expansion viability for tilapia vaccines"):
             for tier in ("free", "pro", "enterprise", "consultation", "internal"):
                 self.assertNotIn("cso", oa.classify_query(query, tier).suggested_agents, (query, tier))
