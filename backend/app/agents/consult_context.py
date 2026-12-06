@@ -122,7 +122,7 @@ class ConsultContext:
         return out
 
     def snapshot(self) -> dict[str, Any]:
-        """ids, statuses, counts and numbers ONLY: the question, the plan text and every model reply are deliberately absent."""
+        """ids, statuses, counts and numbers ONLY: the question, the plan text, every model reply and the gate's reason and violation text are deliberately absent."""
         return {
             "orchestration_id": self.orchestration_id,
             "tier": self.tier,
@@ -134,5 +134,8 @@ class ConsultContext:
             "ledger": [{"stage": e.stage, "agent_id": e.agent_id, "status": e.status, "input_tokens": e.input_tokens,
                         "output_tokens": e.output_tokens, "flat_cost_usd": e.flat_cost_usd} for e in self.ledger],
             "totals": self.totals(),
+            # The COO quality gate, as a status and numbers only: its reason and its violations are the model's words about the memo, so (like every model text) they stay out.
+            "gate": {"status": self.gate.get("status"), "decided_by": self.gate.get("decided_by"), "violations": len(self.gate.get("violations") or []),
+                     "calls": self.gate.get("calls", 0)} if self.gate else None,
         }
 
