@@ -1,17 +1,25 @@
 """
-The CONSULTATION pipeline, an extension of the Council for a client-facing question (decomposition now; synthesis and gates in the next commit).
+The CONSULTATION pipeline, an extension of the Council for a client-facing question (decompose, ask the domains in parallel, then synthesize one memo).
 
     result = await run_consultation("Evaluate 5-year market expansion viability for marine tilapia", "consultation")
 
 IT REUSES THE COUNCIL, IT DOES NOT FORK IT: the model call (council.call_model, one place, capped in code), the Budget, the compact role cards, the turn
 normalizer, the one tier ladder and the same kill-switch function. Nothing in council.py's protocol changes for the Council's own sessions.
 
-FLOW (every stage that makes a model call is gated first, by council_governance.gate_stage: the tier, then a FRESH kill-switch read):
+FLOW (every stage that asks an AGENT is gated first, by council_governance.gate_stage: the tier, then a FRESH kill-switch read):
   1. plan      orchestrator.plan_orchestration, unchanged. Refused, blocked, not strategic, or a CEO-approval request: declined with its reason, ZERO model calls.
   2. decompose decomposer.decompose: one sub-task per reachable domain, a gap for every domain the tier cannot reach. Fewer than two: declined.
   3. gate      tier and kill switch for the sub-task stage. A killed agent is a gap (no call, no cost); an unreadable state blocks everyone.
   4. sub-tasks in parallel (asyncio.gather), each through council.call_model with the Council's own caps. One failing never stops the others.
-  5. report    per-domain status, the gaps, the ledger, and (this commit) the labelled join of the domain answers: NOT yet a synthesis.
+  5. synthesize  consult_synthesis.synthesize_report(ctx, budget=<the SAME Budget the sub-tasks used>): one more model call (two if the first memo has the wrong format)
+                 merges the domain answers into a memo. Only when at least MIN_COVERED domains answered: below that the consultation has already failed and there is nothing
+                 to merge. It is not gated a second time here (the synthesizer is not an agent, and stage 3 already decided who may act), it never raises for an outcome, and
+                 nothing here wraps it, so that contract survives.
+  6. report    per-domain status, the gaps, the ledger (the synthesis call included), the memo, and the labelled join of the domain answers as the annex.
+
+A FAILED SYNTHESIS IS NOT A FAILED CONSULTATION. The memo is advice; what was paid for is still delivered, loudly labelled: ``synthesis_banner`` says "Synthesis failed: <error>.
+Domain answers below are unmerged.", ``response`` is that banner followed by the labelled domain answers, ``annex`` holds the answers, ``delivery`` stays "unsynthesised" and the
+status is "partial" (the synthesis gap is a gap), never "failed". When synthesis was not attempted (declined, or too few domains answered) ``synthesis`` is None.
 
 CAPS ARE NOT RAISED: TURN_MAX_TOKENS, the call and token ceilings and the per-call timeout are the Council's own. A stage that would exceed the budget is a gap.
 COST: the registry's flat price per call, labelled as such. The repo has no per-token price and none is invented here.
@@ -31,6 +39,7 @@ from app.agents import council
 from app.agents import council_governance as governance
 from app.agents import decomposer
 from app.agents.consult_context import ConsultContext, LedgerEntry
+from app.agents.consult_synthesis import SYNTHESIS_DOMAIN, synthesize_report
 from app.orchestration import orchestrator_agent as oa
 from app.prompts import consult_prompts
 
@@ -40,13 +49,15 @@ CONSULTATION_QUERY_TYPES = ("strategic",)
 STAGE_SUBTASK = "subtask"
 # How a consultation ended.
 DONE, PARTIAL, FAILED, DECLINED = "completed", "partial", "failed", "declined"
-DELIVERY_UNSYNTHESISED = "unsynthesised"  # this commit: the labelled join of the domain answers, no memo yet
+DELIVERY_SYNTHESISED = "synthesised"  # the memo is the response; the labelled domain answers are the annex
+DELIVERY_UNSYNTHESISED = "unsynthesised"  # no memo (the synthesis failed): the response is the banner plus the labelled join of the domain answers
 
 
 def _decline(session_id: str, tier: str, reason: str, plan: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": session_id, "status": DECLINED, "delivery": "declined", "reason": reason, "tier": tier, "model_calls": 0,
             "planned_agents": ((plan or {}).get("execution_plan") or {}).get("agents_in_order", []), "domains": [], "gaps": [],
-            "response": "", "totals": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "flat_cost_usd": 0.0}, "executed": False,
+            "response": "", "annex": "", "synthesis": None, "synthesis_banner": None,
+            "totals": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "flat_cost_usd": 0.0}, "executed": False,
             "requires_human_approval": True}
 
 
@@ -67,7 +78,8 @@ def _label(agent_id: str) -> str:
 
 
 def labelled_join(ctx: ConsultContext) -> str:
-    """The domain answers, one labelled section each, then the gaps. A join, NOT a synthesis (the synthesis stage is the next commit)."""
+    """The domain answers, one labelled section each, then the gaps. A join, NOT a synthesis: it is the ANNEX of a memo, and the whole response when there is no memo.
+    The synthesis's own gap is left out here: when it matters, ``synthesis_banner`` says so, above this text."""
     parts = []
     for task in ctx.subtasks:
         if task.status == ctxmod.COMPLETED and task.turn:
@@ -78,7 +90,7 @@ def labelled_join(ctx: ConsultContext) -> str:
         else:
             parts.append(f"## {_label(task.agent_id)}: {task.domain}\nNo answer ({task.status}{': ' + task.error if task.error else ''}).")
     for gap in ctx.gaps:
-        if ctx.subtask(gap.agent_id) is None:  # a domain that never became a sub-task (the tier cannot reach it)
+        if ctx.subtask(gap.agent_id) is None and gap.domain != SYNTHESIS_DOMAIN:  # a domain that never became a sub-task (the tier cannot reach it)
             parts.append(f"## Not covered: {gap.domain}\nReason: {gap.reason}" + (f" ({gap.detail})" if gap.detail else ""))
     return "\n\n".join(parts)
 
@@ -122,7 +134,17 @@ async def _run_subtask(ctx: ConsultContext, task: ctxmod.SubTask, budget: counci
         cache_creation_input_tokens=task.cache_creation_input_tokens, cache_read_input_tokens=task.cache_read_input_tokens)
 
 
+def synthesis_banner(ctx: ConsultContext) -> str | None:
+    """The loud label for a consultation whose synthesis failed, or None (it worked, or it was never attempted). Only the error's own fixed wording: never provider text."""
+    if not ctx.synthesis or ctx.synthesis.get("status") != "failed":
+        return None
+    return f"Synthesis failed: {ctx.synthesis.get('error') or 'unknown error'}. Domain answers below are unmerged."
+
+
 def _report(ctx: ConsultContext, status: str, delivery: str, reason: str | None, started: float) -> dict[str, Any]:
+    annex, banner = labelled_join(ctx), synthesis_banner(ctx)
+    # The response: the memo when there is one; the banner above the unmerged answers when the synthesis failed; else the join alone (no synthesis was attempted).
+    response = (ctx.synthesis or {}).get("text") if delivery == DELIVERY_SYNTHESISED else f"{banner}\n\n{annex}" if banner else annex
     domains = [{"agent_id": t.agent_id, "domain": t.domain, "status": t.status, "confidence": (t.turn or {}).get("confidence"),
                 "stance": (t.turn or {}).get("stance"), "position": (t.turn or {}).get("position"), "audit_id": t.audit_id, "error": t.error}
                for t in ctx.subtasks]
@@ -130,7 +152,7 @@ def _report(ctx: ConsultContext, status: str, delivery: str, reason: str | None,
         "session_id": ctx.orchestration_id, "status": status, "delivery": delivery, "reason": reason, "tier": ctx.tier,
         "planned_agents": (ctx.plan.get("agents") or []), "domains": domains,
         "gaps": [{"domain": g.domain, "agent_id": g.agent_id, "reason": g.reason, "stage": g.stage, "detail": g.detail} for g in ctx.gaps],
-        "response": labelled_join(ctx), "model_calls": len(ctx.ledger), "totals": ctx.totals(), "by_agent": ctx.by_agent(),
+        "response": response, "annex": annex, "synthesis": ctx.synthesis, "synthesis_banner": banner, "model_calls": len(ctx.ledger), "totals": ctx.totals(), "by_agent": ctx.by_agent(),
         "elapsed_seconds": round(time.monotonic() - started, 1), "stage_gates": ctx.stage_log, "governance_audited": False,
         "executed": False, "requires_human_approval": True,  # a consultation advises; it never acts
     }
@@ -201,9 +223,13 @@ async def run_consultation(query: str, tier: str, *, session_id: str | None = No
         status, delivery = FAILED, "failed"
         reason = f"only {len(covered)} domain(s) answered (need {decomposer.MIN_COVERED})"
     else:
-        # DONE only when every reachable domain answered AND no domain was left out by the tier; anything else is PARTIAL, and the gaps say why.
+        # SYNTHESIS: the memo, in the SAME Budget the sub-tasks used. Not gated again (see the module docstring) and not wrapped: it never raises for an outcome, and a
+        # try/except here would be a second place deciding what a failure means. A failure is in ctx.synthesis and in ctx.gaps; the consultation still delivers.
+        await synthesize_report(ctx, budget=budget)
+        # DONE only when every reachable domain answered AND nothing is a gap (a domain the tier left out, an empty answer, a failed synthesis); anything else is PARTIAL.
         status = DONE if len(covered) == len(ctx.subtasks) and not ctx.gaps else PARTIAL
-        delivery, reason = DELIVERY_UNSYNTHESISED, None
+        delivery = DELIVERY_SYNTHESISED if (ctx.synthesis or {}).get("status") == "ok" else DELIVERY_UNSYNTHESISED
+        reason = None
     report = _report(ctx, status, delivery, reason, started)
     report["governance_audited"] = await governance.record_session(session_id, governance_details(ctx, status, delivery))
     _record_actual(plan, ctx, status)
