@@ -13,8 +13,9 @@ THREE LAYERS, so the model is never the only gate (the same shape as coo_review.
      fails either is rejected at once, WITHOUT a model call.
   2. The COO (a model) judges the two things code cannot: FAITHFULNESS (every fact, cost, date and biological claim is supported by a domain answer) and CONSTRAINT PRESERVATION
      (every hard constraint the domains stated is in the memo, unsoftened). ONE call, no retry.
-  3. CODE decides what the verdict means (``parse_gate_verdict``): approval needs ``approved`` to be a real true, a well-formed violations list that is EMPTY, and a non-empty reason.
-     Anything else, a malformed reply, a contradiction, a timeout, a refusal, a cut-off, an exhausted budget, is NOT an approval. It FAILS CLOSED.
+  3. CODE decides what the verdict means (``parse_gate_verdict``): approval needs ``approved`` to be a real true and a well-formed violations list that is EMPTY. The reason only
+     explains the decision, so a forgotten one gets a default wording instead of discarding the verdict. Anything else, a malformed reply, a contradiction, a timeout, a refusal,
+     a cut-off, an exhausted budget, is NOT an approval. It FAILS CLOSED.
 
 "rejected" is a verdict about the memo (code found a defect, or the COO said no). "error" is no verdict at all (the call or the reply failed); it is not an approval either.
 
@@ -65,6 +66,8 @@ MAX_VIOLATIONS = 6
 MAX_TYPE_CHARS = 40
 MAX_DETAIL_CHARS = 300
 MAX_REASON_CHARS = 300
+DEFAULT_REASON_APPROVED = "No violations identified"  # what a verdict's reason says when the model approved and left the reason out (or blank)
+DEFAULT_REASON_REJECTED = "Rejected but no specific reason provided"  # and when it rejected and left the reason out (or blank)
 
 GATE_SYSTEM_PROMPT = """You are the COO of an aquaculture intelligence platform, acting as a strict QUALITY GATE for a strategic memo. Several executive domains (for example the CAO, CMO \
 and COO) each answered part of one strategic question, and a synthesizer merged their answers into a memo for a human decision-maker. You decide whether the memo may be delivered. You \
@@ -114,9 +117,13 @@ _JSON = re.compile(r"\{.*\}", re.DOTALL)
 
 def parse_gate_verdict(reply_text: str | None) -> GateVerdict:
     """
-    Strictly read the COO's reply. Approval needs ``approved`` to be a real boolean true, ``violations`` to be a list of {type, detail} objects (each with both non-empty) that is
-    EMPTY, and a non-empty ``reason``. Anything else, an empty reply, text with no JSON, invalid JSON, a missing or mistyped field, a verdict that approves AND lists a violation, is
-    NOT an approval and carries a fixed ``failure`` wording. Pure: no model, no I/O. A well-formed rejection (approved false) is returned as such, with its violations.
+    Strictly read the COO's reply. Approval needs ``approved`` to be a real boolean true and ``violations`` to be a list of {type, detail} objects (each with both non-empty) that is
+    EMPTY. Anything else, an empty reply, text with no JSON, invalid JSON, a missing or mistyped ``approved`` or ``violations``, a malformed violation, a ``reason`` of the wrong type,
+    a verdict that approves AND lists a violation, is NOT an approval and carries a fixed ``failure`` wording. Pure: no model, no I/O. A well-formed rejection (approved false) is
+    returned as such, with its violations.
+
+    ``reason`` is the one lenient field: ABSENT, empty or blank, it does not spoil an otherwise valid verdict, because it explains the decision and is not part of it. The verdict then
+    carries DEFAULT_REASON_APPROVED (approved) or DEFAULT_REASON_REJECTED (not approved). A reason that is present but not a string (a number, null, a list) is still unusable.
     """
 
     def declined(why: str) -> GateVerdict:
@@ -143,12 +150,14 @@ def parse_gate_verdict(reply_text: str | None) -> GateVerdict:
         if not (isinstance(kind, str) and kind.strip() and isinstance(detail, str) and detail.strip()):
             return declined("a violation was not an object with a type and a detail")
         violations.append({"type": kind.strip()[:MAX_TYPE_CHARS], "detail": detail.strip()[:MAX_DETAIL_CHARS]})
-    reason = data.get("reason")
-    if not isinstance(reason, str) or not reason.strip():
-        return declined("'reason' was missing or empty")
+    reason = data.get("reason") if "reason" in data else ""  # an ABSENT reason is a forgotten field, not a malformed one
+    if not isinstance(reason, str):
+        return declined("'reason' was not a string")  # a present reason of the wrong type (a number, null, a list) is still unusable
     if approved and violations:
         return declined("the verdict approved the memo and also listed violations")
-    return GateVerdict(approved, violations[:MAX_VIOLATIONS], reason.strip()[:MAX_REASON_CHARS], "")
+    # A missing or blank reason does not change the decision, which rests on ``approved`` and ``violations``: it only gets a fixed wording, so the verdict is never lost to a forgotten field.
+    reason = reason.strip()[:MAX_REASON_CHARS] or (DEFAULT_REASON_APPROVED if approved else DEFAULT_REASON_REJECTED)
+    return GateVerdict(approved, violations[:MAX_VIOLATIONS], reason, "")
 
 
 # ------------------------------------------------------------------------------------------------ layer 1: code checks (free, no model)
