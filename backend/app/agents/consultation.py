@@ -1,5 +1,5 @@
 """
-The CONSULTATION pipeline, an extension of the Council for a client-facing question (decompose, ask the domains in parallel, then synthesize one memo).
+The CONSULTATION pipeline, an extension of the Council for a client-facing question (decompose, ask the domains in parallel, synthesize one memo, then have the COO check it).
 
     result = await run_consultation("Evaluate 5-year market expansion viability for marine tilapia", "consultation")
 
@@ -15,11 +15,22 @@ FLOW (every stage that asks an AGENT is gated first, by council_governance.gate_
                  merges the domain answers into a memo. Only when at least MIN_COVERED domains answered: below that the consultation has already failed and there is nothing
                  to merge. It is not gated a second time here (the synthesizer is not an agent, and stage 3 already decided who may act), it never raises for an outcome, and
                  nothing here wraps it, so that contract survives.
-  6. report    per-domain status, the gaps, the ledger (the synthesis call included), the memo, and the labelled join of the domain answers as the annex.
+  6. quality gate  consult_quality_gate.run_quality_gate(ctx, budget=<the SAME Budget>): the COO checks the memo against the domain answers it was written from, for faithfulness
+                 and for hard constraints kept unsoftened (code checks first, then ONE model call, no retry). It runs right after the synthesis and writes ``ctx.gate``
+                 (status passed | rejected | error). It is a no-op when there is no memo. Like the synthesis it adds no kill-switch read (stage 3 already decided who may act: the
+                 COO reviews as a persona through council.call_model, not as an agent with its own gate), it never raises for an outcome, and nothing here wraps it.
+  7. report    per-domain status, the gaps, the ledger (the synthesis and gate calls included), the memo when it is delivered, the gate's verdict, and the labelled join of the
+                 domain answers as the annex.
 
-A FAILED SYNTHESIS IS NOT A FAILED CONSULTATION. The memo is advice; what was paid for is still delivered, loudly labelled: ``synthesis_banner`` says "Synthesis failed: <error>.
-Domain answers below are unmerged.", ``response`` is that banner followed by the labelled domain answers, ``annex`` holds the answers, ``delivery`` stays "unsynthesised" and the
-status is "partial" (the synthesis gap is a gap), never "failed". When synthesis was not attempted (declined, or too few domains answered) ``synthesis`` is None.
+DELIVERY IS FAIL CLOSED. The memo is delivered ONLY when the synthesis succeeded AND the gate passed. Anything else (the synthesis failed, the gate rejected the memo, the gate
+could not decide) delivers the unmerged domain answers under a banner, and ``ctx.synthesis["text"]`` is cleared when a memo the gate did not pass would otherwise sit in it, so a
+rejected memo never leaves in ``report["synthesis"]`` either. DONE needs every reachable domain answered, no gap AND the memo delivered; a gate that does not pass makes it PARTIAL.
+
+A FAILED SYNTHESIS, OR A MEMO THE GATE WILL NOT PASS, IS NOT A FAILED CONSULTATION. The domain answers are what was paid for, and they are still delivered, loudly labelled.
+``synthesis_banner`` has exactly one of three wordings: "Synthesis failed: <error>. Domain answers below are unmerged."; "Memo not delivered: rejected by COO quality gate \u2014 <reason>.
+Domain answers below are unmerged."; or "Memo not delivered: COO quality gate could not verify the memo (<reason>). Domain answers below are unmerged." ``response`` is that banner
+followed by the labelled domain answers, ``annex`` holds the answers, ``delivery`` stays "unsynthesised" and the status is "partial", never "failed". ``gate`` in the report is the
+verdict (status, reason, violations, tokens; never the memo). When synthesis was not attempted (declined, or too few domains answered) ``synthesis`` and ``gate`` are None.
 
 CAPS ARE NOT RAISED: TURN_MAX_TOKENS, the call and token ceilings and the per-call timeout are the Council's own. A stage that would exceed the budget is a gap.
 COST: the registry's flat price per call, labelled as such. The repo has no per-token price and none is invented here.
@@ -39,6 +50,7 @@ from app.agents import council
 from app.agents import council_governance as governance
 from app.agents import decomposer
 from app.agents.consult_context import ConsultContext, LedgerEntry
+from app.agents.consult_quality_gate import run_quality_gate
 from app.agents.consult_synthesis import SYNTHESIS_DOMAIN, synthesize_report
 from app.orchestration import orchestrator_agent as oa
 from app.prompts import consult_prompts
@@ -56,7 +68,7 @@ DELIVERY_UNSYNTHESISED = "unsynthesised"  # no memo (the synthesis failed): the 
 def _decline(session_id: str, tier: str, reason: str, plan: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"session_id": session_id, "status": DECLINED, "delivery": "declined", "reason": reason, "tier": tier, "model_calls": 0,
             "planned_agents": ((plan or {}).get("execution_plan") or {}).get("agents_in_order", []), "domains": [], "gaps": [],
-            "response": "", "annex": "", "synthesis": None, "synthesis_banner": None,
+            "response": "", "annex": "", "synthesis": None, "synthesis_banner": None, "gate": None,
             "totals": {"calls": 0, "input_tokens": 0, "output_tokens": 0, "flat_cost_usd": 0.0}, "executed": False,
             "requires_human_approval": True}
 
@@ -134,16 +146,35 @@ async def _run_subtask(ctx: ConsultContext, task: ctxmod.SubTask, budget: counci
         cache_creation_input_tokens=task.cache_creation_input_tokens, cache_read_input_tokens=task.cache_read_input_tokens)
 
 
+def _banner_text(text: Any) -> str:
+    """A reason as it sits inside a banner sentence: trimmed, without a closing full stop (the banner supplies its own), so no sentence ends in two."""
+    return str(text or "").strip().rstrip(" .")
+
+
 def synthesis_banner(ctx: ConsultContext) -> str | None:
-    """The loud label for a consultation whose synthesis failed, or None (it worked, or it was never attempted). Only the error's own fixed wording: never provider text."""
-    if not ctx.synthesis or ctx.synthesis.get("status") != "failed":
+    """
+    The loud label for a consultation whose memo is NOT delivered, or None (the memo is delivered, or no synthesis was attempted). EXACTLY ONE of three wordings can apply, by
+    the state of ``ctx.synthesis`` and ``ctx.gate``: the synthesis failed (the original wording, unchanged); the synthesis worked and the COO quality gate rejected the memo; the
+    synthesis worked and the gate could not decide (an error, or it never ran). The failure and error wordings are fixed text (never provider text); a rejection carries the COO's
+    own one-sentence reason, or the code check's.
+    """
+    synth = ctx.synthesis or {}
+    if synth.get("status") == "failed":
+        return f"Synthesis failed: {synth.get('error') or 'unknown error'}. Domain answers below are unmerged."
+    if synth.get("status") != "ok":
         return None
-    return f"Synthesis failed: {ctx.synthesis.get('error') or 'unknown error'}. Domain answers below are unmerged."
+    gate = ctx.gate or {}
+    if gate.get("status") == "passed":
+        return None
+    if gate.get("status") == "rejected":
+        return f"Memo not delivered: rejected by COO quality gate \u2014 {_banner_text(gate.get('reason')) or 'no reason given'}. Domain answers below are unmerged."
+    return f"Memo not delivered: COO quality gate could not verify the memo ({_banner_text(gate.get('error')) or 'the quality gate did not run'}). Domain answers below are unmerged."
 
 
 def _report(ctx: ConsultContext, status: str, delivery: str, reason: str | None, started: float) -> dict[str, Any]:
     annex, banner = labelled_join(ctx), synthesis_banner(ctx)
-    # The response: the memo when there is one; the banner above the unmerged answers when the synthesis failed; else the join alone (no synthesis was attempted).
+    # The response: the memo when it is delivered; the banner above the unmerged answers when it is not (the synthesis failed, or the quality gate did not pass it); else the join
+    # alone (no synthesis was attempted).
     response = (ctx.synthesis or {}).get("text") if delivery == DELIVERY_SYNTHESISED else f"{banner}\n\n{annex}" if banner else annex
     domains = [{"agent_id": t.agent_id, "domain": t.domain, "status": t.status, "confidence": (t.turn or {}).get("confidence"),
                 "stance": (t.turn or {}).get("stance"), "position": (t.turn or {}).get("position"), "audit_id": t.audit_id, "error": t.error}
@@ -152,7 +183,7 @@ def _report(ctx: ConsultContext, status: str, delivery: str, reason: str | None,
         "session_id": ctx.orchestration_id, "status": status, "delivery": delivery, "reason": reason, "tier": ctx.tier,
         "planned_agents": (ctx.plan.get("agents") or []), "domains": domains,
         "gaps": [{"domain": g.domain, "agent_id": g.agent_id, "reason": g.reason, "stage": g.stage, "detail": g.detail} for g in ctx.gaps],
-        "response": response, "annex": annex, "synthesis": ctx.synthesis, "synthesis_banner": banner, "model_calls": len(ctx.ledger), "totals": ctx.totals(), "by_agent": ctx.by_agent(),
+        "response": response, "annex": annex, "synthesis": ctx.synthesis, "synthesis_banner": banner, "gate": ctx.gate or None, "model_calls": len(ctx.ledger), "totals": ctx.totals(), "by_agent": ctx.by_agent(),
         "elapsed_seconds": round(time.monotonic() - started, 1), "stage_gates": ctx.stage_log, "governance_audited": False,
         "executed": False, "requires_human_approval": True,  # a consultation advises; it never acts
     }
@@ -226,9 +257,18 @@ async def run_consultation(query: str, tier: str, *, session_id: str | None = No
         # SYNTHESIS: the memo, in the SAME Budget the sub-tasks used. Not gated again (see the module docstring) and not wrapped: it never raises for an outcome, and a
         # try/except here would be a second place deciding what a failure means. A failure is in ctx.synthesis and in ctx.gaps; the consultation still delivers.
         await synthesize_report(ctx, budget=budget)
-        # DONE only when every reachable domain answered AND nothing is a gap (a domain the tier left out, an empty answer, a failed synthesis); anything else is PARTIAL.
-        status = DONE if len(covered) == len(ctx.subtasks) and not ctx.gaps else PARTIAL
-        delivery = DELIVERY_SYNTHESISED if (ctx.synthesis or {}).get("status") == "ok" else DELIVERY_UNSYNTHESISED
+        # QUALITY GATE: the COO checks the memo against the domain answers it was written from, in the SAME Budget. Like the synthesis it is unwrapped (it never raises for an
+        # outcome) and adds no kill-switch read of its own. When there is no memo (the synthesis failed) it is a no-op that leaves ctx.gate empty.
+        await run_quality_gate(ctx, budget=budget)
+        # DELIVERY, FAIL CLOSED: the memo goes out ONLY when the synthesis succeeded AND the gate passed. Anything else (a rejection, a gate that could not decide, no verdict at
+        # all) delivers the unmerged domain answers under a banner, and the consultation is PARTIAL, never DONE: DONE needs every reachable domain answered, no gap, AND the memo delivered.
+        synthesis_ok = (ctx.synthesis or {}).get("status") == "ok"
+        gate_passed = (ctx.gate or {}).get("status") == "passed"
+        memo_delivered = synthesis_ok and gate_passed
+        if synthesis_ok and not gate_passed:
+            ctx.synthesis["text"] = None  # a memo the gate did not pass must not ship, not even inside report["synthesis"] (the same state as a failed synthesis)
+        status = DONE if len(covered) == len(ctx.subtasks) and not ctx.gaps and memo_delivered else PARTIAL
+        delivery = DELIVERY_SYNTHESISED if memo_delivered else DELIVERY_UNSYNTHESISED
         reason = None
     report = _report(ctx, status, delivery, reason, started)
     report["governance_audited"] = await governance.record_session(session_id, governance_details(ctx, status, delivery))
