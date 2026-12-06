@@ -446,13 +446,24 @@ class TheCleanupScriptPicksOnlyStraysTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("--allow-remote", err.getvalue())
 
+    def test_a_look_at_a_remote_database_without_allow_remote_is_refused_before_it_connects_and_prints_no_password(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cleanup_script.db, "database_url", return_value="postgresql://user:s3cretpw@db.example.com:5432/prod"), \
+                mock.patch.object(cleanup_script.db, "is_configured", return_value=True), \
+                mock.patch.object(cleanup_script, "cleanup", side_effect=AssertionError("must not connect")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cleanup_script.main([])
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-remote", err.getvalue())
+        self.assertNotIn("s3cretpw", out.getvalue() + err.getvalue())
+
     def test_a_look_at_a_remote_database_is_allowed_and_prints_no_password(self):
         out = io.StringIO()
         with mock.patch.object(cleanup_script.db, "database_url", return_value="postgresql://user:s3cretpw@db.example.com:5432/prod"), \
                 mock.patch.object(cleanup_script.db, "is_configured", return_value=True), \
                 mock.patch.object(cleanup_script, "cleanup", mock.AsyncMock(return_value=[])), \
                 contextlib.redirect_stdout(out):
-            code = cleanup_script.main([])
+            code = cleanup_script.main(["--allow-remote"])  # D4: a look at a remote database needs --allow-remote too
         self.assertEqual(code, 0)
         self.assertIn("db.example.com:5432/prod", out.getvalue())
         self.assertNotIn("s3cretpw", out.getvalue())
