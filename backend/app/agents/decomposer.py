@@ -39,8 +39,12 @@ DOMAINS: dict[str, tuple[str, str]] = {
     "cto": ("technology and data infrastructure",
             "What technology and data does it need? Systems, infrastructure, data requirements and security. "
             "Do not invent system capabilities: say what you would need to check."),
+    "cso": ("science, fish health and technology feasibility",
+            "Is it scientifically sound, and what does it do to fish health? Disease and biosecurity risk, genetics, nutrition and water-quality science, and the "
+            "evidence for each. Evaluate any emerging technology or innovation the question relies on with a practical, evidence-based lens: what is proven and what is "
+            "hype, and whether it works in real farm operations or solves one problem and creates others. Do not invent studies or figures: say what evidence is missing."),
 }
-DOMAIN_ORDER = ("cao", "cmo", "coo", "cto")  # the order the planner lists a strategic question's agents in
+DOMAIN_ORDER = ("cao", "cmo", "coo", "cto", "cso")  # the order the planner lists a strategic question's agents in (the CSO last, so the existing order is unchanged)
 MIN_COVERED = 2
 
 

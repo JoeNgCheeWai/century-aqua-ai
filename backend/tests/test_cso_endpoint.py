@@ -356,11 +356,19 @@ class OrchestratorBoundaryTests(unittest.TestCase):
 
 
 class CouncilIsUntouchedTests(unittest.TestCase):
-    def test_the_cso_is_not_in_the_council_or_the_consultation_decomposer(self):
-        for collection in (council.ORDER, council.CHAIR_PRIORITY, decomposer.DOMAINS, decomposer.DOMAIN_ORDER):
+    def test_the_cso_is_not_a_council_seat_but_is_the_fifth_consultation_domain(self):
+        # The Council's seats are unchanged: the CSO is in none of them. It IS the consultation decomposer's fifth domain (the consultation adds it to the planner's four).
+        for collection in (council.ORDER, council.CHAIR_PRIORITY):
             self.assertNotIn("cso", collection)
         self.assertEqual(council.ORDER, ("cao", "coo", "cto", "cmo"))
-        self.assertEqual(decomposer.DOMAIN_ORDER, ("cao", "cmo", "coo", "cto"))
+        self.assertEqual(council.CHAIR_PRIORITY, ("coo", "cto", "cmo", "cao"))
+        self.assertIn("cso", decomposer.DOMAINS)
+        self.assertEqual(decomposer.DOMAIN_ORDER, ("cao", "cmo", "coo", "cto", "cso"))  # the CSO last: the existing four keep their order
+
+    def test_an_objection_may_name_the_cso_without_the_cso_becoming_a_seat(self):
+        self.assertEqual(council.OBJECTION_TARGETS, (*council.ORDER, "cso"))
+        with self.assertRaises(ValueError):
+            council.resolve_participants("Is the vaccine plan sound?", ["cao", "coo", "cso"])  # explicit seating of the CSO is still refused
 
     def test_a_council_question_about_disease_never_seats_the_cso(self):
         participants, _ = council.select_participants("How do we treat white spot and vaccinate against it in tilapia?")

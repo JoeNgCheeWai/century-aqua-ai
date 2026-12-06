@@ -8,6 +8,7 @@ normalizer, the one tier ladder and the same kill-switch function. Nothing in co
 
 FLOW (every stage that asks an AGENT is gated first, by council_governance.gate_stage: the tier, then a FRESH kill-switch read):
   1. plan      orchestrator.plan_orchestration, unchanged. Refused, blocked, not strategic, or a CEO-approval request: declined with its reason, ZERO model calls.
+               The consultation then adds the CSO to the plan's agents when the tier reaches it (CONSULTATION_EXTRA_AGENTS); the planner's own list is not changed.
   2. decompose decomposer.decompose: one sub-task per reachable domain, a gap for every domain the tier cannot reach. Fewer than two: declined.
   3. gate      tier and kill switch for the sub-task stage. A killed agent is a gap (no call, no cost); an unreadable state blocks everyone.
   4. sub-tasks in parallel (asyncio.gather), each through council.call_model with the Council's own caps. One failing never stops the others.
@@ -58,6 +59,9 @@ from app.prompts import consult_prompts
 logger = logging.getLogger(__name__)
 
 CONSULTATION_QUERY_TYPES = ("strategic",)
+# Agents the consultation ADDS to the planner's strategic list, each only when the tier reaches it. The planner's list stays at four agents on purpose: it is shared with the plain
+# orchestrate-and-execute path (llm_executor), which runs every listed agent with no synthesis, and that path must not gain a sixth voice.
+CONSULTATION_EXTRA_AGENTS = ("cso",)
 STAGE_SUBTASK = "subtask"
 # How a consultation ended.
 DONE, PARTIAL, FAILED, DECLINED = "completed", "partial", "failed", "declined"
@@ -224,6 +228,7 @@ async def run_consultation(query: str, tier: str, *, session_id: str | None = No
     if problem:
         return _decline(session_id, tier, problem, plan)
     agents = list((plan.get("execution_plan") or {}).get("agents_in_order") or [])
+    agents += [a for a in CONSULTATION_EXTRA_AGENTS if a not in agents and governance.tier_allows(tier, a)]  # the CSO joins here, not in the planner (see above)
     ctx = ConsultContext(session_id, tier, query, {"agents": agents, "risk": (plan.get("classification") or {}).get("risk_level"),
                                                    "required_approver": plan.get("required_approver"), "plan_id": plan.get("orchestration_id")})
     decomposition = decomposer.decompose(agents, tier)
