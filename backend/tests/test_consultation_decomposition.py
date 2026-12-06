@@ -66,8 +66,8 @@ def classify_call(call):
 
 # The well-formed memo the fake gives for a synthesis call is DERIVED from the <domain_answer> blocks of the user message it was sent (and its DOMAINS NOT COVERED lines).
 DERIVED = object()  # a memo script entry meaning "answer with the derived memo"
-ANSWER_BLOCK = re.compile(r'<domain_answer agent="(?P<agent>[^"]+)" domain="(?P<domain>[^"]*)">\nStance: [^\n]*\n(?P<position>.*?)\nHard constraints: (?P<constraints>[^\n]*)\n</domain_answer>',
-                          re.DOTALL)
+ANSWER_BLOCK = re.compile(r'<domain_answer agent="(?P<agent>[^"]+)" domain="(?P<domain>[^"]*)">\nStance: [^\n]*\n(?P<position>.*?)\nHard constraints: (?P<constraints>[^\n]*)'
+                          r'\nObjections: (?P<objections>[^\n]*)\nMissing critical data: (?P<missing>[^\n]*)\n</domain_answer>', re.DOTALL)
 NOT_COVERED = re.compile(r"DOMAINS NOT COVERED:\n(?P<lines>.*?)\n\nWrite the memo now", re.DOTALL)
 
 
@@ -173,6 +173,7 @@ class DecomposerTests(unittest.TestCase):
                          {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation", "cso": "enterprise"})
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
         self.assertEqual((council.TURN_MAX_TOKENS, council.MAX_CALLS, council.MAX_INPUT_TOKENS, council.MAX_OUTPUT_TOKENS), (2048, 16, 80000, 28000))
+        self.assertEqual((council.CROSS_MAX_TOKENS, council.CHAIR_MAX_TOKENS, council.SYNTHESIS_MAX_TOKENS), (3072, 1200, 4096))  # the memo cap sits beside them, changing none
 
 
 class ContextStoreTests(unittest.TestCase):
@@ -273,17 +274,20 @@ class PipelineTests(PipelineBase):
         self.assertIn("Merged domains: CAO, CMO, COO, CTO.", report["response"])
 
     async def test_each_call_is_in_exactly_one_class_and_meets_that_classs_contract(self):
-        # Seat calls keep the Council's own contract. The synthesizer is not a seat (see the DECISION above): it is held to its own written mandate and to the same caps.
+        # Seat calls keep the Council's own contract (CLAUSE 17, TURN_MAX_TOKENS). The synthesizer is not a seat (see the DECISION above): it is held to its own written mandate
+        # and to ITS OWN cap, SYNTHESIS_MAX_TOKENS (the memo-only cap), which is a different number from the seat cap.
         _, model, _ = await self.consult()
         classes = [classify_call(call) for call in model.calls]  # fails closed on any call that is in no class
         self.assertEqual((classes.count(SEAT_CALL), classes.count(SYNTHESIS_CALL), len(classes)), (3, 1, 3 + 1))
+        self.assertNotEqual(council.SYNTHESIS_MAX_TOKENS, council.TURN_MAX_TOKENS)  # otherwise the two branches below would prove nothing
         for call, kind in zip(model.calls, classes):
             text = system_text(call["system"])
             self.assertLess(len(text) // 4, 2500)  # the compact prompt, not a solo prompt, for both classes
-            self.assertEqual(call["max_tokens"], council.TURN_MAX_TOKENS)  # the cap is not raised, for both classes
             if kind == SEAT_CALL:
+                self.assertEqual(call["max_tokens"], council.TURN_MAX_TOKENS)  # a seat's cap is NOT raised
                 self.assertIn("CLAUSE 17", text)
             else:
+                self.assertEqual(call["max_tokens"], council.SYNTHESIS_MAX_TOKENS)  # the memo has its own cap
                 self.assertEqual(text, consult_synthesis.SYNTHESIS_SYSTEM_PROMPT)  # identity, not similarity
 
     def test_a_question_cannot_close_the_data_block_early(self):
@@ -541,6 +545,19 @@ class SynthesisWiringTests(PipelineBase):
                 self.assertEqual((report["status"], report["delivery"]), (consultation.FAILED, "failed"))
                 self.assertIn(f"only {answered} domain(s) answered (need {decomposer.MIN_COVERED})", report["reason"])
                 self.assertEqual((spy.await_count, model.synth_calls, report["synthesis"], report["synthesis_banner"]), (0, [], None, None))
+
+    async def test_objections_and_missing_data_from_real_seat_replies_reach_the_synthesis_prompt_and_a_seat_without_them_says_none_stated(self):
+        # The seat replies go through the REAL normalizer (council.normalize_turn), so this checks the whole path: reply JSON -> normalized turn -> block line in the prompt.
+        cao = turn("conditional", "CAO finds the plan workable with care.", 70, objections=[{"to": "coo", "point": "Do not assume sites stay safe."}], missing=["What is the farm capacity?"])
+        turns = {"cao": cao, "cmo": subtask_reply("cmo"), "coo": subtask_reply("coo")}
+        report, model, _ = await self.consult(model=SynthAwareModel(turns=turns))
+        prompt = model.synth_calls[0]
+        blocks = {m["agent"]: m for m in ANSWER_BLOCK.finditer(prompt)}
+        self.assertEqual(sorted(blocks), ["CAO", "CMO", "COO"])  # the new lines did not break the block structure the memo is derived from
+        self.assertEqual((blocks["CAO"]["objections"], blocks["CAO"]["missing"]), ("to COO: Do not assume sites stay safe.", "What is the farm capacity?"))
+        self.assertEqual((blocks["CMO"]["objections"], blocks["CMO"]["missing"]), ("none stated", "none stated"))  # subtask_reply carries neither
+        self.assertEqual((prompt.count("<domain_answer"), prompt.count("</domain_answer>")), (3, 3))
+        self.assertEqual(report["delivery"], consultation.DELIVERY_SYNTHESISED)
 
     async def test_a_tier_that_cannot_reach_the_domains_never_reaches_the_synthesizer(self):
         for tier in ("free", "pro"):
