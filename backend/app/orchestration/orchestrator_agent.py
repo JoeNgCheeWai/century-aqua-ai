@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from datetime import datetime
 import hashlib
 import re
+import uuid
 
 from app.agents.registry import AGENTS, PUBLIC_AGENTS, is_known, spec
 from app.governance.graphify_safeguards import validate_graphify_command
@@ -312,7 +313,10 @@ class CostTracker:
     def log_orchestration(
         self, classification: ClassifiedQuery, query: str, status: Optional[str] = None
     ) -> OrchestrationCost:
-        orch_id = hashlib.sha256(f"{query}{datetime.now().isoformat()}".encode()).hexdigest()[:12]
+        # The first 12 hex characters are the old id (a hash of the query and the clock), kept so the format is a superset of what it was. The clock alone is NOT unique:
+        # on Windows it ticks about every 15 ms, so two plans made in one tick got the same id, and CostTracker.record_actual (which updates the FIRST record with a given id)
+        # then attributed one run's spend to another. The uuid4 suffix is random per call, so it is unique on any platform whatever the clock does. Still lowercase hex.
+        orch_id = hashlib.sha256(f"{query}{datetime.now().isoformat()}".encode()).hexdigest()[:12] + uuid.uuid4().hex
         
         estimated_tokens = 0
         estimated_cost = 0.0
