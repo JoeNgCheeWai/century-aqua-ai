@@ -271,7 +271,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     # The two read-only tools above, plus the executives' shared episodic memory (memory_tools.py: save_memory, search_memory), the same module and
     # limits the other three executives use through exec_tools. The memory counters are per answer, like the file-read count.
     common = {"model": model, "max_tokens": CTO_MAX_TOKENS, "system": system,
-              "tools": [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, *memory_tools.SPECS]}
+              "tools": [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, *memory_tools.SPECS]}
     log_tools_available(common["tools"])
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
@@ -313,9 +313,12 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 # The plan goes through a tool, not through the JSON of the final answer, so a cut-off final answer cannot lose it. Staged on the outcome.
                 text, ok = cto_tools.submit(args, outcome)
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
+            elif getattr(block, "name", None) == cto_tools.FEEDBACK_TOOL_NAME:
+                # The rejection feedback loop: a READ of why a plan was rejected (never raises; "no reason found" is an answer, not an error).
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": False, "content": await cto_tools.get_rejection_feedback(args.get("audit_id"))})
             elif getattr(block, "name", None) != tools.READ_TOOL_NAME:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, save_memory and search_memory exist."})
+                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, save_memory and search_memory exist."})
             elif made >= MAX_FILE_READS:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                 "content": f"File-read limit reached ({MAX_FILE_READS} per answer). Work with the files you have already read."})

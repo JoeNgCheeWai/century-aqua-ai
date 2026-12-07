@@ -153,10 +153,11 @@ class TheInlinedRulesTests(unittest.TestCase):
             self.assertIn(rule, file_text, "not a verbatim sentence of cto_rules.md: " + rule)
             self.assertIn(rule, cto_prompt.CTO_CRITICAL_RULES, rule)
 
-    def test_the_rules_are_a_short_numbered_list_of_six_under_five_hundred_words(self):
+    def test_the_rules_are_a_short_numbered_list_of_seven_under_five_hundred_words(self):
+        # Six come from cto_rules.md; the seventh (Learn from Rejection) is the rejection feedback loop and is code-backed by the get_rejection_feedback tool.
         block = cto_prompt.CTO_CRITICAL_RULES
         self.assertTrue(block.startswith(RULES_HEADING))
-        self.assertEqual([line[:2] for line in block.splitlines()[1:]], ["1.", "2.", "3.", "4.", "5.", "6."])
+        self.assertEqual([line[:2] for line in block.splitlines()[1:]], ["1.", "2.", "3.", "4.", "5.", "6.", "7."])
         self.assertLess(len(block.split()), 500)
 
     def test_they_are_the_very_first_thing_in_the_ctos_role_text_and_exactly_once_in_what_is_sent(self):
@@ -214,8 +215,8 @@ class TheCtosCapabilitiesAndRegistryAreUnchangedTests(unittest.TestCase):
         self.assertEqual(spec.capabilities, ())
 
     def test_the_tools_and_the_loop_limits_are_what_they_were(self):
-        offered = [tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, *memory_tools.SPECS]
-        self.assertEqual([t["name"] for t in offered], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "save_memory", "search_memory"])
+        offered = [tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, *memory_tools.SPECS]
+        self.assertEqual([t["name"] for t in offered], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "save_memory", "search_memory"])
         self.assertEqual((cto_agent.MAX_TOOL_ROUNDS, cto_agent.MAX_FILE_READS), (6, 6))
 
 
