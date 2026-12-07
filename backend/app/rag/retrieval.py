@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,6 +53,31 @@ def _clean_excerpt(text: str) -> str:
     return text.strip().replace("<<<", "< < <").replace(">>>", "> > >")
 
 
+UNKNOWN_METADATA = "Unknown"
+MAX_METADATA_CHARS = 60
+
+
+def _metadata_value(value: Any) -> str:
+    """
+    One epistemic tag (domain, source_type or reliability) as short plain text, or "Unknown" when it is missing, None, blank, a boolean or not a finite number.
+    A text value goes through the same delimiter clean-up as an excerpt. Never raises.
+    """
+    if value is None or isinstance(value, bool):
+        return UNKNOWN_METADATA
+    if isinstance(value, (int, float)):
+        return f"{value:g}" if math.isfinite(value) else UNKNOWN_METADATA
+    text = _clean_excerpt(" ".join(str(value).split()))[:MAX_METADATA_CHARS].strip()
+    return text or UNKNOWN_METADATA
+
+
+def _metadata_line(metadata: dict[str, Any]) -> str:
+    """The line appended to an excerpt so the model can see where the page came from and how far that class of source is trusted. A tag a chunk lacks reads "Unknown"."""
+    return (
+        f"\n[Metadata: Domain={_metadata_value(metadata.get('domain'))}, Source Type={_metadata_value(metadata.get('source_type'))}, "
+        f"Reliability={_metadata_value(metadata.get('reliability'))}]"
+    )
+
+
 def _format_matches(matches: list[dict[str, Any]]) -> RetrievalResult:
     blocks: list[str] = []
     sources: list[RetrievedSource] = []
@@ -86,7 +112,7 @@ def _format_matches(matches: list[dict[str, Any]]) -> RetrievalResult:
         if heading:
             parts.append(f"section: {heading}")
         parts.append(f"relevance {score:.2f}")
-        blocks.append(" | ".join(parts) + "\n" + text)
+        blocks.append(" | ".join(parts) + "\n" + text + _metadata_line(metadata))
         sources.append(
             RetrievedSource(
                 source_file, document_type, page_number, heading, score, paper_title, year
