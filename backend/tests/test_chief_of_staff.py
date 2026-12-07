@@ -17,6 +17,8 @@ What is proven:
 
 import json
 import logging
+import os
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -443,14 +445,17 @@ class EveryFailureFallsBackAndNeverRaisesTests(unittest.TestCase):
 
 class NothingElseIsTouchedTests(unittest.TestCase):
     def test_the_module_is_not_wired_into_anything_and_calls_no_agent(self):
-        needles = ("chief_of_staff", "orchestration.agent_registry", "orchestration import agent_registry")
+        # An IMPORT of either module (a comment that names the file is not a use of it).
+        import_pattern = re.compile(r"(?m)^\s*(?:from\s+app\.orchestration(?:\.(?:chief_of_staff|agent_registry)\s+import|\s+import\s+[^\n]*\b(?:chief_of_staff|agent_registry)\b)"
+                                    r"|import\s+app\.orchestration\.(?:chief_of_staff|agent_registry))")
         importers = []
         for path in (BACKEND_DIR / "app").rglob("*.py"):
             if path.name in ("chief_of_staff.py", "agent_registry.py") and path.parent.name == "orchestration":
                 continue
-            if any(n in path.read_text(encoding="utf-8", errors="ignore") for n in needles):
+            if import_pattern.search(path.read_text(encoding="utf-8", errors="ignore")):
                 importers.append(str(path.relative_to(BACKEND_DIR)))
-        self.assertEqual(importers, [], "Phase 1 must not be imported by live code yet")
+        # The CTO PILOT (tests/test_cto_cos_integration.py) wired it into POST /api/cto and nothing else. CSO, CAO, COO, CMO and Dr. Aqua must not use it yet.
+        self.assertEqual(importers, ["app/api/cto.py".replace("/", os.sep)], "only the CTO endpoint may use the Chief of Staff in the pilot")
         source = (BACKEND_DIR / "app" / "orchestration" / "chief_of_staff.py").read_text(encoding="utf-8")
         for name in ("cto_agent", "cao_agent", "coo_agent", "cmo_agent", "cso_agent", "load_answer_function", "get_cto_answer"):
             self.assertNotIn(name, source)

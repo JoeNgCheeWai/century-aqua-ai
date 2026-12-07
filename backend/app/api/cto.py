@@ -26,8 +26,10 @@ app/agents/cto_agent.py).
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Literal
+import os
+from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -42,6 +44,41 @@ logger = logging.getLogger(__name__)
 
 # Same request shape as the CAO and COO, under a CTO name for readability and for OpenAPI.
 CTORequest = CAORequest
+
+# THE CHIEF OF STAFF PILOT. ENABLE_CHIEF_OF_STAFF is the kill switch: OFF unless it is exactly on/true/1/yes (case and spaces ignored), read on EVERY request so flipping it
+# in Render takes effect without a restart. Off, the Chief of Staff is not even imported: the CTO answers exactly as before.
+COS_ENV_SWITCH = "ENABLE_CHIEF_OF_STAFF"
+COS_TIMEOUT_SECONDS = 10.0  # the router's own call is bounded at 8 s; this is the outer bound, past which the request carries on without a plan
+# POST /api/cto has no user_tier field, and the CTO is internal-only (its registry gate is "internal"), so the CoS is given the internal tier. A person who can reach this
+# endpoint with the CTO key is the platform's own staff. Deliberately a constant, not something a caller can send.
+COS_PILOT_TIER = "internal"
+
+
+def chief_of_staff_enabled() -> bool:
+    return os.getenv(COS_ENV_SWITCH, "").strip().lower() in ("on", "true", "1", "yes")
+
+
+async def _chief_of_staff_plan(query: str, history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """
+    The Chief of Staff's execution plan for this request, or None. None means "no constraints": the switch is off, or the CoS failed for ANY reason (an API error, a timeout,
+    a bug). NEVER RAISES, so the CoS can never break the CTO. Runs in a worker thread because the router's model call is synchronous.
+    """
+    if not chief_of_staff_enabled():
+        return None
+    try:
+        from app.orchestration.chief_of_staff import orchestrate_request  # imported only when the switch is on
+
+        plan = await asyncio.wait_for(asyncio.to_thread(orchestrate_request, query, COS_PILOT_TIER, history), timeout=COS_TIMEOUT_SECONDS)
+        if not isinstance(plan, dict):
+            raise TypeError("the Chief of Staff returned something that is not a plan")
+        logger.info("CoS plan: status=%s type=%s source=%s agents=%s rounds=%s", plan.get("status"), plan.get("query_type"), plan.get("classification_source"),
+                    plan.get("selected_agents"), (plan.get("constraints") or {}).get("max_tool_rounds"))
+        print(f"CoS plan: status={plan.get('status')} type={plan.get('query_type')} source={plan.get('classification_source')} agents={plan.get('selected_agents')}", flush=True)
+        return plan
+    except Exception as exc:  # includes asyncio.TimeoutError. The message is not logged: it can carry request text.
+        logger.warning("CoS failed (%s); the CTO answers without constraints", type(exc).__name__)
+        print(f"CoS failed ({type(exc).__name__}); the CTO answers without constraints", flush=True)
+        return None
 
 
 class PlainSummary(BaseModel):
@@ -111,7 +148,11 @@ async def cto(
         if epoch is not None and request.reset_epoch is not None and request.reset_epoch < epoch:
             history_dicts, history_discarded = [], True
 
-        result = await get_cto_result(request.message, history_dicts, user_id=user_id, model_tier=request.model)
+        # THE CHIEF OF STAFF PILOT: its plan (or None) is the CTO's constraints. The plan is built from the history the CTO will really see (after a reset discarded it).
+        execution_plan = await _chief_of_staff_plan(request.message, history_dicts)
+        # The keyword is passed only when there IS a plan, so with the switch off this call is byte-for-byte what it always was.
+        extra = {"execution_plan": execution_plan} if execution_plan is not None else {}
+        result = await get_cto_result(request.message, history_dicts, user_id=user_id, model_tier=request.model, **extra)
         return CTOResponse(
             response=result.reply,
             reply=result.reply,

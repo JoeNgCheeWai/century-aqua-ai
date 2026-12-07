@@ -254,9 +254,62 @@ class ToolOutcome:
     # TELEMETRY ONLY (read by _execution_meta, never by the loop's own decisions): how many tool rounds this answer really used, and whether the round cap cut it off.
     tool_rounds: int = 0
     hit_round_cap: bool = False
+    # CHIEF OF STAFF PILOT (see cos_enforcement): what the plan's limits really did to this answer. None / [] when no plan was enforced.
+    applied_max_rounds: int | None = None
+    tools_offered: list[str] = field(default_factory=list)
+    tools_removed: list[str] = field(default_factory=list)
 
 
-async def _create_with_reader(client, *, model: str, system: str, messages: list[dict]):
+# ------------------------------------------------------------------------------------------------------------------------- THE CHIEF OF STAFF PILOT
+# POST /api/cto may hand get_cto_result an EXECUTION PLAN from the Chief of Staff (app/orchestration/chief_of_staff.py), but only when ENABLE_CHIEF_OF_STAFF is on
+# (api/cto.py). With no plan (the default, and whenever the CoS is off, fails or times out) NOTHING here runs and the CTO behaves exactly as it always did.
+# With a plan that is "ready", three of its constraints are ENFORCED in code, before the first model call:
+#   max_tool_rounds  replaces tool_round_limit(is_routine_edit_task(...)), but never above MAX_TOOL_ROUNDS: the plan can tighten the CTO's loop, never lift its ceiling
+#   disabled_tools   removed from the tool list the model is offered, AND refused if the model calls one anyway (a prompt is not a gate)
+#   allowed_tools    when the plan gives a list, only the CTO's own tools that are in it are offered (an intersection: a name the CTO does not own adds nothing)
+# NOT enforced in Phase 1, only logged and recorded: model_override (the CTO keeps its own model) and max_output_tokens (CTO_MAX_TOKENS still applies).
+# The memory-save guard for routine edits is untouched: it still runs on top of whatever the plan allows.
+COS_TOOL_DISABLED = "Tool not available: {name} is switched off for this request by the orchestration limits. Carry on without it."
+
+
+def cos_enforcement(execution_plan) -> dict | None:
+    """
+    The enforceable part of a Chief of Staff plan, or None when there is nothing to enforce (no plan, a plan that is not "ready" such as a failed or refused one,
+    or constraints with no usable field). Each field is read on its own, so one malformed field costs only itself. NEVER RAISES.
+    Returns {"max_tool_rounds": int | None, "allowed": set | None, "disabled": set}.
+    """
+    try:
+        if not isinstance(execution_plan, dict) or execution_plan.get("status") != "ready":
+            return None
+        raw = execution_plan.get("constraints")
+        if not isinstance(raw, dict):
+            return None
+        rounds = raw.get("max_tool_rounds")
+        rounds = min(rounds, MAX_TOOL_ROUNDS) if isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 0 else None
+        allowed = raw.get("allowed_tools")
+        allowed = {t for t in allowed if isinstance(t, str)} if isinstance(allowed, list) else None
+        disabled = raw.get("disabled_tools")
+        disabled = {t for t in disabled if isinstance(t, str)} if isinstance(disabled, list) else set()
+        if rounds is None and allowed is None and not disabled:
+            return None
+        return {"max_tool_rounds": rounds, "allowed": allowed, "disabled": disabled}
+    except Exception as exc:
+        logger.warning("CTO: the Chief of Staff constraints could not be read (%s); none are enforced", type(exc).__name__)
+        return None
+
+
+def apply_cos_enforcement(all_tools: list[dict], enforcement: dict, default_rounds: int) -> tuple[list[dict], set[str], int]:
+    """(the tools to offer, the names of the tools switched off, the round cap). Pure. A cap of 0 offers no tool at all: there is no round to answer one in."""
+    allowed, disabled = enforcement.get("allowed"), enforcement.get("disabled") or set()
+    offered = [t for t in all_tools if t["name"] not in disabled and (allowed is None or t["name"] in allowed)]
+    rounds = enforcement["max_tool_rounds"] if enforcement.get("max_tool_rounds") is not None else default_rounds
+    if rounds == 0:
+        offered = []
+    kept = {t["name"] for t in offered}
+    return offered, {t["name"] for t in all_tools} - kept, rounds
+
+
+async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None):
     """
     ONE answer with the CTO's two READ-ONLY tools on offer: github_read_file and diagnose_boardroom_session. Returns (the final response,
     a ToolOutcome: the files read in full, their text, and the diagnostic report if one ran).
@@ -270,14 +323,22 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     """
     # The two read-only tools above, plus the executives' shared episodic memory (memory_tools.py: save_memory, search_memory), the same module and
     # limits the other three executives use through exec_tools. The memory counters are per answer, like the file-read count.
-    common = {"model": model, "max_tokens": CTO_MAX_TOKENS, "system": system,
-              "tools": [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, *memory_tools.SPECS]}
-    log_tools_available(common["tools"])
-    memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
+    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, *memory_tools.SPECS]
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
+    removed: set[str] = set()
+    offered = all_tools
+    if enforcement:  # THE CHIEF OF STAFF PILOT: the plan's limits replace the defaults above, before the first model call. No plan: this block never runs.
+        offered, removed, max_rounds = apply_cos_enforcement(all_tools, enforcement, max_rounds)
+    common = {"model": model, "max_tokens": CTO_MAX_TOKENS, "system": system}
+    if offered:  # an answer with no tool on offer sends no "tools" key at all, exactly as the no-tools review path does
+        common["tools"] = offered
+    log_tools_available(offered)
+    memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
     convo = list(messages)
     outcome = ToolOutcome()
+    if enforcement:
+        outcome.applied_max_rounds, outcome.tools_offered, outcome.tools_removed = max_rounds, [t["name"] for t in offered], sorted(removed)
     memory_counts.memory_handles = outcome.memory_handles  # one dict: what the controller issues while the loop runs is what the answer is scanned against
     read = outcome.read
     made = 0
@@ -292,7 +353,11 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 continue
             args = getattr(block, "input", None)
             args = args if isinstance(args, dict) else {}
-            if getattr(block, "name", None) == diagnostics.TOOL_NAME:
+            if getattr(block, "name", None) in removed:
+                # A tool the Chief of Staff's plan switched off, called anyway (it was not on offer, but a model can still name it). Refused in code, never run.
+                logger.warning("CTO: %s refused, the Chief of Staff plan switched it off for this request", block.name)
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True, "content": COS_TOOL_DISABLED.format(name=block.name)})
+            elif getattr(block, "name", None) == diagnostics.TOOL_NAME:
                 if diagnosed >= diagnostics.MAX_PER_ANSWER:
                     results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                     "content": "The diagnostic already ran in this answer. Use its report."})
@@ -498,7 +563,38 @@ MAX_META_FINDINGS = 10  # findings kept in the telemetry (the full list is still
 MAX_META_FINDING_CHARS = 300
 
 
-def _execution_meta(*, started: float, response, outcome: "ToolOutcome", routine: bool, findings: list[str]) -> dict | None:
+MAX_META_NOTES = 5
+
+
+def cos_meta(execution_plan, outcome: "ToolOutcome", *, model_used: str) -> dict | None:
+    """
+    The Chief of Staff's side of the audit record (stored under executionMeta["chief_of_staff"]): WHAT IT DECIDED (the plan, as given) next to WHAT THE CTO DID
+    (the limits really applied, the tools really offered and removed, the model really used), so a person can compare the two. None when no plan was given, which keeps
+    the stored telemetry exactly as it was. Plain JSON, no query text, no answer text. NEVER RAISES.
+    """
+    if not isinstance(execution_plan, dict):
+        return None
+    try:
+        constraints = execution_plan.get("constraints") if isinstance(execution_plan.get("constraints"), dict) else {}
+        enforced = outcome.applied_max_rounds is not None or bool(outcome.tools_offered) or bool(outcome.tools_removed)
+        return {
+            "enforced": enforced,
+            "plan": {
+                "status": execution_plan.get("status"), "query_type": execution_plan.get("query_type"), "classification_source": execution_plan.get("classification_source"),
+                "user_tier": execution_plan.get("user_tier"), "selected_agents": list(execution_plan.get("selected_agents") or [])[:6],
+                "high_risk": execution_plan.get("high_risk"), "estimated_cost_weight": execution_plan.get("estimated_cost_weight"),
+                "router": execution_plan.get("router"), "notes": [str(n)[:300] for n in list(execution_plan.get("notes") or [])[:MAX_META_NOTES]],
+                "constraints": {k: constraints.get(k) for k in ("max_tool_rounds", "max_output_tokens", "allowed_tools", "disabled_tools", "model_override")},
+            },
+            "applied": {"max_tool_rounds": outcome.applied_max_rounds, "tools_offered": list(outcome.tools_offered), "tools_removed": list(outcome.tools_removed),
+                        "max_output_tokens": CTO_MAX_TOKENS, "model": model_used, "model_switched": False},
+        }
+    except Exception as exc:  # the audit row must never be lost to this
+        logger.warning("CTO: the Chief of Staff audit record could not be built (%s); the answer is recorded without it", type(exc).__name__)
+        return None
+
+
+def _execution_meta(*, started: float, response, outcome: "ToolOutcome", routine: bool, findings: list[str], chief_of_staff: dict | None = None) -> dict | None:
     """
     The TELEMETRY stored in AgentAuditLog.executionMeta with the answer, so the effect of the round caps and the format retry can be measured from the database
     instead of Render's logs. Every value is a plain JSON type and has a safe default (0, False, None or an empty list). Only the facts of THIS run: no query, no
@@ -511,17 +607,22 @@ def _execution_meta(*, started: float, response, outcome: "ToolOutcome", routine
       stop_reason        the stop reason of the response that was USED (after a format retry, the retry's): end_turn, max_tokens, tool_use ... or None
       format_findings    what the format checks, the plan rules and the parser found (a format retry shows here as "format enforcement: ... retried once ...")
       is_routine_task    the verdict of is_routine_edit_task for the user's message
+      chief_of_staff     ONLY when a Chief of Staff plan was given (cos_meta): what it decided and what the CTO did. The key is absent otherwise, so a run without the
+                         pilot is stored exactly as before.
     """
     try:
-        return {
+        meta = {
             "tool_rounds": int(outcome.tool_rounds or 0),
-            "max_tool_rounds": tool_round_limit(routine),
+            "max_tool_rounds": outcome.applied_max_rounds if outcome.applied_max_rounds is not None else tool_round_limit(routine),  # the cap that really applied
             "hit_round_cap": bool(outcome.hit_round_cap),
             "duration_seconds": round(max(0.0, time.perf_counter() - started), 2),
             "stop_reason": getattr(response, "stop_reason", None),
             "format_findings": [str(f)[:MAX_META_FINDING_CHARS] for f in list(findings or [])[:MAX_META_FINDINGS]],
             "is_routine_task": bool(routine),
         }
+        if chief_of_staff is not None:
+            meta["chief_of_staff"] = chief_of_staff
+        return meta
     except Exception as exc:  # telemetry must never cost an answer its audit row
         logger.warning("CTO telemetry could not be built (%s); the answer is recorded without it", type(exc).__name__)
         return None
@@ -547,9 +648,14 @@ async def get_cto_result(
     model_tier: str | None = None,
     reader: bool = True,
     memory: bool = True,
+    execution_plan: dict | None = None,
 ) -> CTOResult:
     """
     Generate an AI_CTO response and record it for accountability.
+
+    ``execution_plan`` (optional, the Chief of Staff pilot): the plan from chief_of_staff.orchestrate_request, passed only by POST /api/cto when ENABLE_CHIEF_OF_STAFF is
+    on. None (the default) leaves every limit exactly as it always was. A "ready" plan sets the tool-round cap and removes disabled tools (see cos_enforcement); its
+    model_override and max_output_tokens are only logged and recorded in this phase. A plan that cannot be read is ignored with a warning: it can never fail the answer.
 
     The system prompt is the Executive Constitution FIRST, then the CTO's role prompt (thirteen
     pillars, the authorization workflow and the output format), then (when RAG finds something) the
@@ -592,8 +698,15 @@ async def get_cto_result(
     # Phase 6.5: no tier asked for means the agent's own model, exactly as before.
     model_id = resolve_model(model_tier, CTO_MODEL)
     outcome = ToolOutcome()
+    enforcement = cos_enforcement(execution_plan) if reader else None  # a no-tools review (reader=False) has no loop to limit
+    if isinstance(execution_plan, dict):
+        # PHASE 1: the model recommendation is LOGGED ONLY. The CTO keeps its own model; switching is Phase 2.
+        recommended = (execution_plan.get("constraints") or {}).get("model_override") if isinstance(execution_plan.get("constraints"), dict) else None
+        used = "sonnet" if "sonnet" in model_id else ("haiku" if "haiku" in model_id else model_id)
+        print(f"CoS recommended model: {recommended}, using: {used} (current)", flush=True)
+        logger.info("CoS recommended model: %s, using: %s (current); enforcing: %s", recommended, used, bool(enforcement))
     if reader:
-        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages)
+        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement)
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await _logged_create(
@@ -731,7 +844,8 @@ async def get_cto_result(
             # AgentAuditLog.authorizationRequest. None when no change was requested.
             authorization_request=authorization_request,
             # Telemetry (tool rounds, duration, stop reason, format findings, routine or not), stored in AgentAuditLog.executionMeta.
-            execution_meta=_execution_meta(started=started, response=response, outcome=outcome, routine=is_routine_edit_task(_task_text(messages)), findings=format_findings),
+            execution_meta=_execution_meta(started=started, response=response, outcome=outcome, routine=is_routine_edit_task(_task_text(messages)), findings=format_findings,
+                                           chief_of_staff=cos_meta(execution_plan, outcome, model_used=model_id)),
         )
     # COO-LED APPROVAL (ships OFF: COO_AUTO_APPROVAL). A small task code classifies as "Safe to Implement" goes to the COO for review and,
     # if the COO says yes to integrity, safe and fully reported, is approved under the CEO's delegation. Anything else waits for the CEO.
