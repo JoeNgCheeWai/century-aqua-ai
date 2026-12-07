@@ -152,8 +152,8 @@ class TheToolValidatesInCodeTests(unittest.TestCase):
 
 class OnlyTheCtoHoldsTheToolTests(unittest.TestCase):
     def test_it_is_on_the_ctos_list_after_its_read_tools_and_before_memory(self):
-        names = [t["name"] for t in [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_tools.SPEC, *cto_agent.memory_tools.SPECS]]
-        self.assertEqual(names, ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "save_memory", "search_memory"])
+        names = [t["name"] for t in [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, *cto_agent.memory_tools.SPECS]]
+        self.assertEqual(names, ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "save_memory", "search_memory"])
 
     def test_the_cao_and_the_cmo_may_submit_a_plan_to_the_coo_but_the_coo_never_does_and_the_coos_authority_tools_are_unchanged(self):
         for role in ("coo", "cto", "ceo", ""):  # the CTO has its own router; the COO decides plans, it does not submit them

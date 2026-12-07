@@ -46,14 +46,35 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel
 
 from app.agents import tools
+from app.agents.execution_plan import redact_secrets
 from app.api.security import require_actor, require_council_key
 from app.governance import admin_store, db, strategy_store
 from app.memory import controller as memory_controller
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+MAX_REASON_CHARS = 1000  # a stored rejection reason is cut here (never refused: a long reason must not stop the rejection)
+
+
+class RejectBody(BaseModel):
+    """
+    The OPTIONAL body of POST /api/authorization/{id}/reject. A call with no body, an empty body or ``{}`` behaves exactly as before: the request is rejected
+    and no reason is stored. ``reason`` is WHY, so the CTO can read it back (get_rejection_feedback) instead of a person explaining it again.
+    """
+
+    reason: str | None = None
+
+
+def _clean_reason(reason: str | None) -> str | None:
+    """The reason as it is stored: trimmed, secrets masked, capped. None when there is nothing to store (absent, not text, or blank)."""
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    return redact_secrets(reason.strip())[:MAX_REASON_CHARS]
+
 
 _NOTE = "Decision recorded. Nothing was executed: a human must carry out the proposed change."
 _NOTE_PR = "Decision recorded and a pull request was opened. It is NOT merged: a human must review and merge it."
@@ -87,13 +108,28 @@ async def _execute_if_planned(audit_id: int, actor: str, agent_id: str) -> dict[
     return outcome
 
 
-async def _decide(audit_id: int, action: str, x_internal_council_key: str | None, x_admin_id: str | None) -> dict[str, Any]:
+async def _decide(audit_id: int, action: str, x_internal_council_key: str | None, x_admin_id: str | None, reason: str | None = None) -> dict[str, Any]:
     require_council_key(x_internal_council_key)  # before anything else
     actor = require_actor(x_admin_id, "X-Admin-Id", required=True)
-    return await apply_decision(audit_id, action, actor)
+    return await apply_decision(audit_id, action, actor, reason=reason)
 
 
-async def apply_decision(audit_id: int, action: str, actor: str, *, remember: bool = True) -> dict[str, Any]:
+async def _store_rejection_reason(audit_id: int, reason: str | None, actor: str) -> str:
+    """
+    THE REJECTION FEEDBACK LOOP. After a rejection is recorded, keep WHY on the task's own row (authorizationRequest.rejection, read back by the CTO's
+    get_rejection_feedback tool). Returns "saved", "none" (no reason was given: nothing to store, the old behaviour) or "error". NEVER RAISES: the decision
+    already stands, and a reason that could not be stored never undoes or blocks it.
+    """
+    if reason is None:
+        return "none"
+    try:
+        return "saved" if await admin_store.record_rejection_reason(audit_id, reason, actor) else "error"
+    except Exception as exc:
+        logger.error("authorization: could not store the rejection reason for audit #%s (%s)", audit_id, type(exc).__name__)
+        return "error"
+
+
+async def apply_decision(audit_id: int, action: str, actor: str, *, remember: bool = True, reason: str | None = None) -> dict[str, Any]:
     """
     Record a decision and, for an approval, run the stored plan. The keys have ALREADY been checked by the caller.
 
@@ -153,16 +189,23 @@ async def apply_decision(audit_id: int, action: str, actor: str, *, remember: bo
             await memory_controller.calibrate_for_audit(audit_id, "approved" if action == "approve" else "rejected", actor)
         except Exception as exc:
             logger.error("authorization: could not calibrate memory for audit #%s (%s)", audit_id, type(exc).__name__)
+    clean_reason = _clean_reason(reason) if action == "reject" else None
     if action == "approve":  # a rejection never executes anything
         outcome = await _execute_if_planned(audit_id, actor, str(row["agentId"]))
         if outcome is not None:
             body["execution"] = outcome
             body["note"] = _NOTE_PR if outcome.get("status") == "succeeded" else _NOTE_PR_FAILED
-    await _log_task_events(audit_id, str(row["agentId"]), action, actor, body.get("execution"))
+    else:
+        # The reason is returned only when one was given, so a call without a body gets exactly the response it always got.
+        stored = await _store_rejection_reason(audit_id, clean_reason, actor)
+        if clean_reason is not None:
+            body["rejection_reason"] = clean_reason
+            body["rejection_reason_saved"] = stored == "saved"
+    await _log_task_events(audit_id, str(row["agentId"]), action, actor, body.get("execution"), reason=clean_reason)
     return body
 
 
-async def _log_task_events(audit_id: int, agent_id: str, action: str, actor: str, execution: dict[str, Any] | None) -> None:
+async def _log_task_events(audit_id: int, agent_id: str, action: str, actor: str, execution: dict[str, Any] | None, reason: str | None = None) -> None:
     """
     The AUTOMATIC audit trail and the notification clean-up for a decided task, in the one path every decision takes (a person's click and the COO's).
     A person's decision is logged as ``ceo_decision``; the COO's is logged by the COO's own tool. An execution is logged whoever decided. Every open
@@ -173,7 +216,8 @@ async def _log_task_events(audit_id: int, agent_id: str, action: str, actor: str
         from app.governance import ceo_notifications, task_events
 
         if actor != operational_approval.ACTOR:
-            await task_events.record(audit_id, agent_id, "ceo_decision", decision=action, by=actor)
+            details = {"reason": reason} if reason else {}  # a rejection's reason is on the task event too, so the audit trail says why
+            await task_events.record(audit_id, agent_id, "ceo_decision", decision=action, by=actor, **details)
         if execution is not None:
             await task_events.record(audit_id, agent_id, "execution", status=execution.get("status"), pr_url=execution.get("pr_url"), error=execution.get("error"))
         await ceo_notifications.resolve_for_audit(audit_id, actor)
@@ -193,7 +237,8 @@ async def approve(
 @router.post("/api/authorization/{audit_id}/reject")
 async def reject(
     audit_id: int,
+    body: RejectBody | None = None,  # OPTIONAL: no body (every legacy caller) means no reason, and nothing else changes
     x_internal_council_key: str | None = Header(default=None),
     x_admin_id: str | None = Header(default=None),
 ):
-    return await _decide(audit_id, "reject", x_internal_council_key, x_admin_id)
+    return await _decide(audit_id, "reject", x_internal_council_key, x_admin_id, reason=body.reason if body else None)

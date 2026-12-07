@@ -158,6 +158,42 @@ async def read_authorization_request(audit_id: int) -> dict[str, Any] | None:
     return await db.run(_read_request_sync, audit_id)
 
 
+# ---------------------------------------------------------------- why a request was rejected (the rejection feedback loop)
+
+def _record_rejection_sync(audit_id: int, rejection: dict[str, Any]) -> bool:
+    """
+    Store WHY a request was rejected inside the same authorization request (``rejection``: {reason, by, at}), so the CTO can read it back. Only on a row
+    that is Rejected and carries a request; one additive jsonb_set, no migration (the column is JSONB and already carries ``execution`` and ``coo_decisions``).
+    """
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            'UPDATE "AgentAuditLog" SET "authorizationRequest" = jsonb_set("authorizationRequest", \'{rejection}\', CAST(%s AS jsonb)) '
+            'WHERE "id"=%s AND "humanAction"=CAST(%s AS "HumanAction") AND ' + _HAS_REQUEST + ' RETURNING "id"',
+            (db.json_param(rejection), audit_id, "Rejected"),
+        )
+        return bool(db.fetch_all(cur))
+
+
+async def record_rejection_reason(audit_id: int, reason: str, actor: str) -> bool:
+    """True if the reason was stored. RAISES on a database error (the caller decides whether that matters)."""
+    entry = {"reason": reason, "by": actor, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    return await db.run(_record_rejection_sync, audit_id, entry)
+
+
+def _read_rejection_sync(audit_id: int) -> dict[str, Any] | None:
+    """The columns that say whether and why one audit row was rejected, or None when there is no such row."""
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "id","humanAction","humanActionBy","authorizationRequest" FROM "AgentAuditLog" WHERE "id"=%s', (audit_id,))
+        rows = db.fetch_all(cur)
+    return rows[0] if rows else None
+
+
+async def read_rejection_row(audit_id: int) -> dict[str, Any] | None:
+    return await db.run(_read_rejection_sync, audit_id)
+
+
 def _claim_execution_sync(audit_id: int) -> bool:
     """
     Claim the right to execute, ONCE. One atomic UPDATE that only succeeds while the row is Approved and its request has an

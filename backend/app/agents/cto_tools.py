@@ -19,18 +19,30 @@ WHAT IT DOES NOT DO.
     and the summary may not exceed 500 words.
   * It gives the CTO no authority. It only records a proposal for a human; a person (or the COO under delegation) still decides.
 
-BOUNDED: one plan per answer, at most MAX_ATTEMPTS calls (a refused call can be corrected once or twice). Pure: no database, no network.
+BOUNDED: one plan per answer, at most MAX_ATTEMPTS calls (a refused call can be corrected once or twice). submit_plan_for_approval is pure: no database, no network.
+
+THE REJECTION FEEDBACK TOOL: get_rejection_feedback(audit_id) -> str (the CTO only; see FEEDBACK_SPEC). When a human (or the COO) rejects a plan, the reason is kept on the task's own
+row (authorizationRequest.rejection, written by api/authorization.py; the COO's reasoning is in authorizationRequest.coo_decisions). This tool READS it back, so the CTO learns why a plan
+was rejected instead of a person explaining it again. It only reads: one SELECT through the governance layer, no write, no network. It NEVER RAISES: a missing audit entry, a
+task that was not rejected, a rejection with no reason and a database that is down each return a plain sentence.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from app.agents import cto_authorization as ca
 from app.agents import execution_plan as plan_rules
+from app.governance import admin_store, db
+
+logger = logging.getLogger(__name__)
 
 TOOL_NAME = "submit_plan_for_approval"
+FEEDBACK_TOOL_NAME = "get_rejection_feedback"
+NO_REASON = "No rejection reason found for this audit_id."  # the sentence every "nothing to report" answer starts with
+MAX_REASON_CHARS = 1000  # how much of a stored reason is handed back
 MAX_WORDS = 500
 MAX_CHARS = 6000  # a hard backstop on the summary whatever its word count
 MAX_FILES = plan_rules.MAX_FILES
@@ -55,6 +67,19 @@ SPEC: dict[str, Any] = {
             "risk_level": {"type": "string", "enum": list(ca.RISK_LEVELS), "description": "Be honest; lean high when unsure. The system may raise it, never lower it."},
         },
         "required": ["plan_summary", "files_to_change", "risk_level"],
+    },
+}
+
+FEEDBACK_SPEC: dict[str, Any] = {
+    "name": FEEDBACK_TOOL_NAME,
+    "description": (
+        "Read WHY a previous plan or task was rejected. Call it with the audit_id (the request number, for example 42 from \"request #42\") of the rejected plan BEFORE you propose a new plan, "
+        "so you know exactly what to fix. It only reads: it changes nothing. It returns the rejection reason, or says plainly that none was recorded."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {"audit_id": {"type": "string", "description": "The audit entry number (the request number) of the rejected plan, for example \"42\"."}},
+        "required": ["audit_id"],
     },
 }
 
@@ -165,6 +190,58 @@ def submit(args: dict[str, Any], outcome: Any) -> Result:
                 f"authorization metadata in your answer, and do not say it is approved.{extra}"), True
     except Exception as exc:  # a tool must never take the app down
         return f"ERROR: the plan could not be submitted ({type(exc).__name__}). Describe the plan in your answer.", False
+
+def _audit_number(raw: Any) -> int | None:
+    """The audit entry number from what the model sent ("42", " #42 ", 42), or None when it is not a plain positive whole number."""
+    if isinstance(raw, bool):
+        return None
+    text = str(raw).strip().lstrip("#").strip() if isinstance(raw, (str, int)) else ""
+    return int(text) if text.isdigit() and 0 < int(text) < 2**31 else None
+
+
+def rejection_reason_text(row: dict[str, Any] | None, audit_id: Any) -> str:
+    """
+    The sentence for one audit row. Pure, so it is tested without a database. The reason comes from authorizationRequest.rejection (a person's reason, stored by the reject
+    endpoint), else from the COO's last rejecting decision (authorizationRequest.coo_decisions: its reasoning is on the record). Anything else is NO_REASON plus WHY there is none.
+    """
+    if not row:
+        return f"{NO_REASON} There is no audit entry #{audit_id}."
+    human = str(row.get("humanAction") or "")
+    if human != "Rejected":
+        return f"{NO_REASON} Audit entry #{audit_id} is {human or 'not decided'}, not Rejected."
+    request = admin_store.parse_json(row.get("authorizationRequest"))
+    request = request if isinstance(request, dict) else {}
+    stored = request.get("rejection")
+    reason, by = (stored.get("reason"), stored.get("by")) if isinstance(stored, dict) else (None, None)
+    if not (isinstance(reason, str) and reason.strip()):
+        history = request.get("coo_decisions") if isinstance(request.get("coo_decisions"), list) else []
+        for entry in reversed(history):  # the COO's LAST rejecting decision
+            if isinstance(entry, dict) and entry.get("outcome") == "rejected" and isinstance(entry.get("reasoning"), str) and entry["reasoning"].strip():
+                reason, by = entry["reasoning"], entry.get("by")
+                break
+    if not (isinstance(reason, str) and reason.strip()):
+        return f"{NO_REASON} Audit entry #{audit_id} was rejected without a reason."
+    by = by if isinstance(by, str) and by.strip() else row.get("humanActionBy")
+    suffix = f" (rejected by {by})" if isinstance(by, str) and by.strip() else ""
+    return f"Rejection reason for audit {audit_id}: {' '.join(reason.split())[:MAX_REASON_CHARS]}{suffix}"
+
+
+async def get_rejection_feedback(audit_id: str) -> str:
+    """
+    The CTO's get_rejection_feedback tool: why was audit entry ``audit_id`` rejected? Returns "Rejection reason for audit {audit_id}: {reason}" or a plain sentence starting
+    "No rejection reason found for this audit_id." that says why (no such entry, not rejected, no reason given, no database). NEVER RAISES. Read only.
+    """
+    try:
+        number = _audit_number(audit_id)
+        if number is None:
+            return f"{NO_REASON} audit_id must be the audit entry number, for example \"42\" (got {str(audit_id)[:40]!r})."
+        if not db.is_configured():
+            return f"{NO_REASON} The governance database is not configured, so rejection reasons cannot be read."
+        return rejection_reason_text(await admin_store.read_rejection_row(number), number)
+    except Exception as exc:  # a tool must never take the app down
+        logger.error("cto_tools: could not read the rejection feedback (%s)", type(exc).__name__)
+        return f"{NO_REASON} The rejection reason could not be read ({type(exc).__name__}). Ask the CEO why it was rejected."
+
 
 def staged_plan_note(audit_id: int | None) -> str:
     """The line CODE adds under a plan submitted with submit_plan_for_approval: its number, and the truth that it is waiting, not approved."""
