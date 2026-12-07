@@ -121,13 +121,16 @@ class TheOldNoToolsWordingWasCorrectedNotLeftContradictingTests(unittest.TestCas
         # Raised from 16000 to 16500 for the short knowledge-intake line (about 60 tokens; see test_executive_parity). A ceiling, not a target.
         self.assertLess(len(SYSTEM) // 4, 16500)
 
-    def test_the_prompt_keeps_at_least_800_tokens_of_headroom_for_epistemic_memory_and_future_features(self):
+    def test_the_prompt_keeps_at_least_400_tokens_of_headroom_for_epistemic_memory_and_future_features(self):
         # chore/trim-cto-prompt-v2 cut the prompt to about 15,200 estimated tokens (from 16,285 after the RESPONSE FORMAT block) to leave room for Tier 3 epistemic
         # memory. This guard stops it creeping back: a new instruction has to fit in the space left, or something redundant has to be cut first. Estimated at
         # 4 characters a token (the real input is roughly twice that once history, memory notes and tool schemas are added: see PROJECT_CONTEXT.md).
         # 15200 -> 15300 for the cto_rules.md directive (about 59 tokens; see tests/test_cto_constraints.py). The prompt was 5 tokens under the old figure, so any
         # honest line needed this. I did not try to trim other text to make room. The hard ceiling above (16500) is unchanged. Still a ceiling, not a target.
-        self.assertLessEqual(len(SYSTEM) // 4, 15300, "the CTO prompt has less than 700 tokens of headroom under the 16,000 target: trim before you add")
+        # 15300 -> 15600 when the directive was replaced by the six critical rules themselves (CTO_CRITICAL_RULES, 241 words, about 385 tokens; the directive was 59), so the
+        # CTO no longer spends a tool round and a file read on cto_rules.md. Net +326 estimated tokens (the prompt is now about 15,580). That uses up most of the headroom this
+        # guard protects: the next addition must trim something first. The hard ceiling above (16500) is unchanged.
+        self.assertLessEqual(len(SYSTEM) // 4, 15600, "the CTO prompt has less than 400 tokens of headroom under the 16,000 target: trim before you add")
 
 class TheConcisenessRuleIsThereTests(unittest.TestCase):
     """Long feature designs ran past the serverless time limit, so the CTO must open with a short outline (CRITICAL RESPONSE RULE)."""
@@ -135,8 +138,8 @@ class TheConcisenessRuleIsThereTests(unittest.TestCase):
     RULE = "CRITICAL RESPONSE RULE: When asked to design, plan, or build a feature, you MUST provide a high-level, concise summary first (under 200 words)."
 
     def test_the_rule_is_at_the_top_of_the_ctos_own_prompt_with_its_exact_wording(self):
-        # The cto_rules.md directive (feat/cto-constraints) now opens CTO_SYSTEM_PROMPT; this rule follows it directly, so it is still the first RULE after it.
-        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(cto_prompt.CTO_RULES_DIRECTIVE + "\n\n" + self.RULE))
+        # The critical rules inlined from cto_rules.md (CTO_CRITICAL_RULES) now open CTO_SYSTEM_PROMPT; this rule follows them directly, so it is still the first RULE after them.
+        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(cto_prompt.CTO_CRITICAL_RULES + "\n\n" + self.RULE))
         for needle in ("Do NOT output full code blocks, exhaustive file structures, or complete implementations",
                        "'show me the code' or 'generate the files'",
                        "only outline the approach, required files, and next steps",
