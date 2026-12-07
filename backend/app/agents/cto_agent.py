@@ -251,6 +251,9 @@ class ToolOutcome:
     # is SHARED with the memory counters the tool loop passes to the controller (see _create_with_reader), so the answer's text can be scanned against it afterwards.
     memory_handles: dict = field(default_factory=dict)
     cited_handles: set = field(default_factory=set)
+    # TELEMETRY ONLY (read by _execution_meta, never by the loop's own decisions): how many tool rounds this answer really used, and whether the round cap cut it off.
+    tool_rounds: int = 0
+    hit_round_cap: bool = False
 
 
 async def _create_with_reader(client, *, model: str, system: str, messages: list[dict]):
@@ -328,12 +331,14 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
         if not results:
             return response, outcome
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
+        outcome.tool_rounds = round_no  # telemetry: this round's tools have run (the same number as the tool-round-N label below)
         response = await _logged_create(client, call=f"tool-round-{round_no}", messages=convo, **common)
     if response.stop_reason == "tool_use":
         # Still asking after the last round: one more call with tools switched off so the model must write its answer.
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."}
                    for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
+        outcome.hit_round_cap = True  # telemetry: the model was still asking for tools when the cap was reached
         response = await _logged_create(client, call="final-tools-off", messages=convo, tool_choice={"type": "none"}, **common)
     return response, outcome
 
@@ -484,6 +489,39 @@ class CTOResult:
     # Phase 6.5: the short conversational answer (vetted in code, None if absent or unusable) and the model that wrote it.
     chat_reply: str | None = None
     model: str | None = None
+
+
+MAX_META_FINDINGS = 10  # findings kept in the telemetry (the full list is still returned to the caller and logged)
+MAX_META_FINDING_CHARS = 300
+
+
+def _execution_meta(*, started: float, response, outcome: "ToolOutcome", routine: bool, findings: list[str]) -> dict | None:
+    """
+    The TELEMETRY stored in AgentAuditLog.executionMeta with the answer, so the effect of the round caps and the format retry can be measured from the database
+    instead of Render's logs. Every value is a plain JSON type and has a safe default (0, False, None or an empty list). Only the facts of THIS run: no query, no
+    answer text, no key. NEVER RAISES: if anything goes wrong it returns None and the answer is recorded without telemetry, exactly as before.
+
+      tool_rounds        tool rounds really used (0 when the model answered at once, or on the no-tools review path)
+      max_tool_rounds    the cap that applied to this task (3 for a routine edit, 6 otherwise: tool_round_limit)
+      hit_round_cap      true when the model was still asking for tools at the cap and was made to answer with tools off
+      duration_seconds   seconds from the start of get_cto_result to just before the audit write (it excludes the write and any COO review that follows)
+      stop_reason        the stop reason of the response that was USED (after a format retry, the retry's): end_turn, max_tokens, tool_use ... or None
+      format_findings    what the format checks, the plan rules and the parser found (a format retry shows here as "format enforcement: ... retried once ...")
+      is_routine_task    the verdict of is_routine_edit_task for the user's message
+    """
+    try:
+        return {
+            "tool_rounds": int(outcome.tool_rounds or 0),
+            "max_tool_rounds": tool_round_limit(routine),
+            "hit_round_cap": bool(outcome.hit_round_cap),
+            "duration_seconds": round(max(0.0, time.perf_counter() - started), 2),
+            "stop_reason": getattr(response, "stop_reason", None),
+            "format_findings": [str(f)[:MAX_META_FINDING_CHARS] for f in list(findings or [])[:MAX_META_FINDINGS]],
+            "is_routine_task": bool(routine),
+        }
+    except Exception as exc:  # telemetry must never cost an answer its audit row
+        logger.warning("CTO telemetry could not be built (%s); the answer is recorded without it", type(exc).__name__)
+        return None
 
 
 def _source_labels(sources: list) -> list[str]:
@@ -689,6 +727,8 @@ async def get_cto_result(
             # The full validated request (status already forced to pending_human_approval), stored in
             # AgentAuditLog.authorizationRequest. None when no change was requested.
             authorization_request=authorization_request,
+            # Telemetry (tool rounds, duration, stop reason, format findings, routine or not), stored in AgentAuditLog.executionMeta.
+            execution_meta=_execution_meta(started=started, response=response, outcome=outcome, routine=is_routine_edit_task(_task_text(messages)), findings=format_findings),
         )
     # COO-LED APPROVAL (ships OFF: COO_AUTO_APPROVAL). A small task code classifies as "Safe to Implement" goes to the COO for review and,
     # if the COO says yes to integrity, safe and fully reported, is approved under the CEO's delegation. Anything else waits for the CEO.

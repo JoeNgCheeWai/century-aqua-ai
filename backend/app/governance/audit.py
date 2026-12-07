@@ -43,6 +43,7 @@ def _record_sync(
     scenarios: dict[str, Any] | None,
     pre_consultation_requests: dict[str, Any] | None,
     authorization_request: dict[str, Any] | None = None,
+    execution_meta: dict[str, Any] | None = None,
 ) -> int:
     """One transaction: insert the audit row, update the agent's rolling buffer and violation count."""
     violation = 1 if score.needs_review else 0
@@ -74,6 +75,12 @@ def _record_sync(
         columns += ',"authorizationRequest"'
         placeholders += ",CAST(%s AS jsonb)"
         values.append(db.json_param(authorization_request))
+    # The executionMeta column is named in the INSERT ONLY when the caller sends telemetry (today: the CTO), for the same deploy-order reason as above.
+    # record_response retries without it if the column does not exist yet, so telemetry can never cost an answer its audit row.
+    if execution_meta is not None:
+        columns += ',"executionMeta"'
+        placeholders += ",CAST(%s AS jsonb)"
+        values.append(db.json_param(execution_meta))
     columns += ',"humanAction","timestamp"'
     placeholders += ',CAST(%s AS "HumanAction"),%s'
     values += ["Pending", db.naive_utc(now)]
@@ -99,6 +106,12 @@ def _record_sync(
         return int(audit_id)
 
 
+def _undefined_column(exc: BaseException) -> bool:
+    """Postgres 42703: a column the INSERT names does not exist (its migration has not been applied to this database yet)."""
+    first = exc.args[0] if exc.args else None
+    return isinstance(first, dict) and first.get("C") == "42703"
+
+
 async def record_response(
     agent_id: str,
     user_id: str,
@@ -111,6 +124,7 @@ async def record_response(
     scenarios: dict[str, Any] | None = None,
     pre_consultation_requests: dict[str, Any] | None = None,
     authorization_request: dict[str, Any] | None = None,
+    execution_meta: dict[str, Any] | None = None,
 ) -> tuple[int | None, Score]:
     """
     Score and record one response. Returns (audit_id or None, score).
@@ -124,6 +138,10 @@ async def record_response(
     ``authorization_request`` is the CTO's Authorization Workflow object (Phase 3), stored whole in
     AgentAuditLog.authorizationRequest so a human-approval view can read it. It is None for every
     answer that proposes no change, which stores SQL NULL (the column is then not even named in the INSERT).
+
+    ``execution_meta`` is optional telemetry about how the answer was produced (the CTO sends tool rounds, duration, stop reason and format findings), stored
+    in AgentAuditLog.executionMeta. None (every other caller) stores SQL NULL and does not name the column. If the column does not exist yet, the row is
+    recorded again without it, so the answer is never left unrecorded because of its telemetry.
     """
     score = score or score_response(response)
     when = now or datetime.now(timezone.utc)
@@ -131,8 +149,7 @@ async def record_response(
         logger.warning("audit: governance database not configured; response for %s not recorded", agent_id)
         return None, score
     try:
-        audit_id = await db.run(
-            _record_sync,
+        row = (
             agent_id,
             user_id or "unknown",
             query,
@@ -145,6 +162,14 @@ async def record_response(
             pre_consultation_requests,
             authorization_request,
         )
+        try:
+            audit_id = await db.run(_record_sync, *row, execution_meta)
+        except Exception as exc:
+            if execution_meta is None or not _undefined_column(exc):
+                raise
+            logger.warning("audit: AgentAuditLog.executionMeta does not exist yet (apply the add_execution_meta_and_agent_kill_state migration); "
+                           "recorded the %s response without its telemetry", agent_id)
+            audit_id = await db.run(_record_sync, *row, None)
         if score.needs_review:
             logger.warning("audit: %s response scored %s (< %s): %s", agent_id, score.score, REVIEW_THRESHOLD, "; ".join(score.findings))
         if authorization_request is not None:
