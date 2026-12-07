@@ -47,13 +47,16 @@ INLINED_RULES = (
     "ALWAYS read the target file(s) first to verify exact function signatures, imports, and existing patterns before proposing edits. Never guess API signatures.",
     "NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.",
     "NEVER call `search_memory` unless the user explicitly asks for historical context or past architectural decisions.",
-    "The system enforces a hard cap of 6 tool rounds. Aim to solve tasks within 3-5 rounds. If you cannot solve it within 6 rounds, stop and summarize the blocker for the human.",
+    "The system enforces a hard cap of 6 tool rounds",  # the file's wording; the prompt adds the routine-edit clause right after it (ROUND_CAP_SENTENCE)
+    "Aim to solve tasks within 3-5 rounds. If you cannot solve it within 6 rounds, stop and summarize the blocker for the human.",
     "Your hard output limit is 4000 tokens. If your response is approaching this limit, STOP generating code, summarize the remaining work, and ask the user to continue.",
     "Never output truncated JSON or incomplete code blocks.",
     "DO NOT: Execute raw SQL queries directly. Use the governance layer's database functions (`app.governance.db`).",
     "Respect the constitutional kill switch. If an endpoint or tool is marked as killed, refuse to implement or call it.",
     "If you are unsure about a specific database function or Anthropic SDK parameter, state your uncertainty and request to read the source code. Do not hallucinate function names.",
 )
+# The ONE sentence that is deliberately not the file's: the prompt says the cap is dynamic. cto_rules.md still says "hard cap of 6 tool rounds" (6 is the ceiling for every other task).
+ROUND_CAP_SENTENCE = "The system enforces a hard cap of 6 tool rounds (or 3 rounds for routine edits)."
 NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")
 MARKETING = "Write a marketing email about our new RAS system"
 EDIT = "Edit this API endpoint: add a length limit to POST /api/cso in backend/app/api/cso.py"
@@ -172,6 +175,12 @@ class TheInlinedRulesTests(unittest.TestCase):
             self.assertNotIn("cto_rules", text)
             self.assertNotIn(OLD_DIRECTIVE, text)
             self.assertNotIn("MUST read and strictly adhere", text)
+
+    def test_the_round_cap_sentence_says_the_cap_is_dynamic_and_its_numbers_are_the_real_ones(self):
+        self.assertEqual(cto_prompt.CTO_CRITICAL_RULES.count(ROUND_CAP_SENTENCE), 1)
+        self.assertEqual(cto_agent.BASE_SYSTEM_PROMPT.count(ROUND_CAP_SENTENCE), 1)
+        self.assertIn("hard cap of %d tool rounds (or %d rounds for routine edits)" % (cto_agent.MAX_TOOL_ROUNDS, cto_agent.ROUTINE_MAX_TOOL_ROUNDS), ROUND_CAP_SENTENCE)
+        self.assertIn("hard cap of 6 tool rounds", RULES_TEXT)  # the reference file is untouched: it still states the ceiling
 
     def test_the_numbers_in_the_inlined_rules_are_the_real_limits_in_code(self):
         self.assertIn("hard cap of %d tool rounds" % cto_agent.MAX_TOOL_ROUNDS, cto_prompt.CTO_CRITICAL_RULES)
@@ -456,6 +465,62 @@ class TheCtoCannotSaveMemoryForARoutineEditTests(CtoCase):
         self.assertIn(INLINED_RULES[3], cto_prompt.CTO_CRITICAL_RULES)  # the inlined memory rule is the file's own sentence
         self.assertIn("NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.", RULES_TEXT)
         self.assertNotIn("ROUTINE_EDIT_SAVE_REFUSED", cto_agent.BASE_SYSTEM_PROMPT)  # the guard is code, not prompt text
+
+
+class TheRoundCapDependsOnWhetherTheTaskIsRoutineTests(CtoCase):
+    """A routine edit (is_routine_edit_task) gets ROUTINE_MAX_TOOL_ROUNDS rounds; every other task keeps MAX_TOOL_ROUNDS. Same scripted model, same endless tool requests; only the task differs."""
+
+    COMPLEX_TASK = "Design a retry policy for the fetch queue"
+
+    def endless(self, task):
+        replies = [tool_reply("README.md") for _ in range(cto_agent.MAX_TOOL_ROUNDS + 3)] + [text_reply(plain_answer())]
+        return self.ask(task, replies)
+
+    def test_the_limit_function_branches_on_the_verdict_and_never_exceeds_the_ceiling(self):
+        self.assertEqual((cto_agent.ROUTINE_MAX_TOOL_ROUNDS, cto_agent.MAX_TOOL_ROUNDS), (3, 6))
+        self.assertEqual(cto_agent.tool_round_limit(True), 3)
+        self.assertEqual(cto_agent.tool_round_limit(False), 6)
+        with mock.patch.object(cto_agent, "ROUTINE_MAX_TOOL_ROUNDS", 99):
+            self.assertEqual(cto_agent.tool_round_limit(True), cto_agent.MAX_TOOL_ROUNDS)  # a routine edit can never get MORE than the ceiling
+
+    def test_it_consumes_the_existing_routine_check_and_does_not_change_it(self):
+        self.assertTrue(cto_agent.is_routine_edit_task(COMMENT_TASK))
+        self.assertFalse(cto_agent.is_routine_edit_task(self.COMPLEX_TASK))
+        self.assertFalse(cto_agent.is_routine_edit_task(COMMENT_TASK + ", and remember that we always explain resets"))  # asking for memory is not routine
+        self.assertEqual(cto_agent.tool_round_limit(cto_agent.is_routine_edit_task(COMMENT_TASK)), 3)
+        self.assertEqual(cto_agent.tool_round_limit(cto_agent.is_routine_edit_task(self.COMPLEX_TASK)), 6)
+
+    def test_a_routine_edit_that_keeps_asking_for_tools_is_cut_off_after_three_rounds(self):
+        _, client = self.endless(COMMENT_TASK)
+        self.assertEqual(len(client.calls), cto_agent.ROUTINE_MAX_TOOL_ROUNDS + 2)  # the first call, 3 tool rounds, then the final call with tools off
+        self.assertEqual(client.calls[-1]["tool_choice"], {"type": "none"})
+        self.assertEqual(len(client.calls), 5)
+
+    def test_any_other_task_keeps_the_full_six_rounds(self):
+        _, client = self.endless(self.COMPLEX_TASK)
+        self.assertEqual(len(client.calls), cto_agent.MAX_TOOL_ROUNDS + 2)  # the first call, 6 tool rounds, then the final call with tools off
+        self.assertEqual(client.calls[-1]["tool_choice"], {"type": "none"})
+        self.assertEqual(len(client.calls), 8)
+
+    def test_the_round_labels_in_the_log_show_where_each_loop_stopped(self):
+        for task, last_round in ((COMMENT_TASK, 3), (self.COMPLEX_TASK, 6)):
+            with self.subTest(task=task):
+                out = io.StringIO()
+                replies = [tool_reply("README.md") for _ in range(cto_agent.MAX_TOOL_ROUNDS + 3)] + [text_reply(plain_answer())]
+                env = {k: v for k, v in os.environ.items() if k not in NO_DB}
+                with mock.patch.object(cto_agent, "_client", ScriptedClient(replies)), mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                    run(cto_agent.get_cto_result(task, use_rag=False, audit=False))
+                text = out.getvalue()
+                self.assertIn("call=tool-round-%d" % last_round, text)
+                self.assertNotIn("call=tool-round-%d" % (last_round + 1), text)
+                self.assertIn("call=final-tools-off", text)
+
+    def test_a_routine_edit_that_finishes_in_one_round_is_not_affected(self):
+        _, client = self.ask(COMMENT_TASK, [tool_reply("README.md"), text_reply(plain_answer())])
+        self.assertEqual(len(client.calls), 2)  # one tool round, then the answer: the lower cap changes nothing for a task that behaves
+
+    def test_the_file_read_cap_is_unchanged_for_both_kinds_of_task(self):
+        self.assertEqual(cto_agent.MAX_FILE_READS, 6)
 
 
 # ================================================================================================ THE STRAY MEMORY: the clean-up script (backend/scripts/cleanup_stray_cto_memory.py)

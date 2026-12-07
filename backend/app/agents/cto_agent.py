@@ -176,6 +176,7 @@ async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
 
 MAX_FILE_READS = 6  # a hard cap on file reads in ONE answer (each is a network call and fills the model's context)
 MAX_TOOL_ROUNDS = 6  # a hard stop on the model-calls-tool loop, whatever the model asks for
+ROUTINE_MAX_TOOL_ROUNDS = 3  # the lower stop for a routine edit (is_routine_edit_task): one read and the answer need no more, so a runaway loop is cut sooner
 
 # HARD GUARD AGAINST MEMORY SAVES FOR ROUTINE EDITS. cto_rules.md and the prompt tell the CTO never to call save_memory for a routine edit, but a live run saved one for a
 # comment edit: a prompt is an instruction, not a gate, and in shadow mode (the production default) the memory controller only LOGS a save it would refuse. So the loop
@@ -193,6 +194,11 @@ def is_routine_edit_task(task) -> bool:
     """True when the user's message is a routine edit and does not ask for anything to be remembered."""
     text = task if isinstance(task, str) else ""
     return bool(_ROUTINE_EDIT_TASK.search(text)) and not _MEMORY_ASKED_FOR.search(text)
+
+
+def tool_round_limit(routine: bool) -> int:
+    """The most tool rounds ONE answer may use: ROUTINE_MAX_TOOL_ROUNDS for a routine edit, else MAX_TOOL_ROUNDS. It only consumes the verdict of is_routine_edit_task; it never lifts the cap above MAX_TOOL_ROUNDS."""
+    return min(ROUTINE_MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS) if routine else MAX_TOOL_ROUNDS
 
 
 def _task_text(messages: list[dict]) -> str:
@@ -253,7 +259,8 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     a ToolOutcome: the files read in full, their text, and the diagnostic report if one ran).
 
     Both tools only READ (the diagnostic also probes the model, within a hourly limit), so no authorization is needed. The loop is bounded:
-    at most MAX_FILE_READS reads and one diagnostic (a further request gets an error result), at most MAX_TOOL_ROUNDS rounds, and a last
+    at most MAX_FILE_READS reads and one diagnostic (a further request gets an error result), at most MAX_TOOL_ROUNDS rounds (ROUTINE_MAX_TOOL_ROUNDS
+    for a routine edit, see tool_round_limit), and a last
     call with tool use switched off if the model is still asking. Both tools block (HTTP or database), so they run in a worker thread or
     the event loop. Only the branch ``main`` is read, whatever the model asks for: a change is made from main, so main is what must have
     been read. A file that was cut off (too long) is NOT counted as read: it cannot be rewritten whole.
@@ -265,6 +272,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     log_tools_available(common["tools"])
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
+    max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
     convo = list(messages)
     outcome = ToolOutcome()
     memory_counts.memory_handles = outcome.memory_handles  # one dict: what the controller issues while the loop runs is what the answer is scanned against
@@ -272,7 +280,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     made = 0
     diagnosed = 0
     response = await _logged_create(client, call="initial", messages=convo, **common)
-    for round_no in range(1, MAX_TOOL_ROUNDS + 1):
+    for round_no in range(1, max_rounds + 1):
         if response.stop_reason != "tool_use":
             return response, outcome
         results = []
