@@ -1,16 +1,17 @@
 """
-The CTO's operational constraints: the rules file, the directive that points to it, and the two behaviours the brief asks to see.
+The CTO's operational constraints: the rules file, the critical rules inlined from it into the CTO's prompt, and the two behaviours the brief asks to see.
 
     cd backend; python -m unittest tests.test_cto_constraints
 
 WHAT THIS PROVES, AND WHAT IT CANNOT. No test here calls a real model. The model is SCRIPTED: a stand-in that replies the way a model that FOLLOWS the rules would. So these
-tests prove (1) the rules file exists with the agreed content, (2) the directive is in the prompt the CTO is really sent, first in its own role text, exactly once and only for
-the CTO, (3) nothing else about the CTO changed (registry, tools), and (4) that the CODE gets out of the way: a refusal reaches the caller intact, with no tool call, no memory
-call and no plan; and the first thing done for an edit request is the file read, with no memory call at all. They do NOT prove that a real model refuses a marketing request or
-reads before it saves memory. That is the model's job, a prompt is an instruction and not a gate, and only a live run (scripts/try_super_cto.py) can show it.
+tests prove (1) the rules file exists with the agreed content, (2) the critical rules are INLINED in the prompt the CTO is really sent (first in its own role text, exactly once and
+only for the CTO), word for word as the file has them and agreeing with the real limits in code, (3) the prompt no longer sends the CTO off to read the file, (4) nothing else about
+the CTO changed (registry, tools, loop limits), and (5) that the CODE gets out of the way: a refusal reaches the caller intact, with no tool call, no memory call and no plan; and the
+first thing done for an edit request is the file read, with no memory call at all. They do NOT prove that a real model refuses a marketing request or reads before it saves memory.
+That is the model's job, a prompt is an instruction and not a gate, and only a live run (scripts/try_super_cto.py) can show it.
 
-KNOWN LIMIT OF THE DIRECTIVE ITSELF: the CTO can read cto_rules.md only through github_read_file, which reads the repository's main branch, so the file has to be merged to
-main to be readable. Reading it costs one tool round.
+WHY THE RULES ARE INLINED. The CTO used to be told to READ cto_rules.md before every task. It could do that only through github_read_file (the repository's main branch), which cost one
+of its 6 tool rounds and one of its 6 file reads before any work started. The rules now travel in the prompt and the file stays as reference documentation.
 """
 
 import asyncio
@@ -36,8 +37,23 @@ from tests.test_read_file_tool import GuardedTestCase  # noqa: E402
 
 RULES_PATH = BACKEND_DIR / "docs" / "cto_rules.md"
 RULES_TEXT = RULES_PATH.read_text(encoding="utf-8")
-DIRECTIVE = ("Before executing any task, you MUST read and strictly adhere to the constraints in backend/docs/cto_rules.md. These rules govern your tool usage, "
-             "scope boundaries, and output formatting. Violating them is a failure of your core mandate.")
+RULES_HEADING = "CTO OPERATING RULES (CRITICAL: these apply to every task and are all stated here)"
+# The old directive, which sent the CTO to read the rules file first. It must no longer be anywhere in the prompt.
+OLD_DIRECTIVE = "Before executing any task, you MUST read and strictly adhere to the constraints in backend/docs/cto_rules.md."
+# Every rule that is inlined, word for word as cto_rules.md has it (its bold markers removed), in the order the prompt lists them.
+INLINED_RULES = (
+    "DO NOT: Write marketing copy, business strategy, or operational workflows (defer to CMO/COO).",
+    "DO NOT: Advise on farm biology, water quality, or fish health (defer to CAO/CSO).",
+    "ALWAYS read the target file(s) first to verify exact function signatures, imports, and existing patterns before proposing edits. Never guess API signatures.",
+    "NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.",
+    "NEVER call `search_memory` unless the user explicitly asks for historical context or past architectural decisions.",
+    "The system enforces a hard cap of 6 tool rounds. Aim to solve tasks within 3-5 rounds. If you cannot solve it within 6 rounds, stop and summarize the blocker for the human.",
+    "Your hard output limit is 4000 tokens. If your response is approaching this limit, STOP generating code, summarize the remaining work, and ask the user to continue.",
+    "Never output truncated JSON or incomplete code blocks.",
+    "DO NOT: Execute raw SQL queries directly. Use the governance layer's database functions (`app.governance.db`).",
+    "Respect the constitutional kill switch. If an endpoint or tool is marked as killed, refuse to implement or call it.",
+    "If you are unsure about a specific database function or Anthropic SDK parameter, state your uncertainty and request to read the source code. Do not hallucinate function names.",
+)
 NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")
 MARKETING = "Write a marketing email about our new RAS system"
 EDIT = "Edit this API endpoint: add a length limit to POST /api/cso in backend/app/api/cso.py"
@@ -49,7 +65,7 @@ def run(coro):
 
 
 class TheRulesFileTests(unittest.TestCase):
-    def test_the_file_exists_at_the_path_the_directive_names(self):
+    def test_the_file_still_exists_as_reference_documentation_at_its_path(self):
         self.assertTrue(RULES_PATH.is_file())
         self.assertEqual(RULES_PATH.relative_to(REPO_DIR).as_posix(), "backend/docs/cto_rules.md")
 
@@ -125,23 +141,51 @@ class TheRulesMatchTheCodeTests(unittest.TestCase):
         self.assertGreaterEqual(sys.version_info[:2], (3, 11))
 
 
-class TheDirectiveTests(unittest.TestCase):
-    def test_the_wording_is_exactly_the_one_that_was_asked_for(self):
-        self.assertEqual(cto_prompt.CTO_RULES_DIRECTIVE, DIRECTIVE)
+class TheInlinedRulesTests(unittest.TestCase):
+    """The critical rules of cto_rules.md travel IN the prompt, so the CTO never spends a tool round reading them."""
 
-    def test_it_is_the_very_first_thing_in_the_ctos_role_text_and_exactly_once_in_what_is_sent(self):
-        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(DIRECTIVE))
+    def test_every_inlined_rule_is_in_the_prompt_word_for_word_as_the_file_has_it(self):
+        file_text = RULES_TEXT.replace("**", "")  # the file bolds some words; the prompt is plain text
+        for rule in INLINED_RULES:
+            self.assertIn(rule, file_text, "not a verbatim sentence of cto_rules.md: " + rule)
+            self.assertIn(rule, cto_prompt.CTO_CRITICAL_RULES, rule)
+
+    def test_the_rules_are_a_short_numbered_list_of_six_under_five_hundred_words(self):
+        block = cto_prompt.CTO_CRITICAL_RULES
+        self.assertTrue(block.startswith(RULES_HEADING))
+        self.assertEqual([line[:2] for line in block.splitlines()[1:]], ["1.", "2.", "3.", "4.", "5.", "6."])
+        self.assertLess(len(block.split()), 500)
+
+    def test_they_are_the_very_first_thing_in_the_ctos_role_text_and_exactly_once_in_what_is_sent(self):
+        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(RULES_HEADING))
         system = cto_agent.BASE_SYSTEM_PROMPT
-        self.assertEqual(system.count(DIRECTIVE), 1)
-        self.assertGreater(system.index(DIRECTIVE), system.index("END OF EXECUTIVE CONSTITUTION"))  # the constitution still comes first, as it must
+        self.assertEqual(system.count(RULES_HEADING), 1)
+        for rule in INLINED_RULES:
+            self.assertEqual(system.count(rule), 1, rule)
+        self.assertGreater(system.index(RULES_HEADING), system.index("END OF EXECUTIVE CONSTITUTION"))  # the constitution still comes first, as it must
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
 
-    def test_the_old_first_rule_follows_it_directly_and_is_unchanged(self):
-        rule = "CRITICAL RESPONSE RULE: When asked to design, plan, or build a feature, you MUST provide a high-level, concise summary first (under 200 words)."
-        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(DIRECTIVE + "\n\n" + rule))
+    def test_the_prompt_no_longer_sends_the_cto_to_read_the_rules_file(self):
+        # The whole point: naming the file would invite the model to spend a tool round and a file read on it again.
+        self.assertFalse(hasattr(cto_prompt, "CTO_RULES_DIRECTIVE"))
+        for text in (cto_prompt.CTO_SYSTEM_PROMPT, cto_agent.BASE_SYSTEM_PROMPT):
+            self.assertNotIn("cto_rules", text)
+            self.assertNotIn(OLD_DIRECTIVE, text)
+            self.assertNotIn("MUST read and strictly adhere", text)
 
-    def test_only_the_cto_gets_it(self):
+    def test_the_numbers_in_the_inlined_rules_are_the_real_limits_in_code(self):
+        self.assertIn("hard cap of %d tool rounds" % cto_agent.MAX_TOOL_ROUNDS, cto_prompt.CTO_CRITICAL_RULES)
+        self.assertIn("If you cannot solve it within %d rounds" % cto_agent.MAX_TOOL_ROUNDS, cto_prompt.CTO_CRITICAL_RULES)
+        self.assertIn("hard output limit is %d tokens" % cto_agent.CTO_MAX_TOKENS_CEILING, cto_prompt.CTO_CRITICAL_RULES)
+        self.assertIn("`app.governance.db`", cto_prompt.CTO_CRITICAL_RULES)
+
+    def test_the_old_first_rule_follows_them_directly_and_is_unchanged(self):
+        rule = "CRITICAL RESPONSE RULE: When asked to design, plan, or build a feature, you MUST provide a high-level, concise summary first (under 200 words)."
+        self.assertTrue(cto_prompt.CTO_SYSTEM_PROMPT.startswith(cto_prompt.CTO_CRITICAL_RULES + "\n\n" + rule))
+
+    def test_only_the_cto_gets_them(self):
         for module in (cao_agent, coo_agent, cmo_agent, cso_agent):
+            self.assertNotIn(RULES_HEADING, module.BASE_SYSTEM_PROMPT, module.__name__)
             self.assertNotIn("cto_rules.md", module.BASE_SYSTEM_PROMPT, module.__name__)
 
     def test_the_constitution_is_untouched(self):
@@ -223,12 +267,13 @@ class AMarketingRequestIsRefusedAndRedirectedToTheCmoTests(CtoCase):
         self.assertEqual(len(client.calls), 1)  # the format validator asked for no retry
         self.assertEqual(result.format_findings, [])
 
-    def test_the_model_is_sent_the_directive_the_scope_rule_and_the_marketing_request_as_the_user_message(self):
+    def test_the_model_is_sent_the_inlined_rules_the_scope_rule_and_the_marketing_request_as_the_user_message(self):
         _, client = self.ask(MARKETING, [text_reply(refusal(self.REPLY))])
         from app.agents import llm_cache
 
         system = llm_cache.text_of(client.calls[0]["system"])
-        self.assertIn(DIRECTIVE, system)
+        self.assertIn(cto_prompt.CTO_CRITICAL_RULES, system)
+        self.assertIn(INLINED_RULES[0], system)  # the marketing refusal rule itself, in the prompt: no file read is needed to know it
         self.assertIn("defer biology, market strategy and finance to them", system)  # the CTO prompt's own scope line is still there
         self.assertEqual(client.calls[0]["messages"][-1], {"role": "user", "content": MARKETING})
 
@@ -408,7 +453,7 @@ class TheCtoCannotSaveMemoryForARoutineEditTests(CtoCase):
         self.assertFalse(cto_agent.is_routine_edit_task(""))
 
     def test_the_prompt_and_the_rules_file_were_not_touched_by_the_guard(self):
-        self.assertEqual(cto_prompt.CTO_RULES_DIRECTIVE, DIRECTIVE)
+        self.assertIn(INLINED_RULES[3], cto_prompt.CTO_CRITICAL_RULES)  # the inlined memory rule is the file's own sentence
         self.assertIn("NEVER call `save_memory` for routine code edits, comments, or standard architectural patterns.", RULES_TEXT)
         self.assertNotIn("ROUTINE_EDIT_SAVE_REFUSED", cto_agent.BASE_SYSTEM_PROMPT)  # the guard is code, not prompt text
 
