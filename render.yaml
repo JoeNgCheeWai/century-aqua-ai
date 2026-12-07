@@ -71,6 +71,12 @@ services:
       # the report: backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py
       - key: MEMORY_CONTROLLER_MODE
         value: shadow
+      # Chief of Staff PILOT (backend/app/orchestration/chief_of_staff.py), CTO only. OFF unless this is exactly on/true/1/yes. When on, every POST /api/cto first asks the
+      # Chief of Staff for an execution plan and the CTO enforces its tool-round cap and its disabled/allowed tools; the plan is recorded in AgentAuditLog.executionMeta
+      # (chief_of_staff). The model recommendation and the token cap are only LOGGED in this phase. Read on every request: set it to "false" in the Render dashboard
+      # to switch the pilot off at once, no redeploy or restart. If the Chief of Staff fails, the CTO answers exactly as it does with this off.
+      - key: ENABLE_CHIEF_OF_STAFF
+        value: "false"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
@@ -175,6 +181,8 @@ services:
         value: "off"
       - key: MEMORY_CONTROLLER_MODE
         value: "shadow"
+      - key: ENABLE_CHIEF_OF_STAFF
+        value: "false"
       - key: GITHUB_PAT
         sync: false
       - key: ADMIN_PIN
