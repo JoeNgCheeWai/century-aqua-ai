@@ -23,14 +23,15 @@ from __future__ import annotations
 from fastapi import APIRouter, Header, HTTPException
 
 from app.agents.coo_agent import AGENT_ID, get_coo_result
-from app.api.cao import CAORecommendationResponse, CAORequest
+from app.api import cos_gateway
+from app.api.cao import CAORecommendationResponse, ExecutiveRequest
 from app.api.security import require_actor, require_agent_active, require_coo_key
 from app.governance import audit
 
 router = APIRouter()
 
 # Same request and response shapes as the CAO, under COO names for readability and for OpenAPI.
-COORequest = CAORequest
+COORequest = ExecutiveRequest  # the CAO's request plus the optional user_tier (default "pro")
 COOResponse = CAORecommendationResponse
 
 
@@ -57,7 +58,10 @@ async def coo(
         if epoch is not None and request.reset_epoch is not None and request.reset_epoch < epoch:
             history_dicts, history_discarded = [], True
 
-        result = await get_coo_result(request.message, history_dicts, user_id=user_id, model_tier=request.model)
+        # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_COO on, else nothing is called). Built from the history the COO will
+        # really see. A failure or timeout is logged and the COO answers as before. ``plan_kwargs`` is empty with no plan, so the agent call then differs only by the tier.
+        prepared = await cos_gateway.prepare(AGENT_ID, request.message, request.user_tier, history_dicts, user_id)
+        result = await get_coo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
         return COOResponse(
             response=result.reply,
             reply=result.reply,

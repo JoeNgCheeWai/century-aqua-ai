@@ -132,7 +132,7 @@ class CoverageEndpointTests(unittest.TestCase):
         self.assertEqual((by["fish_health"]["documents"], by["fish_health"]["priority"]), (10, "HIGH"))
         self.assertEqual(by["scholar_academic"]["priority"], "LOW")  # 150 of 200 is exactly 0.75, and LOW starts at 0.75
         self.assertEqual(body["untagged"], 25)
-        self.assertEqual(set(body["under_served"]), {"aquaculture_general", "fish_health", "aquaculture_technology"})
+        self.assertEqual(set(body["under_served"]), {"aquaculture_general", "fish_health", "aquaculture_technology", *reg.STRATEGIC_DOMAINS})  # the strategic three hold nothing here
 
     def test_a_covered_domain_has_no_priority_and_is_not_under_served(self):
         target = reg.REGISTRY["fish_health"].target_documents

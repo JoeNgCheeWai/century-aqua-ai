@@ -1,11 +1,17 @@
 """
 The DOMAIN REGISTRY: which knowledge domains the fetcher orchestration fills, and the curated sources it trusts for each (Phase 1 of the fetcher orchestration).
 
-FOUR DOMAINS (the keys are the values stored in IngestedSource.domain and in the vector metadata):
+SEVEN DOMAINS (the keys are the values stored in IngestedSource.domain and in the vector metadata):
   aquaculture_general      species, production systems, water quality, feed, economics, sustainability
   fish_health              disease, biosecurity, vaccination, antimicrobial resistance, welfare, diagnostics
   aquaculture_technology   recirculating systems, biofloc, aquaponics, sensors, automation, offshore engineering
   scholar_academic         reviews, meta-analyses and the research behind the other three (bibliographic and institutional repositories)
+  geopolitics              STRATEGIC: trade policy, aquaculture regulation, international supply-chain news (WTO, FAO, trade press)
+  climate_change           STRATEGIC: sea-level rise, salinity intrusion, water temperature, extreme weather (IPCC, NOAA, FAO, climate journals)
+  aqua_economics           STRATEGIC: fish prices, feed cost trends, market demand, investment (World Bank, FAO GLOBEFISH, trade press)
+The three strategic domains use the SAME machinery as the first four: the same tags (domain, source_type, reliability, source_name), the same reliability floor, the same
+de-duplication. What differs is the trust ladder: a curated intergovernmental source is 0.85 to 0.95, a trade news site at most 0.60 (0.50 in climate_change) (reliability_caps),
+a blog 0.30. So an IPCC or WTO page is always stored with a higher weight than a news article about the same subject.
 
 EVERY SOURCE carries the two pieces of epistemic metadata the rest of the layer uses:
   source_type   one of the ExecutiveMemory.sourceType vocabulary (app/agents/memory_tools.SOURCE_TYPES; a test pins that the two lists are equal), so a fetched
@@ -39,7 +45,12 @@ DOMAIN_GENERAL = "aquaculture_general"
 DOMAIN_FISH_HEALTH = "fish_health"
 DOMAIN_TECHNOLOGY = "aquaculture_technology"
 DOMAIN_SCHOLAR = "scholar_academic"
-DOMAINS = (DOMAIN_GENERAL, DOMAIN_FISH_HEALTH, DOMAIN_TECHNOLOGY, DOMAIN_SCHOLAR)
+DOMAIN_GEOPOLITICS = "geopolitics"
+DOMAIN_CLIMATE = "climate_change"
+DOMAIN_ECONOMICS = "aqua_economics"
+CORE_DOMAINS = (DOMAIN_GENERAL, DOMAIN_FISH_HEALTH, DOMAIN_TECHNOLOGY, DOMAIN_SCHOLAR)
+STRATEGIC_DOMAINS = (DOMAIN_GEOPOLITICS, DOMAIN_CLIMATE, DOMAIN_ECONOMICS)
+DOMAINS = CORE_DOMAINS + STRATEGIC_DOMAINS
 
 # Mirrors app/agents/memory_tools.SOURCE_TYPES (kept as a literal so this module stays import-light; tests/test_domain_registry.py pins the two together).
 SOURCE_TYPES = ("peer_reviewed", "industry_report", "document", "blog", "system_observation", "user_interaction", "external_api")
@@ -172,6 +183,31 @@ DTU_ORBIT = Source("DTU Orbit", "https://orbit.dtu.dk/", "peer_reviewed", 0.85, 
 WUR_RESEARCH = Source("Wageningen University & Research Portal", "https://research.wur.nl/", "peer_reviewed", 0.85, 5,
                       "research portal of Wageningen University & Research: articles, books, dissertations; same class-average caveat as DTU Orbit")
 
+# --- the three STRATEGIC domains. Opened on 2026-12-08 unless a note says otherwise.
+WTO = Source("World Trade Organization", "https://www.wto.org/", "document", 0.90, 1,
+             "intergovernmental trade body: the Agreement on Fisheries Subsidies, the Global Trade Outlook, World Trade Report, dispute settlement")
+FAO_GLOBEFISH = Source("FAO GLOBEFISH", "https://www.fao.org/in-action/globefish", "document", 0.88, 2,
+                       "FAO market and trade information project: price reports, quarterly species analyses, food-safety import rules for aquatic products")
+THE_FISH_SITE = Source("The Fish Site", "https://thefishsite.com/", "industry_report", 0.60, 4,
+                       "trade news site with an Aquanomics section (markets, prices, investment); not peer reviewed")
+FISHFARMING_EXPERT = Source("Fishfarming Expert", "https://www.fishfarmingexpert.com/", "industry_report", 0.60, 5,
+                            "trade news site: salmon prices, company results, regulation and finance; not peer reviewed")
+
+IPCC = Source("IPCC", "https://www.ipcc.ch/", "document", 0.95, 1,
+              "UN assessment body for climate science (the AR6 reports). NOT CONFIRMED: an automated check of this site got HTTP 403 on 2026-12-08, as MDPI and ScienceDirect did, "
+              "so whether the search backend can read it is untested")
+NOAA_CLIMATE = Source("NOAA Fisheries Climate Change", "https://www.fisheries.noaa.gov/topic/climate-change", "document", 0.88, 2,
+                      "US government: climate impacts on fisheries and ecosystems, science resources, regional activity")
+FAO_CLIMATE = Source("FAO Climate Change", "https://www.fao.org/climate-change", "document", 0.88, 3,
+                     "FAO climate work for agrifood systems including fisheries and aquaculture: adaptation, loss and damage, extreme heat")
+FRONTIERS_CLIMATE = Source("Frontiers in Climate", "https://www.frontiersin.org/journals/climate", "peer_reviewed", 0.85, 5,
+                           "open-access peer-reviewed journal with climate adaptation, risk and economics sections")
+
+WB_COMMODITY = Source("World Bank Commodity Markets", "https://www.worldbank.org/en/research/commodity-markets", "document", 0.90, 1,
+                      "Commodity Markets Outlook and monthly price data and forecasts (energy, grains, fertilizer): the input-cost side of feed and farm economics")
+WB_OKR = Source("World Bank Open Knowledge Repository", "https://openknowledge.worldbank.org/", "document", 0.85, 2,
+                "the World Bank's open-access repository of its research outputs; a class average, as it also holds working papers")
+
 
 REGISTRY: dict[str, DomainConfig] = {
     DOMAIN_GENERAL: DomainConfig(
@@ -230,6 +266,52 @@ REGISTRY: dict[str, DomainConfig] = {
             "aquaculture policy and governance research",
         ),
         sources=(FAO_ASFA, FAO_OPENASFA, PMC, PUBMED, DTU_ORBIT, WUR_RESEARCH),
+    ),
+    # ---- STRATEGIC INTELLIGENCE. Targets are provisional, like every number here. ``requester`` is only the queue's label (the queue knows CAO, CTO and CMO).
+    DOMAIN_GEOPOLITICS: DomainConfig(
+        key=DOMAIN_GEOPOLITICS, label="Geopolitics, trade and regulation", requester="CMO", target_documents=60,
+        queries=(
+            "WTO agreement on fisheries subsidies implementation",
+            "international seafood trade policy tariffs and import restrictions",
+            "aquaculture regulation and licensing policy by country",
+            "seafood supply chain disruption and trade flows",
+            "aquatic food import requirements food safety and traceability regulations",
+            "export markets for farmed shrimp and tilapia trade barriers",
+            "sanctions and geopolitical shocks to fisheries and aquaculture trade",
+            "regional aquaculture policy and subsidies in Asia Africa and Latin America",
+        ),
+        sources=(WTO, FAO_GLOBEFISH, NOAA_AQUACULTURE, THE_FISH_SITE, FISHFARMING_EXPERT),
+        reliability_caps={"industry_report": 0.60, "blog": 0.30, "external_api": 0.40},
+    ),
+    DOMAIN_CLIMATE: DomainConfig(
+        key=DOMAIN_CLIMATE, label="Climate change and aquaculture", requester="CAO", target_documents=60,
+        queries=(
+            "sea level rise impacts on coastal aquaculture",
+            "salinity intrusion in aquaculture ponds and deltas",
+            "water temperature trends and heat stress in farmed fish",
+            "extreme weather cyclones floods and droughts impacts on aquaculture",
+            "ocean warming acidification and deoxygenation effects on aquaculture",
+            "climate change adaptation strategies for fish and shrimp farming",
+            "El Nino and climate variability effects on aquaculture production",
+            "climate risk assessment and vulnerability of aquaculture communities",
+        ),
+        sources=(AEI, IPCC, NOAA_CLIMATE, FAO_CLIMATE, FRONTIERS_CLIMATE),
+        reliability_caps={"industry_report": 0.50, "blog": 0.30, "external_api": 0.40},
+    ),
+    DOMAIN_ECONOMICS: DomainConfig(
+        key=DOMAIN_ECONOMICS, label="Aquaculture economics and markets", requester="CMO", target_documents=60,
+        queries=(
+            "global fish prices and seafood market outlook",
+            "aquafeed cost trends fishmeal soybean and fertilizer prices",
+            "market demand forecast for farmed seafood",
+            "investment flows and financing in aquaculture",
+            "commodity price outlook grains energy and feed ingredients",
+            "salmon shrimp and tilapia price trends",
+            "aquaculture company results and profitability",
+            "blue economy investment and development finance for fisheries and aquaculture",
+        ),
+        sources=(WB_COMMODITY, WB_OKR, FAO_GLOBEFISH, THE_FISH_SITE, FISHFARMING_EXPERT),
+        reliability_caps={"industry_report": 0.60, "blog": 0.30, "external_api": 0.40},
     ),
 }
 

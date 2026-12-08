@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.cao_agent import get_cao_result
 from app.agents.model_tiers import ModelTier
+from app.api import cos_gateway
 from app.api.security import require_actor, require_agent_active, require_internal_key
 from app.governance import audit
 
@@ -43,6 +44,14 @@ class CAORequest(BaseModel):
     # Phase 6.5: which model TIER answers. Optional: left out, the agent uses its own configured model (as before).
     # A tier, never a model id: app/agents/model_tiers.py maps it from an allow-list, so a caller cannot pick any model.
     model: ModelTier | None = None
+
+
+class ExecutiveRequest(CAORequest):
+    """The request of the CAO, COO and CMO endpoints: the CAO's, plus the caller's subscription tier (the CTO keeps the plain CAORequest: it has no tier)."""
+
+    # Optional. Left out (or blank) it is "pro", for backward compatibility. It is the CALLER's claim: these endpoints are internal and key-gated. It goes to the Chief of Staff and, for
+    # the CAO and COO, to the agent, where Enterprise and Consultation are offered the record_prediction tool. An unrecognised name is treated as the lowest tier ("free"), never higher.
+    user_tier: str | None = Field(default=None, max_length=32)
 
 
 class CAOScenario(BaseModel):
@@ -118,7 +127,7 @@ class CAORecommendationResponse(CAOResponse):
 
 @router.post("/api/cao", response_model=CAORecommendationResponse)
 async def cao(
-    request: CAORequest,
+    request: ExecutiveRequest,
     x_internal_cao_key: str | None = Header(default=None),
     x_user_id: str | None = Header(default=None),
 ):
@@ -139,7 +148,10 @@ async def cao(
         if epoch is not None and request.reset_epoch is not None and request.reset_epoch < epoch:
             history_dicts, history_discarded = [], True
 
-        result = await get_cao_result(request.message, history_dicts, user_id=user_id, model_tier=request.model)
+        # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CAO on, else nothing is called). Built from the history the CAO will
+        # really see. A failure or timeout is logged and the CAO answers as before. ``plan_kwargs`` is empty with no plan, so the agent call then differs only by the tier.
+        prepared = await cos_gateway.prepare("cao", request.message, request.user_tier, history_dicts, user_id)
+        result = await get_cao_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
         return CAORecommendationResponse(
             response=result.reply,
             reply=result.reply,

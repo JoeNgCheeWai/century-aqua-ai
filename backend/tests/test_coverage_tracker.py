@@ -23,8 +23,9 @@ from app.governance import db  # noqa: E402
 from app.orchestration import coverage_tracker as cov  # noqa: E402
 from app.orchestration import domain_registry as reg  # noqa: E402
 
-G, H, T, S = reg.domain_keys()
+G, H, T, S = reg.CORE_DOMAINS  # the four core domains; the three strategic ones are the sweep's (tests/test_fetch_scheduler.py)
 TARGET = {k: c.target_documents for k, c in reg.REGISTRY.items()}
+STRATEGIC_COVERED = {k: TARGET[k] for k in reg.STRATEGIC_DOMAINS}  # the three strategic domains at their target, so they drop out of a ranking about the core four
 
 
 def run(coro):
@@ -81,24 +82,24 @@ class ComputeTests(unittest.TestCase):
         self.assertTrue(all(d.documents == 0 for d in cov.compute_coverage(None)))
 
     def test_a_domain_the_registry_does_not_know_is_ignored(self):
-        self.assertEqual(len(cov.compute_coverage({"made_up": 999})), 4)
+        self.assertEqual(len(cov.compute_coverage({"made_up": 999})), len(reg.domain_keys()))
 
 
 class RankingTests(unittest.TestCase):
     def test_the_emptiest_domain_comes_first(self):
-        ranked = cov.rank_domains(cov.compute_coverage({G: int(TARGET[G] * 0.6), H: 0, T: int(TARGET[T] * 0.3), S: int(TARGET[S] * 0.9)}))
+        ranked = cov.rank_domains(cov.compute_coverage({G: int(TARGET[G] * 0.6), H: 0, T: int(TARGET[T] * 0.3), S: int(TARGET[S] * 0.9), **STRATEGIC_COVERED}))
         self.assertEqual([d.domain for d in ranked], [H, T, G, S])
 
     def test_a_tie_is_broken_by_registry_order(self):
         self.assertEqual([d.domain for d in cov.rank_domains(cov.compute_coverage({}))], list(reg.domain_keys()))
 
     def test_covered_domains_are_left_out(self):
-        ranked = cov.rank_domains(cov.compute_coverage({G: TARGET[G], T: TARGET[T]}))
+        ranked = cov.rank_domains(cov.compute_coverage({G: TARGET[G], T: TARGET[T], **STRATEGIC_COVERED}))
         self.assertEqual([d.domain for d in ranked], [H, S])
         self.assertEqual(cov.rank_domains(cov.compute_coverage({k: TARGET[k] for k in TARGET})), [])
 
     def test_under_served_means_below_half_of_target(self):
-        coverage = cov.compute_coverage({G: int(TARGET[G] * 0.49), H: int(TARGET[H] * 0.5), T: int(TARGET[T] * 0.9), S: 0})
+        coverage = cov.compute_coverage({G: int(TARGET[G] * 0.49), H: int(TARGET[H] * 0.5), T: int(TARGET[T] * 0.9), S: 0, **STRATEGIC_COVERED})
         self.assertEqual([d.domain for d in cov.under_served(coverage)], [S, G])
 
     def test_nothing_is_under_served_when_everything_is_half_full(self):
@@ -115,7 +116,7 @@ class AdjustTests(unittest.TestCase):
     def test_a_covered_domain_has_no_priority_at_all(self):
         priorities = cov.adjust_priorities(cov.compute_coverage({G: TARGET[G]}))
         self.assertNotIn(G, priorities)
-        self.assertEqual(set(priorities), {H, T, S})
+        self.assertEqual(set(priorities), {H, T, S, *reg.STRATEGIC_DOMAINS})  # the strategic three are empty here, so they have a priority
 
     def test_each_domain_is_judged_on_its_own_target(self):
         counts = {k: 60 for k in TARGET}  # the same count, against different targets

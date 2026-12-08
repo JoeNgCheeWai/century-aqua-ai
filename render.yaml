@@ -77,6 +77,14 @@ services:
       # to switch the pilot off at once, no redeploy or restart. If the Chief of Staff fails, the CTO answers exactly as it does with this off.
       - key: ENABLE_CHIEF_OF_STAFF
         value: "false"
+      # The Great Wiring: POST /api/cao, /api/coo and /api/cmo call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.
+      # Each is OFF unless exactly on/true/1/yes and is read on every request. COS_TIMEOUT_SECONDS bounds the call (default 10); past it the endpoint answers without a plan.
+      - key: ENABLE_CHIEF_OF_STAFF_CAO
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_COO
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_CMO
+        value: "false"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
@@ -182,6 +190,12 @@ services:
       - key: MEMORY_CONTROLLER_MODE
         value: "shadow"
       - key: ENABLE_CHIEF_OF_STAFF
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_CAO
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_COO
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_CMO
         value: "false"
       - key: GITHUB_PAT
         sync: false

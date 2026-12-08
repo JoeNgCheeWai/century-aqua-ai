@@ -191,7 +191,7 @@ async def _create_with_image_tool(client, *, model: str, system: str, messages: 
     return response, produced
 
 
-async def _create_with_tools(client, *, model: str, system: str, messages: list[dict]):
+async def _create_with_tools(client, *, model: str, system: str, messages: list[dict], execution_plan: dict | None = None):
     """
     ONE answer with ALL the CMO's tools: generate_image (as before, at most MAX_IMAGES_PER_ANSWER) and the new READ-ONLY file reader and
     diagnostic (exec_tools). One bounded loop. Returns (the final response, the set of Blob addresses the image tool returned, an ExecOutcome).
@@ -214,7 +214,7 @@ async def _create_with_tools(client, *, model: str, system: str, messages: list[
         return {"type": "tool_result", "tool_use_id": block.id, "content": image_tool.tool_result_text(result)}
 
     response, outcome = await exec_tools.tool_loop(client, AGENT_ID, model=model, max_tokens=CMO_MAX_TOKENS, system=system, messages=messages,
-                                                   extra_tools=[image_tool.IMAGE_TOOL_SPEC], extra_handler=image_handler,
+                                                   extra_tools=[image_tool.IMAGE_TOOL_SPEC], extra_handler=image_handler, execution_plan=execution_plan,
                                                    log_suffix=" (openai_key set: {openai_key}, blob_token set: {blob_token})".format(**image_tool.readiness()))
     return response, produced, outcome
 
@@ -261,9 +261,13 @@ async def get_cmo_result(
     model_tier: str | None = None,
     images: bool = True,
     memory: bool = True,
+    execution_plan: dict | None = None,
 ) -> CMOResult:
     """
     Generate an AI_CMO response and record it for accountability.
+
+    ``execution_plan`` (optional): the orchestration plan the endpoint got from the Chief of Staff. A "ready" plan removes the tools it switched off from the list the model is offered
+    and refuses a call to one (exec_tools.plan_disabled_tools), and is recorded in the audit row's telemetry. Nothing else changes. None (the default) is exactly the old behaviour.
 
     The system prompt is the Executive Constitution FIRST, then the CMO's role prompt (four pillars, claims
     discipline, the authorization workflow and the output format), then (when RAG finds something) the
@@ -308,7 +312,7 @@ async def get_cmo_result(
     produced_images: set[str] = set()
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if images:  # the CMO's tools: generate_image plus the read-only brand-file reader and diagnostic (exec_tools)
-        response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages)
+        response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages, execution_plan=execution_plan)
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await llm_cache.create(
@@ -395,6 +399,7 @@ async def get_cmo_result(
 
     audit_id = None
     if audit:
+        plan_meta = exec_tools.plan_execution_meta(AGENT_ID, execution_plan, outcome, model_used=model_id)  # None with no plan: the row is then recorded exactly as before
         audit_id, _ = await audit_module.record_response(
             AGENT_ID,
             user_id,
@@ -408,6 +413,7 @@ async def get_cmo_result(
             # The full validated request (status already forced to pending_human_approval), stored in
             # AgentAuditLog.authorizationRequest. None when nothing would be published.
             authorization_request=authorization_request,
+            **({"execution_meta": plan_meta} if plan_meta is not None else {}),
         )
     # COO-LED APPROVAL (ships OFF: COO_AUTO_APPROVAL), same rule as the CTO's. The CMO now has a file reader (read_brand_file), so a plan that
     # touches an EXISTING file can be routed when that file was read in full this answer (``originals``). It was previously approvable only for

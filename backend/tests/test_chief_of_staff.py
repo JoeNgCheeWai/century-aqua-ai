@@ -457,8 +457,10 @@ class NothingElseIsTouchedTests(unittest.TestCase):
                 continue
             if import_pattern.search(path.read_text(encoding="utf-8", errors="ignore")):
                 importers.append(str(path.relative_to(BACKEND_DIR)))
-        # The CTO PILOT (tests/test_cto_cos_integration.py) wired it into POST /api/cto and nothing else. CSO, CAO, COO, CMO and Dr. Aqua must not use it yet.
-        self.assertEqual(importers, ["app/api/cto.py".replace("/", os.sep)], "only the CTO endpoint may use the Chief of Staff in the pilot")
+        # The CTO PILOT (tests/test_cto_cos_integration.py) wired it into POST /api/cto. The GREAT WIRING (tests/test_api_wiring.py) added ONE more importer, the gateway the CAO, COO and
+        # CMO endpoints share (app/api/cos_gateway.py). Nothing else may import it: no agent file, no other endpoint (the CSO, Dr. Aqua and the chat have no plan).
+        self.assertEqual(sorted(importers), sorted(["app/api/cto.py".replace("/", os.sep), "app/api/cos_gateway.py".replace("/", os.sep)]),
+                         "only the CTO endpoint and the CAO/COO/CMO gateway may use the Chief of Staff")
         source = (BACKEND_DIR / "app" / "orchestration" / "chief_of_staff.py").read_text(encoding="utf-8")
         for name in ("cto_agent", "cao_agent", "coo_agent", "cmo_agent", "cso_agent", "load_answer_function", "get_cto_answer"):
             self.assertNotIn(name, source)

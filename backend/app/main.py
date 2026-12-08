@@ -114,6 +114,29 @@ async def _stop_optimization_job() -> None:
     await optimization_engine.stop_learning_job()
 
 
+# The strategic fetch (app/orchestration/fetch_scheduler.py): every 48 hours, scheduled_fetch_job runs fetch_orchestrator.run_full_sweep over geopolitics, climate_change and
+# aqua_economics. ON unless ENABLE_SCHEDULED_FETCH is false/off/0/no (default true). It still fetches nothing unless KNOWLEDGE_INGEST=on and TAVILY_API_KEY are set, and its first sweep
+# is 48 hours after startup. start_fetch_job never raises; a failed import or start is logged and the app starts anyway.
+@app.on_event("startup")
+async def _start_scheduled_fetch_job() -> None:
+    try:
+        from app.orchestration import fetch_scheduler
+
+        fetch_scheduler.start_fetch_job()
+    except Exception as exc:  # the app must always start, whatever the scheduler does
+        print(f"scheduled fetch: could not start ({type(exc).__name__}); the app starts without it", flush=True)
+
+
+@app.on_event("shutdown")
+async def _stop_scheduled_fetch_job() -> None:
+    try:
+        from app.orchestration import fetch_scheduler
+
+        await fetch_scheduler.stop_fetch_job()
+    except Exception as exc:
+        print(f"scheduled fetch: could not stop cleanly ({type(exc).__name__})", flush=True)
+
+
 # Comma-separated list of allowed frontend origins (no trailing slashes).
 # Defaults keep local development working.
 ALLOWED_ORIGINS = [
