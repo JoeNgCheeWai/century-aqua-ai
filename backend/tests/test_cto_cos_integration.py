@@ -203,11 +203,13 @@ class ModelAndTokenCapAreLoggedOnlyTests(CtoPilotCase):
         _, client, _, _ = self.ask(COMPLEX_TASK, endless(), make_plan(rounds=2, model="haiku"))
         self.assertEqual({c["model"] for c in client.calls}, {"claude-sonnet-5-5"})
 
-    def test_the_token_cap_is_logged_not_enforced(self):
+    def test_the_token_cap_is_now_enforced_as_a_hard_limit(self):
+        # Was "logged, not enforced" in Phase 1. The CTO expert upgrade enforces it: the plan can tighten the cap (never lift it above CTO_MAX_TOKENS).
         _, client, _, meta = self.ask(COMMENT_TASK, [text_reply(plain_answer())], make_plan(tokens=800))
-        self.assertEqual(client.calls[0]["max_tokens"], cto_agent.CTO_MAX_TOKENS)  # NOT 800
-        self.assertEqual(meta["chief_of_staff"]["plan"]["constraints"]["max_output_tokens"], 800)  # what the CoS recommended...
-        self.assertEqual(meta["chief_of_staff"]["applied"]["max_output_tokens"], cto_agent.CTO_MAX_TOKENS)  # ...and what was used
+        self.assertEqual(client.calls[0]["max_tokens"], 800)
+        self.assertEqual(meta["chief_of_staff"]["plan"]["constraints"]["max_output_tokens"], 800)  # what the CoS decided...
+        self.assertEqual(meta["chief_of_staff"]["applied"]["max_output_tokens"], 800)  # ...and what was used
+        self.assertEqual(meta["chief_of_staff"]["applied"]["not_enforced"], ["model_override"])
 
     def test_no_recommendation_line_is_printed_when_there_is_no_plan(self):
         _, _, out, _ = self.ask(COMMENT_TASK, [text_reply(plain_answer())])

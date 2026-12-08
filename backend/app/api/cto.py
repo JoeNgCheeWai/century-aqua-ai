@@ -81,6 +81,30 @@ async def _chief_of_staff_plan(query: str, history: list[dict[str, Any]]) -> dic
         return None
 
 
+RULES_TIER = "consultation"  # the internal tier is above consultation, so it may be shown what consultation may (the memory controller serves rules to enterprise and consultation only)
+
+
+def _with_distilled_rules(plan: dict[str, Any], query: str) -> dict[str, Any]:
+    """
+    The plan with the memory controller's distilled rules added under ``distilled_rules``, for the CTO to show the Founder's request as context. Only for a "ready" plan at the internal
+    tier. Rules the plan already carries are kept. NEVER RAISES; with no rules (or the controller off or failing) the SAME plan object comes back, so nothing changes.
+    """
+    try:
+        if plan.get("status") != "ready" or plan.get("user_tier") != COS_PILOT_TIER or plan.get("distilled_rules"):
+            return plan
+        gate = plan.get("memory_gate")
+        rules = list(gate.get("rules") or []) if isinstance(gate, dict) else []
+        if not rules:
+            from app.orchestration import memory_controller as mc
+
+            words = set(mc._WORD.findall(query.lower()))
+            rules = mc.get_controller().rules_for(RULES_TIER, query_words=words) or mc.get_controller().rules_for(RULES_TIER)
+        return {**plan, "distilled_rules": rules} if rules else plan
+    except Exception as exc:
+        logger.warning("CTO: the distilled rules could not be fetched (%s); the plan stands without them", type(exc).__name__)
+        return plan
+
+
 class PlainSummary(BaseModel):
     """Three short plain-language answers for a non-technical decision-maker. Built by app/agents/plain_summary.py."""
 
@@ -151,7 +175,14 @@ async def cto(
         # THE CHIEF OF STAFF PILOT: its plan (or None) is the CTO's constraints. The plan is built from the history the CTO will really see (after a reset discarded it).
         execution_plan = await _chief_of_staff_plan(request.message, history_dicts)
         # The keyword is passed only when there IS a plan, so with the switch off this call is byte-for-byte what it always was.
-        extra = {"execution_plan": execution_plan} if execution_plan is not None else {}
+        extra: dict[str, Any] = {}
+        if execution_plan is not None:
+            execution_plan = _with_distilled_rules(execution_plan, request.message)
+            # One whiteboard for THIS request only (nothing else holds it: no other user or run can see it). The CTO reads architectural findings from it and writes to it only
+            # because the plan says the caller is on the internal tier. Imported here, with the plan, so the Chief of Staff stays behind its switch.
+            from app.orchestration.shared_context import SharedContext
+
+            extra = {"execution_plan": execution_plan, "shared_context": SharedContext(user_id or "cto-user")}
         result = await get_cto_result(request.message, history_dicts, user_id=user_id, model_tier=request.model, **extra)
         return CTOResponse(
             response=result.reply,

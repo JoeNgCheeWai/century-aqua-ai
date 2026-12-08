@@ -175,8 +175,10 @@ def mock_generate_image(prompt: str) -> str:
 
 
 # ------------------------------------------------------------------------------------------------ tool: read a file (read-only)
-MAX_READ_BYTES = 60_000  # a longer file is cut off and the reader is told; it keeps one answer from drowning the model
-CUT_OFF_MARK = "[... file cut off here:"  # appended to a file that was too long: a cut-off file has NOT been fully read
+MAX_READ_BYTES = 60_000  # the size of ONE CHUNK, not a ceiling on the file: a longer file is read in chunks (offset), so one tool result never drowns the model
+CUT_OFF_MARK = "[... file cut off here:"  # appended to a chunk that is NOT the end of the file: such a chunk alone is NOT a full read
+END_MARK = "[... end of file:"  # appended to the LAST chunk of a file read with an offset, so the reader can tell the file is complete
+CHUNK_INFO = re.compile(r"bytes (\d+)-(\d+) of (\d+)")  # the machine-readable range every marker carries: start-end of total
 _REF_OK = re.compile(r"^[A-Za-z0-9._/-]{1,100}$")
 
 # How the model is offered the tool (Anthropic's tool format). The CTO is offered ONLY this tool.
@@ -194,6 +196,7 @@ READ_TOOL_SPEC: dict[str, Any] = {
         "properties": {
             "file_path": {"type": "string", "description": "The file's path from the repository root, for example frontend/src/components/mc/AgentChat.tsx"},
             "branch": {"type": "string", "description": "The branch to read. Leave it out for main, which is the branch a change is made from."},
+            "offset": {"type": "integer", "description": "Byte offset to continue a long file from. Leave it out for the start. A long file comes back in chunks: when a chunk ends with 'file cut off here', call again with the offset it names until the file ends. A file counts as read only when you have read all of it."},
         },
         "required": ["file_path"],
     },
@@ -201,6 +204,11 @@ READ_TOOL_SPEC: dict[str, Any] = {
 
 
 def github_read_file(file_path: str, branch: str = "main") -> str:
+    """The first chunk of a file (the whole file when it fits in one chunk). See _read_file for every guard; github_read_file_chunk continues from an offset."""
+    return _read_file(file_path, branch, 0)
+
+
+def _read_file(file_path: str, branch: str, offset: int) -> str:
     """
     READ ONE FILE from the project's own repository and return its text. This is the CTO's eyes. It is read-only and safe:
     it changes nothing, so it needs no authorization request.
@@ -247,13 +255,56 @@ def github_read_file(file_path: str, branch: str = "main") -> str:
         raw = response.content or b""
         if b"\x00" in raw[:8000]:
             return f"ERROR: {path} is a binary file and cannot be read as text"
-        text = plan_rules.redact_secrets(raw[:MAX_READ_BYTES].decode("utf-8", errors="replace"))
-        if len(raw) > MAX_READ_BYTES:
-            text += f"\n\n{CUT_OFF_MARK} it is {len(raw):,} bytes and only the first {MAX_READ_BYTES:,} are shown. It is too large to rewrite whole.]"
-        return text
+        return _chunk_of(raw, offset)
     except Exception as exc:  # a read tool must never take the app down
         logger.error("tools: %s failed (%s)", tool, type(exc).__name__)
         return "ERROR: the file could not be read"
+
+
+def _chunk_end(raw: bytes, start: int) -> int:
+    """Where the chunk that begins at ``start`` ends: at most MAX_READ_BYTES on, pulled back to the last newline (so a line, and any secret on it, is never split)
+    or, with no newline in the window, to a UTF-8 character boundary (so a character is never split). Always > start when start < len(raw)."""
+    end = min(len(raw), start + MAX_READ_BYTES)
+    if end >= len(raw):
+        return len(raw)
+    newline = raw.rfind(b"\n", start, end)
+    if newline > start:
+        return newline + 1
+    while end > start + 1 and (raw[end] & 0xC0) == 0x80:  # raw[end] is a continuation byte: it would start in the middle of a character
+        end -= 1
+    return end
+
+
+def _chunk_of(raw: bytes, offset: int) -> str:
+    """One chunk of the file as redacted text. A file that fits in one chunk is returned bare (exactly as before). Otherwise the chunk ends with a marker that carries
+    its byte range: CUT_OFF_MARK when more follows (with the offset to ask for next), END_MARK when it is the last chunk of a file read in parts."""
+    total = len(raw)
+    if offset < 0 or offset > total or (offset == total and total > 0):
+        return f"ERROR: offset {offset} is outside the file (it is {total:,} bytes)"
+    end = _chunk_end(raw, offset)
+    text = plan_rules.redact_secrets(raw[offset:end].decode("utf-8", errors="replace"))
+    if end < total:
+        return text + f"\n\n{CUT_OFF_MARK} bytes {offset}-{end} of {total}. This is NOT the whole file: call github_read_file again with offset={end} to read the next part.]"
+    if offset > 0:
+        return text + f"\n\n{END_MARK} bytes {offset}-{end} of {total}. That was the last part.]"
+    return text
+
+
+def split_chunk(text: str) -> tuple[str, int, int, int, bool] | None:
+    """(body, start, end, total, is_last) for a chunk that carries a range marker, or None for a bare (whole-file) result or an error. Pure."""
+    for mark, last in ((CUT_OFF_MARK, False), (END_MARK, True)):
+        at = text.rfind("\n\n" + mark)
+        if at >= 0:
+            found = CHUNK_INFO.search(text, at)
+            if found:
+                start, end, total = (int(g) for g in found.groups())
+                return text[:at], start, end, total, last
+    return None
+
+
+def github_read_file_chunk(file_path: str, branch: str = "main", offset: int = 0) -> str:
+    """The same read as github_read_file (same guards, same redaction), starting at byte ``offset``. This is how a file of any size is read completely, chunk by chunk."""
+    return _read_file(file_path, branch, offset if isinstance(offset, int) and not isinstance(offset, bool) else 0)
 
 
 def github_file_status(file_path: str) -> str:
