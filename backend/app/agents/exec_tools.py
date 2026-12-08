@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
-from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools
+from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
 
@@ -84,6 +84,13 @@ class ExecOutcome:
     # audit row it belongs to does not exist until the answer is recorded.
     plan_request: dict[str, Any] | None = None
     plan_attempts: int = 0
+    # PREDICTION TRACKING (prediction_tools.py), the CAO and COO on the Enterprise and Consultation tiers. ``user_tier`` and ``user_id`` are the CALLER's, set by code before the loop and never by a
+    # tool argument; ``rag_sources`` are the knowledge-base excerpts shown with the question (a forecast's sources); ``predictions`` is what this answer logged ({id, claim}), so code can bound it
+    # and tag the finished answer's confidence onto it afterwards.
+    user_tier: str | None = None
+    user_id: str = ""
+    rag_sources: list[str] = field(default_factory=list)
+    predictions: list[dict[str, Any]] = field(default_factory=list)
     inventory_rows: int = 0
     cost_rows: int = 0
     farm_rows: int = 0
@@ -307,6 +314,11 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
         if name in memory_tools.TOOL_NAMES and name in tool_names(role):
             text, ok, target, rows = await memory_controller.handle(role, name, args, outcome)  # gated and logged by the memory controller, then memory_tools; NOT a "read": it must not use the read budget
             return _result(block, text, not ok)
+        if name == prediction_tools.TOOL_NAME:  # a formal forecast (CAO and COO, Enterprise and Consultation only). Not a read: it must not use the read budget.
+            if role not in prediction_tools.ROLES:
+                return _result(block, f"{name} is not one of your tools", True)
+            text, ok = await prediction_tools.handle(role, args, outcome)  # refuses a tier that may not track predictions a second time, and never raises
+            return _result(block, text, not ok)
         if name == cto_tools.TOOL_NAME:  # a plan for the COO (CAO and CMO; the CTO has its own router). Staged on the outcome; nothing is written here.
             if name not in tool_names(role):
                 return _result(block, f"{name} is not one of your tools", True)
@@ -346,17 +358,21 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
 
 
 async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, system: str, messages: list[dict],
-                    extra_tools: list[dict] | None = None, extra_handler: Any = None, log_suffix: str = "") -> tuple[Any, ExecOutcome]:
+                    extra_tools: list[dict] | None = None, extra_handler: Any = None, log_suffix: str = "", user_tier: str | None = None, user_id: str = "",
+                    rag_sources: list[str] | None = None) -> tuple[Any, ExecOutcome]:
     """
     ONE answer with the role's read-only tools on offer. ``extra_tools``/``extra_handler`` let the CMO keep its generate_image tool in the same
     loop: the handler gets a tool_use block and returns a tool_result or None. Bounded by MAX_TOOL_ROUNDS, then one last call with tools off.
+    ``user_tier`` is the caller's tier. Only for the CAO and COO on Enterprise or Consultation is record_prediction ADDED to the tools; with no tier (every existing caller) the list is exactly
+    SPECS[role], as before. ``user_id`` and ``rag_sources`` are kept on the outcome for the prediction tool.
     """
-    outcome = ExecOutcome(role)
+    outcome = ExecOutcome(role, user_tier=user_tier, user_id=user_id or "", rag_sources=list(rag_sources or []))
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
         return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
 
-    common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": [*(extra_tools or []), *SPECS[role]]}
-    log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix)
+    predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
+    common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": [*(extra_tools or []), *SPECS[role], *predictive]}
+    log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix + (" (prediction tracking on)" if predictive else ""))
     convo = list(messages)
     response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):

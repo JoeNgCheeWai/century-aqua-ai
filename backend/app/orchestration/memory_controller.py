@@ -82,6 +82,8 @@ EXPIRE_AFTER_DAYS = 60
 MAX_PER_CYCLE = 100
 MAX_CLAIM_CHARS = 200
 MAX_ID_CHARS = 200
+CONDITION_OPERATORS = ("<", "<=", ">", ">=")  # a THRESHOLD prediction ("ammonia < 1.0 mg/L"): the measured number is turned into held / did not hold
+MAX_METADATA_KEYS, MAX_METADATA_TEXT, MAX_METADATA_LIST = 12, 200, 12  # the tags an agent's tool may attach to a prediction (sources, how the confidence was found)
 
 # Consolidation
 MIN_EPISODES = 3  # a cluster smaller than this is not worth a rule
@@ -239,6 +241,48 @@ def score_prediction(predicted: Any, actual: Any, tolerance: Any = None, kind: s
     except Exception:
         return None
     return None
+
+
+def condition_holds(condition: Any, actual: Any) -> bool | None:
+    """
+    Whether a MEASURED number satisfies a stored threshold condition ({operator, threshold}): True or False, or None when that cannot be told (no condition, an operator that is not
+    one of CONDITION_OPERATORS, or an ``actual`` that is not a plain number: a bool is never a number). Pure; never raises. This is what lets "Ammonia < 1.0 mg/L" be resolved against
+    a FarmRecord value: the stored prediction is the bool "this will hold" and the number is reduced to the bool "it did".
+    """
+    if not isinstance(condition, dict):
+        return None
+    value, limit, operator = _number(actual), _number(condition.get("threshold")), condition.get("operator")
+    if value is None or limit is None or operator not in CONDITION_OPERATORS:
+        return None
+    return {"<": value < limit, "<=": value <= limit, ">": value > limit, ">=": value >= limit}[operator]
+
+
+def _valid_condition(condition: Any) -> dict[str, Any] | None:
+    if not isinstance(condition, dict):
+        return None
+    operator, limit, unit = condition.get("operator"), _number(condition.get("threshold")), _text(condition.get("unit"), 20)
+    if operator not in CONDITION_OPERATORS or limit is None:
+        return None
+    return {"operator": operator, "threshold": limit, **({"unit": unit} if unit else {})}
+
+
+def _clean_metadata(metadata: Any) -> dict[str, Any]:
+    """The tags a caller attached to a prediction, made BOUNDED and JSON-safe: at most MAX_METADATA_KEYS keys; a value is a bool, a finite number, a short text or a short list of
+    short texts; anything else is dropped (never stored half-way). Pure; never raises."""
+    if not isinstance(metadata, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key, value in list(metadata.items())[:MAX_METADATA_KEYS]:
+        name = _text(key, 40)
+        if not name:
+            continue
+        if isinstance(value, bool) or _number(value) is not None:
+            clean[name] = value
+        elif isinstance(value, str):
+            clean[name] = value.strip()[:MAX_METADATA_TEXT]
+        elif isinstance(value, (list, tuple)):
+            clean[name] = [t for t in (_text(item, MAX_METADATA_TEXT) for item in list(value)[:MAX_METADATA_LIST]) if t]
+    return clean
 
 
 def adjusted_factor(old: float, accuracy: float, confidence_pct: int | None = None) -> float:
@@ -424,12 +468,17 @@ class MemoryController:
 
     # --- predictions: store one
     def record_prediction(self, user_id: Any, claim: Any, predicted: Any, resolution_date: Any, source_id: Any, *, tier: Any, tolerance: Any = None, metric: Any = None,
-                          confidence_pct: Any = None, agent_id: Any = None, now: Any = None) -> str:
+                          confidence_pct: Any = None, agent_id: Any = None, now: Any = None, condition: Any = None, measurable_outcome: Any = None, query_id: Any = None,
+                          metadata: Any = None) -> str:
         """
         Store a prediction with a RESOLUTION DATE and a MEASURABLE outcome. ``predicted`` is a bool, a number (then ``tolerance``, an absolute error > 0, is required) or a short label;
         ``metric`` ({kind, parameter, site?}) says which FarmRecord resolves it (omit it when a person will supply the outcome); ``source_id`` is the knowledge source whose weight the
         result will move. Raises MemoryControlError for a bad argument, a tier below Enterprise, a date that is not in the future (or is over MAX_RESOLUTION_DAYS away) or a full queue.
         Returns the id. In SHADOW mode nothing is stored (the id has a 'shadow-' prefix); in OFF mode it raises.
+
+        A THRESHOLD prediction ("Ammonia < 1.0 mg/L") passes ``condition`` ({operator, threshold, unit?}) and ``predicted`` True (or None): the stored prediction is "this will hold" and
+        ``resolve_prediction`` turns the measured number into held / did not hold. ``measurable_outcome`` is the outcome as the agent wrote it, kept as text; ``query_id`` is the answer the
+        prediction came from; ``metadata`` is a bounded dict of tags (the agent's confidence, the sources used), cleaned by _clean_metadata. All of them are stored with the prediction.
         """
         current = mode()
         if current == "off":
@@ -442,8 +491,15 @@ class MemoryController:
             raise MemoryControlError("a prediction needs a user, a claim and the source it rests on")
         if due is None or due <= moment or due > moment + timedelta(days=MAX_RESOLUTION_DAYS):
             raise MemoryControlError(f"the resolution date must be in the future and within {MAX_RESOLUTION_DAYS} days")
-        if isinstance(predicted, bool):
-            stored: Any = predicted
+        checked_condition = _valid_condition(condition) if condition is not None else None
+        if condition is not None and checked_condition is None:
+            raise MemoryControlError("the condition needs an operator (<, <=, > or >=) and a numeric threshold")
+        if checked_condition is not None:
+            if predicted is not None and predicted is not True:
+                raise MemoryControlError("a threshold prediction states that the condition WILL hold: predicted must be true (or left out)")
+            stored: Any = True
+        elif isinstance(predicted, bool):
+            stored = predicted
         elif _number(predicted) is not None:
             if _number(tolerance) is None or _number(tolerance) <= 0:
                 raise MemoryControlError("a numeric prediction needs a tolerance greater than zero: without one the outcome is not measurable")
@@ -459,6 +515,15 @@ class MemoryController:
         prediction_id = ("shadow-" if current == "shadow" else "") + "pred-" + uuid.uuid4().hex[:16]
         entry = {"id": prediction_id, "user_id": who, "tier": normalize_tier(tier), "claim": text, "predicted": stored, "tolerance": _number(tolerance), "metric": checked,
                  "source_id": source, "confidence_pct": pct, "agent_id": _text(agent_id, 40), "created_at": moment.isoformat(), "resolution_date": due.isoformat(), "status": "open"}
+        if checked_condition is not None:
+            entry["condition"] = checked_condition
+        if _text(measurable_outcome, MAX_CLAIM_CHARS):
+            entry["measurable_outcome"] = _text(measurable_outcome, MAX_CLAIM_CHARS)
+        if _text(query_id):
+            entry["query_id"] = _text(query_id)
+        extra = _clean_metadata(metadata)
+        if extra:
+            entry["metadata"] = extra
         if current == "shadow":
             self.record("shadow_prediction", prediction_id=prediction_id, source=source, resolution_date=due.isoformat())
             return prediction_id
@@ -470,6 +535,32 @@ class MemoryController:
         self.store.update(add)
         self.record("prediction_recorded", prediction_id=prediction_id, source=source, resolution_date=due.isoformat(), numeric=_number(stored) is not None)
         return prediction_id
+
+    def tag_confidence(self, prediction_id: Any, confidence_pct: Any) -> bool:
+        """
+        Attach the confidence the FINISHED answer stated (0-100) to an OPEN prediction that has none yet. The answer's confidence is only known after the answer is written, which is
+        after the tool stored the prediction, so the agent layer calls this once. Returns True when it was stored. It never overwrites a confidence and never touches a resolved,
+        expired or shadow prediction, so a source cannot be re-weighted by editing history. Never raises.
+        """
+        pct = confidence_pct if isinstance(confidence_pct, int) and not isinstance(confidence_pct, bool) and 0 <= confidence_pct <= 100 else None
+        if pct is None or not isinstance(prediction_id, str) or prediction_id.startswith("shadow-") or mode() != "on":
+            return False
+        done: list[bool] = []
+
+        def tag(data: dict[str, Any]) -> None:
+            entry = data["predictions"].get(prediction_id)
+            if isinstance(entry, dict) and entry.get("status") == "open" and entry.get("confidence_pct") is None:
+                entry["confidence_pct"] = pct
+                entry["metadata"] = {**(entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}), "confidence_tagged": True}
+                done.append(True)
+        try:
+            self.store.update(tag)
+        except Exception as exc:
+            logger.error("memory_controller: a confidence could not be tagged (%s)", type(exc).__name__)
+            return False
+        if done:
+            self.record("prediction_confidence_tagged", prediction_id=prediction_id, confidence_pct=pct)
+        return bool(done)
 
     def get_prediction(self, prediction_id: Any) -> dict[str, Any] | None:
         entry = self.store.load()["predictions"].get(prediction_id) if isinstance(prediction_id, str) else None
@@ -515,7 +606,10 @@ class MemoryController:
         moment, due = _now(now), _naive_utc(entry["resolution_date"])
         if due is None or moment < due:
             raise PredictionNotDue(f"the resolution date is {entry['resolution_date']}: it has not passed")
-        accuracy = score_prediction(entry["predicted"], actual_outcome, entry.get("tolerance"))
+        held = condition_holds(entry.get("condition"), actual_outcome) if entry.get("condition") else None
+        if entry.get("condition") and held is None:  # a threshold claim is judged only on a measured NUMBER: a label or a bool says nothing about it
+            raise MemoryControlError("the actual outcome cannot be compared with the prediction's condition (it needs a measured number)")
+        accuracy = score_prediction(entry["predicted"], held if held is not None else actual_outcome, entry.get("tolerance"))
         if accuracy is None:
             raise MemoryControlError("the actual outcome cannot be compared with the prediction (a different kind of value, or no tolerance)")
         if mode() == "shadow":
