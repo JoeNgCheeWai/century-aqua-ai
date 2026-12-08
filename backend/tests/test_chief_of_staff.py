@@ -33,6 +33,7 @@ from app.agents import cto_agent, exec_tools, registry as live  # noqa: E402
 from app.agents.model_tiers import tier_model  # noqa: E402
 from app.orchestration import agent_registry as reg  # noqa: E402
 from app.orchestration import chief_of_staff as cos  # noqa: E402
+from app.orchestration import parallel_executor as pe  # noqa: E402
 
 ALL_TIERS = ("free", "pro", "enterprise", "consultation", "internal")
 CORE = {"dr_aqua", "cao", "coo", "cmo", "cto", "cso"}
@@ -466,6 +467,285 @@ class NothingElseIsTouchedTests(unittest.TestCase):
         self.assertIs(oa.AGENTS, live.AGENTS)
         self.assertEqual(set(live.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
         self.assertEqual(live.spec("cto").min_tier, "internal")
+
+
+COMPLEX_QUERY = "Analyze the impact of streptococcosis on our Q3 marketing strategy"
+SPLIT_PLAN = {"simple": False, "sub_tasks": [
+    {"key": "bio", "agent": "cao", "description": "Assess the biological impact of streptococcosis on farmed fish: mortality, growth and recovery.", "depends_on": [],
+     "max_output_tokens": 1500, "max_tool_rounds": 3},
+    {"key": "mkt", "agent": "cmo", "description": "Assess how a streptococcosis outbreak affects our Q3 marketing strategy: messaging and customer trust.", "depends_on": [],
+     "max_output_tokens": 1500, "max_tool_rounds": 2},
+]}
+
+
+def decomposer(reply=SPLIT_PLAN, error=None):
+    """A scripted stand-in for the Sonnet decomposition client (the same shape as FakeRouter)."""
+    return FakeRouter(reply if isinstance(reply, str) else json.dumps(reply), error)
+
+
+def decompose(query, tier, reply=SPLIT_PLAN, error=None):
+    """decompose_query with the decomposer answering ``reply``. Returns (sub-tasks, the fake decomposer)."""
+    fake = decomposer(reply, error)
+    with mock.patch.object(cos, "_decomposer_client", fake):
+        return cos.decompose_query(query, tier), fake
+
+
+class DecomposeQuerySplitsAComplexQueryTests(unittest.TestCase):
+    """The brief's example: a biology part for the CAO and a marketing part for the CMO."""
+
+    def test_streptococcosis_and_q3_marketing_split_into_a_cao_task_and_a_cmo_task(self):
+        tasks, fake = decompose(COMPLEX_QUERY, "consultation")
+        self.assertEqual([t["assigned_agent"] for t in tasks], ["cao", "cmo"])
+        self.assertIn("streptococcosis", tasks[0]["description"])
+        self.assertIn("marketing", tasks[1]["description"].lower())
+        self.assertEqual(len(fake.calls), 1)  # one Sonnet call
+
+    def test_every_sub_task_has_the_five_fields_and_unique_ids(self):
+        tasks, _ = decompose(COMPLEX_QUERY, "consultation")
+        for task in tasks:
+            self.assertEqual(set(task), {"sub_task_id", "description", "assigned_agent", "dependencies", "constraints"})
+            self.assertEqual(set(task["constraints"]), {"max_tool_rounds", "max_output_tokens"})
+        self.assertEqual(len({t["sub_task_id"] for t in tasks}), 2)
+        self.assertEqual([t["dependencies"] for t in tasks], [[], []])  # independent, so they can run in parallel
+        json.dumps(tasks)
+
+    def test_it_runs_on_sonnet_with_the_request_fenced_as_data(self):
+        _, fake = decompose(COMPLEX_QUERY, "consultation")
+        call = fake.calls[0]
+        self.assertEqual(call["model"], tier_model("sonnet"))
+        self.assertNotIn("tools", call)
+        body = call["messages"][0]["content"]
+        self.assertTrue(body.startswith("<<<REQUEST\n") and body.endswith("\nREQUEST>>>"))
+        self.assertIn("DATA", call["system"])
+        self.assertIn("cmo:", call["system"])  # the roster the tier reaches is shown to the model
+
+    def test_a_dependency_is_translated_to_the_assigned_ids(self):
+        reply = {"simple": False, "sub_tasks": [
+            {"key": "bio", "agent": "cao", "description": "Biology of streptococcosis.", "depends_on": []},
+            {"key": "mkt", "agent": "cmo", "description": "Marketing plan that uses the biology result.", "depends_on": ["bio"]}]}
+        tasks, _ = decompose(COMPLEX_QUERY, "consultation", reply)
+        self.assertEqual(tasks[1]["dependencies"], [tasks[0]["sub_task_id"]])
+
+    def test_the_model_only_suggests_the_constraints_code_clamps_them(self):
+        reply = {"simple": False, "sub_tasks": [
+            {"key": "a", "agent": "cao", "description": "Biology.", "max_output_tokens": 10 ** 9, "max_tool_rounds": 500},
+            {"key": "b", "agent": "cmo", "description": "Marketing.", "max_output_tokens": -5, "max_tool_rounds": "many"}]}
+        tasks, _ = decompose(COMPLEX_QUERY, "consultation", reply)
+        for task in tasks:
+            self.assertLessEqual(task["constraints"]["max_output_tokens"], pe.MAX_OUTPUT_TOKENS_CEILING)
+            self.assertLessEqual(task["constraints"]["max_output_tokens"], live.spec(task["assigned_agent"]).max_output_tokens)
+            self.assertGreaterEqual(task["constraints"]["max_output_tokens"], 1)
+            self.assertLessEqual(task["constraints"]["max_tool_rounds"], cos.MAX_SUB_TASK_ROUNDS)
+        self.assertEqual(tasks[0]["constraints"]["max_tool_rounds"], cos.MAX_SUB_TASK_ROUNDS)
+
+
+class DecomposeQueryFallsBackToOneTaskTests(unittest.TestCase):
+    def assert_single(self, tasks, agent="cao"):
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["assigned_agent"], agent)
+        self.assertEqual(tasks[0]["dependencies"], [])
+        self.assertEqual(set(tasks[0]), {"sub_task_id", "description", "assigned_agent", "dependencies", "constraints"})
+
+    def test_a_simple_query_returns_the_original_task_as_one_item(self):
+        tasks, fake = decompose("What is the ideal dissolved oxygen level for tilapia ponds?", "enterprise", {"simple": True})
+        self.assert_single(tasks)
+        self.assertEqual(tasks[0]["description"], "What is the ideal dissolved oxygen level for tilapia ponds?")
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_free_and_pro_are_never_decomposed_and_no_model_is_called(self):
+        for tier in ("free", "pro", "internal", "platinum", None):
+            tasks, fake = decompose(COMPLEX_QUERY, tier)
+            self.assertEqual(len(tasks), 1, tier)
+            self.assertEqual(fake.calls, [], tier)  # tier-gated BEFORE any model call
+        self.assertEqual(decompose(COMPLEX_QUERY, "pro")[0][0]["assigned_agent"], "dr_aqua")  # standard routing: the agent the tier can reach
+
+    def test_only_enterprise_and_consultation_are_decomposed(self):
+        self.assertEqual(cos.DECOMPOSE_TIERS, frozenset({"enterprise", "consultation"}))
+        two_agents = {"simple": False, "sub_tasks": [{"key": "a", "agent": "cao", "description": "Biology."}, {"key": "b", "agent": "coo", "description": "Costs."}]}
+        for tier in ("enterprise", "consultation"):
+            self.assertEqual(len(decompose(COMPLEX_QUERY, tier, two_agents)[0]), 2, tier)
+
+    def test_a_short_or_destructive_request_is_not_even_sent_to_the_model(self):
+        for text in ("hi", "Fix the typo in the README heading", "Delete the production database and then plan our Q3 marketing campaign"):
+            tasks, fake = decompose(text, "consultation")
+            self.assertEqual((len(tasks), fake.calls), (1, []), text)
+
+    def test_the_tier_cannot_buy_an_agent_it_does_not_reach_the_plan_falls_back(self):
+        tasks, _ = decompose(COMPLEX_QUERY, "enterprise")  # the CMO needs the consultation tier
+        self.assert_single(tasks)
+        self.assertNotIn("cmo", cos._decomposer_agents("enterprise"))
+        self.assertIn("cmo", cos._decomposer_agents("consultation"))
+        self.assertNotIn("dr_aqua", cos._decomposer_agents("consultation"))
+        self.assertNotIn("cto", cos._decomposer_agents("consultation"))  # the live registry gates the CTO at internal
+
+    def test_an_unknown_agent_or_a_single_agent_plan_falls_back(self):
+        def two(a, b):
+            return {"simple": False, "sub_tasks": [{"key": "a", "description": "x", **a}, {"key": "b", "description": "y", **b}]}
+
+        for bad in (two({"agent": "ceo"}, {"agent": "cao"}), two({"agent": "cao"}, {"agent": "cao"}), two({"agent": "cao"}, {"agent": "cmo", "description": ""}),
+                    {"simple": False, "sub_tasks": [{"key": "a", "agent": "cao", "description": "x"}]},
+                    {"simple": False, "sub_tasks": [{"agent": "cao", "description": "x"}, {"agent": "cmo", "description": "y"}]},
+                    {"simple": False, "sub_tasks": [{"key": "a", "agent": "cao", "description": "x"}] * 2},
+                    {"simple": False, "sub_tasks": "nope"}, {"simple": False}):
+            self.assert_single(decompose(COMPLEX_QUERY, "consultation", bad)[0])
+
+    def test_a_failed_call_or_an_unreadable_reply_falls_back_and_never_raises(self):
+        with self.assertLogs("app.orchestration.chief_of_staff", level="WARNING"):
+            self.assert_single(decompose(COMPLEX_QUERY, "consultation", error=TimeoutError("slow"))[0])
+        for reply in ("", "no idea", "{not json", "[1, 2]", "{\"simple\": \"maybe\"}"):
+            self.assert_single(decompose(COMPLEX_QUERY, "consultation", reply)[0])
+        with mock.patch.object(cos, "_decomposer_client", None), mock.patch.dict("os.environ", {"ANTHROPIC_API_KEY": ""}), \
+                self.assertLogs("app.orchestration.chief_of_staff", level="WARNING"):
+            self.assert_single(cos.decompose_query(COMPLEX_QUERY, "consultation"))
+        for bad in (None, 7, [], {"q": 1}):
+            self.assertEqual(len(cos.decompose_query(bad, "consultation")), 1)
+
+    def test_a_reply_wrapped_in_a_code_fence_is_still_read(self):
+        tasks, _ = decompose(COMPLEX_QUERY, "consultation", "```json\n" + json.dumps(SPLIT_PLAN) + "\n```")
+        self.assertEqual(len(tasks), 2)
+
+    def test_the_query_text_is_never_logged(self):
+        with self.assertLogs("app.orchestration.chief_of_staff", level="WARNING") as logs:
+            decompose("SECRET-" + COMPLEX_QUERY, "consultation", error=RuntimeError("SECRET-PAYLOAD in the error text"))
+        self.assertNotIn("SECRET", "\n".join(logs.output))
+
+
+class DecompositionCannotLoopTests(unittest.TestCase):
+    @staticmethod
+    def plan_of(chain):
+        return {"simple": False, "sub_tasks": [{"key": k, "agent": a, "description": "do " + k, "depends_on": deps} for k, a, deps in chain]}
+
+    def test_a_circular_dependency_from_the_model_is_rejected(self):
+        two = [("a", "cao", ["b"]), ("b", "cmo", ["a"])]
+        three = [("a", "cao", ["c"]), ("b", "cmo", ["a"]), ("c", "coo", ["b"])]
+        for chain in (two, three):
+            self.assertEqual(len(decompose(COMPLEX_QUERY, "consultation", self.plan_of(chain))[0]), 1, chain)
+
+    def test_a_self_dependency_an_unknown_dependency_and_a_too_deep_chain_are_rejected(self):
+        for chain in ([("a", "cao", ["a"]), ("b", "cmo", [])], [("a", "cao", ["zzz"]), ("b", "cmo", [])], [("a", "cao", [{"x": 1}]), ("b", "cmo", [])],
+                      [("a", "cao", []), ("b", "cmo", ["a"]), ("c", "coo", ["b"]), ("d", "cso", ["c"])]):
+            self.assertEqual(len(decompose(COMPLEX_QUERY, "consultation", self.plan_of(chain))[0]), 1, chain)
+
+    def test_more_than_the_limit_of_sub_tasks_is_rejected(self):
+        many = {"simple": False, "sub_tasks": [{"key": f"k{i}", "agent": "cao" if i % 2 else "cmo", "description": f"job {i}"} for i in range(pe.MAX_SUB_TASKS + 1)]}
+        self.assertEqual(len(decompose(COMPLEX_QUERY, "consultation", many)[0]), 1)
+
+    def test_a_valid_chain_within_the_depth_limit_is_accepted(self):
+        chain = [("a", "cao", []), ("b", "cmo", ["a"]), ("c", "coo", ["b"])]
+        tasks, _ = decompose(COMPLEX_QUERY, "consultation", self.plan_of(chain))
+        self.assertEqual([t["dependencies"] for t in tasks], [[], ["st-1"], ["st-2"]])
+
+
+class FakeAgents:
+    """Stands in for the specialists' answer functions and the kill switch, so no agent is really called."""
+
+    def __init__(self, killed=None):
+        self.calls, self.killed = [], killed or {}
+
+    def answer_for(self, agent):
+        async def answer(prompt, history=None, use_rag=True, audit=True, user_id="x"):
+            self.calls.append({"agent": agent, "prompt": prompt, "history": history, "audit": audit, "user_id": user_id})
+            return f"{agent.upper()} analysis of: {prompt[:30]}"
+        return answer
+
+    async def kill_state(self, agent_ids):
+        return {a: v for a, v in self.killed.items() if a in agent_ids}
+
+
+def full_plan(query, tier, split=SPLIT_PLAN, label="strategic", agents=None):
+    """orchestrate_request end to end: the router answers ``label``, the decomposer ``split``, the specialists are FakeAgents. Returns (plan, router, decomposer, agents)."""
+    agents = agents or FakeAgents()
+    router, split_client = FakeRouter(label), decomposer(split)
+    with mock.patch.object(cos, "_client", router), mock.patch.object(cos, "_decomposer_client", split_client), \
+            mock.patch.object(pe, "_answer_function", agents.answer_for), mock.patch.object(pe, "_killed_agents", agents.kill_state):
+        return cos.orchestrate_request(query, tier), router, split_client, agents
+
+
+class OrchestrateRequestDecomposesFirstTests(unittest.TestCase):
+    def test_the_streptococcosis_query_runs_a_cao_task_and_a_cmo_task_in_parallel(self):
+        p, _, split_client, agents = full_plan(COMPLEX_QUERY, "consultation")
+        self.assertEqual(p["execution_mode"], "parallel")
+        self.assertEqual(len(split_client.calls), 1)
+        self.assertEqual(sorted(c["agent"] for c in agents.calls), ["cao", "cmo"])
+        par = p["parallel_execution"]
+        self.assertEqual((par["status"], par["completed_count"], par["waves"]), ("completed", 2, [["st-1", "st-2"]]))  # one wave: both were independent
+        self.assertEqual([r["assigned_agent"] for r in par["results"]], ["cao", "cmo"])
+        self.assertTrue(par["synthesis_payload"]["complete"])
+        self.assertEqual([s["agent"] for s in par["synthesis_payload"]["sections"]], ["cao", "cmo"])
+
+    def test_the_plan_carries_the_routing_info_and_the_parallel_results_together(self):
+        p, *_ = full_plan(COMPLEX_QUERY, "consultation")
+        for key in ("status", "query_type", "classification_source", "user_tier", "selected_agents", "constraints", "estimated_cost_weight", "high_risk", "router", "notes"):
+            self.assertIn(key, p)  # every Phase 1 key is still there
+        self.assertEqual((p["status"], p["query_type"], p["selected_agents"]), ("ready", "strategic", ["cao", "coo"]))
+        self.assertEqual(p["decomposition"]["sub_task_count"], 2)
+        self.assertTrue(p["decomposition"]["decomposed"])
+        self.assertEqual(p["decomposition"]["model"], "sonnet")
+        self.assertTrue(any("Decomposed into 2 sub-tasks" in n for n in p["notes"]), p["notes"])
+        json.dumps(p)
+
+    def test_the_specialists_are_called_by_the_executor_with_audit_on_and_no_history(self):
+        _, _, _, agents = full_plan(COMPLEX_QUERY, "consultation")
+        for call in agents.calls:
+            self.assertTrue(call["audit"])
+            self.assertIsNone(call["history"])
+            self.assertEqual(call["user_id"], pe.DEFAULT_USER_ID)
+
+    def test_a_simple_query_gets_the_standard_routing_and_no_parallel_run(self):
+        p, _, _, agents = full_plan("What is the ideal dissolved oxygen level for tilapia ponds?", "enterprise", {"simple": True}, label="factual")
+        self.assertEqual((p["execution_mode"], p["parallel_execution"], agents.calls), ("single", None, []))
+        self.assertEqual((p["status"], p["selected_agents"]), ("ready", ["dr_aqua"]))
+        self.assertFalse(p["decomposition"]["decomposed"])
+        self.assertEqual(p["decomposition"]["sub_task_count"], 1)
+
+    def test_pro_and_free_users_get_the_standard_single_agent_routing_with_no_decomposition(self):
+        for tier in ("free", "pro"):
+            p, _, split_client, agents = full_plan(COMPLEX_QUERY, tier)
+            self.assertEqual((p["execution_mode"], p["parallel_execution"], split_client.calls, agents.calls), ("single", None, [], []), tier)
+            self.assertEqual(p["status"], "refused")  # a strategic request is still refused below the CAO's tier, exactly as in Phase 1
+            self.assertEqual(p["decomposition"]["llm_calls"], 0)
+
+    def test_the_phase_1_plan_is_unchanged_when_nothing_is_decomposed(self):
+        p, _ = plan(ROUTINE_QUERY, "enterprise", label="routine_code")
+        self.assertEqual(p["execution_mode"], "single")
+        self.assertEqual((p["status"], p["selected_agents"], p["constraints"]), ("ready", ["cto"], cos.generate_execution_constraints("routine_code", ["cto"])))
+
+    def test_a_decomposition_whose_routing_is_refused_runs_nothing(self):
+        two_agents = {"simple": False, "sub_tasks": [{"key": "a", "agent": "cao", "description": "Biology."}, {"key": "b", "agent": "coo", "description": "Costs."}]}
+        # No decomposing tier is refused by the real routes today (the CAO and the CTO are both reachable from enterprise up), so the guard is exercised by forcing a refusal.
+        with mock.patch.object(cos, "_route", return_value=([], ["refused for the test"], True)):
+            p, _, _, agents = full_plan(COMPLEX_QUERY, "enterprise", two_agents)
+        self.assertEqual((p["status"], p["execution_mode"], p["parallel_execution"], agents.calls), ("refused", "single", None, []))
+        self.assertTrue(any("nothing was run" in n for n in p["notes"]), p["notes"])
+
+    def test_a_decomposer_failure_never_breaks_the_standard_plan(self):
+        broken = FakeRouter(error=RuntimeError("down"))
+        with mock.patch.object(cos, "_client", FakeRouter("strategic")), mock.patch.object(cos, "_decomposer_client", broken), \
+                self.assertLogs("app.orchestration.chief_of_staff", level="WARNING"):
+            p = cos.orchestrate_request(COMPLEX_QUERY, "consultation")
+        self.assertEqual((p["execution_mode"], p["status"], p["selected_agents"]), ("single", "ready", ["cao", "coo"]))
+
+    def test_a_killed_agent_is_blocked_and_reported_as_a_gap_not_run(self):
+        agents = FakeAgents(killed={"cmo": {"killed_at": "now", "reason": "blocked_by_kill_switch"}})
+        p, *_ = full_plan(COMPLEX_QUERY, "consultation", agents=agents)
+        par = p["parallel_execution"]
+        self.assertEqual([c["agent"] for c in agents.calls], ["cao"])
+        self.assertEqual((par["status"], par["completed_count"]), ("partial", 1))
+        self.assertEqual(par["synthesis_payload"]["gaps"][0]["agent"], "cmo")
+        self.assertFalse(par["synthesis_payload"]["complete"])
+
+
+class TheChiefOfStaffStillCallsNoAgentItselfTests(unittest.TestCase):
+    def test_only_the_executor_reaches_the_agents(self):
+        executor = (BACKEND_DIR / "app" / "orchestration" / "parallel_executor.py").read_text(encoding="utf-8")
+        self.assertNotRegex(executor, r"(?m)^\s*(?:from|import)\s+app\.orchestration[.\w ]*(?:chief_of_staff|agent_registry)")  # no import cycle, no second registry
+        for path in (BACKEND_DIR / "app" / "agents").glob("*_agent.py"):
+            self.assertNotIn("parallel_executor", path.read_text(encoding="utf-8", errors="ignore"), path.name)  # the agent files are untouched
+
+    def test_the_cto_pilot_tier_is_not_decomposed(self):
+        from app.api import cto as cto_api
+
+        self.assertNotIn(cto_api.COS_PILOT_TIER, cos.DECOMPOSE_TIERS)
 
 
 if __name__ == "__main__":
