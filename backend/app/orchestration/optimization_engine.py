@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.governance import db
+from app.orchestration import gaussian_optimizer as gauss
 from app.orchestration import memory_controller as mc
 
 logger = logging.getLogger(__name__)
@@ -200,11 +201,12 @@ def params_path() -> Path:
     return Path(configured) if configured else Path(__file__).resolve().parents[2] / "var" / "orchestration_params.json"
 
 
-PARAM_SECTIONS = ("constraints", "sources", "predictions", "rules")  # constraints + sources: this module; predictions + rules: orchestration/memory_controller.py
+# constraints + sources + rag_config + memory_config: this module (the last two from the Gaussian Optimizer, keyed tier -> query type); predictions + rules: orchestration/memory_controller.py
+PARAM_SECTIONS = ("constraints", "sources", "predictions", "rules", "rag_config", "memory_config")
 
 
 def _empty_params() -> dict[str, Any]:
-    return {"version": 1, "updated_at": None, "constraints": {}, "sources": {}, "predictions": {}, "rules": {}, "last_run": None}
+    return {"version": 1, "updated_at": None, "constraints": {}, "sources": {}, "predictions": {}, "rules": {}, "rag_config": {}, "memory_config": {}, "last_run": None}
 
 
 class ParamStore:
@@ -416,6 +418,55 @@ def recommend_from_stats(stats: dict[str, Any], current: dict[str, Any] | None =
 
 
 # ----------------------------------------------------------------------------------------------------------- the engine
+# ----------------------------------------------------------------------------------------------------------- the Gaussian Optimizer's telemetry
+GAUSSIAN_MAX_AGE_DAYS = 30  # a tuned RAG/memory config is read only this long after the job last adopted or renewed it
+FEEDBACK_WEIGHT = 0.30  # how much a person's verdict counts in a run's relevance (the rest is how well the retrieved excerpts matched)
+FEEDBACK_VALUE = {"Approved": 1.0, "Modified": 0.5, "Rejected": 0.0}  # Pending is not a verdict
+
+
+def retrieval_observation(row: Any) -> dict[str, Any] | None:
+    """
+    One audit row as a Gaussian Optimizer observation, or None. The row must carry a retrieval record written by the answering agent under executionMeta.chief_of_staff.applied.retrieval
+    ({params, relevance_score, token_cost}) AND the Chief of Staff's own query type and tier (never inferred). relevance_score is how well the retrieved excerpts matched (0 to 1); when a
+    person judged the answer it is blended with their verdict (FEEDBACK_WEIGHT). Never raises. LIMIT: a row from an endpoint that records no retrieval yields nothing.
+    """
+    try:
+        meta = meta_of(row)
+        cos = meta.get("chief_of_staff")
+        plan = cos.get("plan") if isinstance(cos, dict) else None
+        applied = cos.get("applied") if isinstance(cos, dict) else None
+        record = applied.get("retrieval") if isinstance(applied, dict) else None
+        tier = plan.get("user_tier") if isinstance(plan, dict) else None
+        qt = query_type_of(meta)
+        if not isinstance(record, dict) or tier not in gauss.OPTIMIZED_TIERS or qt is None or not isinstance(record.get("params"), dict):
+            return None
+        relevance, cost = _number(record.get("relevance_score")), _number(record.get("token_cost"))
+        if relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0:
+            return None
+        verdict = FEEDBACK_VALUE.get(row.get("humanAction")) if isinstance(row, dict) else None
+        if verdict is not None:
+            relevance = (1 - FEEDBACK_WEIGHT) * relevance + FEEDBACK_WEIGHT * verdict
+        return {"tier": tier, "query_type": qt, "params": record["params"], "relevance_score": relevance, "token_cost": cost}
+    except Exception:
+        return None
+
+
+def harvest_observations(history: list[dict[str, Any]], after: datetime | None) -> tuple[list[dict[str, Any]], str | None]:
+    """(observations from the rows NEWER than ``after``, oldest first, and the newest row time seen). A row with no usable time is skipped: it could not be placed after the watermark."""
+    items: list[tuple[datetime, dict[str, Any]]] = []
+    newest = after
+    for row in history:
+        when = _naive_utc(row.get("timestamp")) if isinstance(row, dict) else None
+        if when is None or (after is not None and when <= after):
+            continue
+        newest = when if newest is None or when > newest else newest
+        found = retrieval_observation(row)
+        if found is not None:
+            items.append((when, found))
+    items.sort(key=lambda pair: pair[0])
+    return [item for _, item in items], newest.isoformat() if newest is not None else None
+
+
 class OptimizationEngine:
     """
     Learns from AgentAuditLog.executionMeta. ``history`` is a callable returning audit rows (the default reads the database; tests hand in rows), ``store`` holds the learned
@@ -424,8 +475,9 @@ class OptimizationEngine:
 
     def __init__(self, store: ParamStore | None = None, history: Callable[[], list[dict[str, Any]]] | None = None,
                  audit: Callable[[dict[str, Any]], None] | None = None, claims: Callable[[], dict[str, list[str]]] | None = None,
-                 memory: Any = None) -> None:
+                 memory: Any = None, gaussian: Any = None) -> None:
         self.store = store or ParamStore()
+        self._gaussian = gaussian  # a gaussian_optimizer.GaussianOptimizer; None builds one on its default state file the first time it is needed
         self._history = history or fetch_history
         self._audit = audit or _default_audit_sink
         self._claims = claims or fetch_source_outcomes  # {source label: [human decisions on the answers that cited it]}
@@ -559,6 +611,7 @@ class OptimizationEngine:
             summary["saved"] = self.store.update(merge)
             self.record("learning_cycle", **{k: summary[k] for k in ("mode", "adopted", "reverted", "renewed", "sources", "saved")}, analyzed=summary["analyzed"])
             self._learn_memory(moment, current_mode, summary)
+            self._learn_gaussian(moment, current_mode, history, summary)
         except Exception as exc:
             logger.error("optimization_engine: the learning cycle failed (%s)", type(exc).__name__)
             self.record("learning_failed", error=type(exc).__name__)
@@ -613,6 +666,94 @@ class OptimizationEngine:
         except Exception as exc:
             logger.error("optimization_engine: the memory step failed (%s)", type(exc).__name__)
             self.record("memory_step_failed", error=type(exc).__name__)
+
+    @property
+    def gaussian(self) -> Any:
+        """The Gaussian Optimizer this engine's daily cycle calls. Its state file (the model's observations) is kept apart from the learned limits but lives NEXT TO this engine's own params
+        file, so an engine on a temporary store (every test) gets a temporary optimizer file and can never touch the real one. With the default store that is backend/var/gaussian_optimizer.json
+        (or ORCHESTRATION_GAUSSIAN_PATH when set)."""
+        if self._gaussian is None:
+            configured = os.getenv(gauss.STATE_PATH_ENV, "").strip()
+            self._gaussian = gauss.GaussianOptimizer(Path(configured) if configured else self.store.path.with_name("gaussian_optimizer.json"))
+        return self._gaussian
+
+    def gaussian_for(self, tier: str, query_type: str, now: Any = None) -> dict[str, Any] | None:
+        """
+        The ACTIVE tuned RAG and memory parameters for one tier and query type, from the stored file (no database, no model): {"rag": {...}, "memory": {...}, "confidence", "adopted_at"} or None.
+        Only for the tiers the optimizer tunes. An entry older than GAUSSIAN_MAX_AGE_DAYS since it was adopted or renewed is not active (a stopped job cannot leave stale tuning in force). Never raises.
+        """
+        try:
+            if tier not in gauss.OPTIMIZED_TIERS:
+                return None
+            data = self.store.load()
+            rag = (data["rag_config"].get(tier) or {}).get(query_type)
+            memory = (data["memory_config"].get(tier) or {}).get(query_type)
+            if not isinstance(rag, dict) or rag.get("status") != "active":
+                return None
+            adopted = _naive_utc(rag.get("renewed_at") or rag.get("adopted_at"))
+            if adopted is None or _now(now) - adopted > timedelta(days=GAUSSIAN_MAX_AGE_DAYS):
+                return None
+            return {"rag": copy.deepcopy(rag.get("params") or {}), "memory": copy.deepcopy((memory or {}).get("params") or {}), "confidence": rag.get("confidence"), "adopted_at": rag.get("adopted_at")}
+        except Exception as exc:
+            logger.error("optimization_engine: gaussian_for failed (%s)", type(exc).__name__)
+            return None
+
+    def _learn_gaussian(self, moment: datetime, current_mode: str, history: list[dict[str, Any]], summary: dict[str, Any]) -> None:
+        """
+        The Gaussian Optimizer's half of the daily cycle. (1) Turn the audit rows newer than the last cycle into training observations (the answering agent's recorded retrieval parameters,
+        relevance and token cost, blended with the reviewer's verdict). (2) For each tier (Pro, Enterprise, Consultation) and query type, ask GaussianOptimizer.tune_parameters for a better
+        set, starting from what is stored now (or the defaults). The optimizer itself enforces the >90% confidence and the tighten-or-prove-it cost rule; a "no change" renews a stored entry
+        that is still supported, so it does not expire. (3) Save the RAG half under rag_config and the memory half under memory_config, keyed tier then query type.
+        In ``shadow`` mode nothing is recorded or saved: the suggestions are only logged. Never raises: a failure here never costs the limits learned above.
+        """
+        report: dict[str, Any] = {"mode": current_mode, "harvested": 0, "tuned": 0, "changed": [], "renewed": 0, "saved": False}
+        summary["gaussian"] = report
+        try:
+            if current_mode == "off":
+                return
+            optimizer, shadow = self.gaussian, current_mode != "on"
+            observations, newest = harvest_observations(history, _naive_utc(optimizer.harvested_until()))
+            report["harvested"] = len(observations)
+            if not shadow and (observations or newest):
+                optimizer.record_batch(observations, harvested_until=newest)
+            params = self.store.load()
+            changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+            renewals: list[tuple[str, str]] = []
+            for tier in gauss.OPTIMIZED_TIERS:
+                for query_type in QUERY_TYPES:
+                    entry_rag = (params["rag_config"].get(tier) or {}).get(query_type) or {}
+                    entry_mem = (params["memory_config"].get(tier) or {}).get(query_type) or {}
+                    result = optimizer.tune_parameters(tier, query_type, {**(entry_rag.get("params") or {}), **(entry_mem.get("params") or {})})
+                    report["tuned"] += 1
+                    if result["changed"]:
+                        changes.append((tier, query_type, result, entry_rag))
+                        report["changed"].append({"tier": tier, "query_type": query_type, "confidence": result["confidence"], "predicted": result["predicted"],
+                                                  "top_k": result["params"]["top_k"], "similarity_threshold": result["params"]["similarity_threshold"]})
+                    elif entry_rag.get("status") == "active" and result["observations"] >= gauss.MIN_OBSERVATIONS:
+                        renewals.append((tier, query_type))
+            report["renewed"] = len(renewals)
+            if not shadow and (changes or renewals):
+                report["saved"] = self.store.update(self._gaussian_merge(moment.isoformat(), changes, renewals))
+            self.record("gaussian_cycle", mode=current_mode, harvested=report["harvested"], tuned=report["tuned"], changed=report["changed"], renewed=report["renewed"], saved=report["saved"])
+        except Exception as exc:
+            logger.error("optimization_engine: the Gaussian step failed (%s)", type(exc).__name__)
+            self.record("gaussian_step_failed", error=type(exc).__name__)
+
+    @staticmethod
+    def _gaussian_merge(stamp: str, changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]], renewals: list[tuple[str, str]]) -> Callable[[dict[str, Any]], None]:
+        """The ParamStore.update callback: writes ONLY rag_config and memory_config and leaves every other section exactly as found."""
+        def merge(data: dict[str, Any]) -> None:
+            for tier, query_type, result, previous in changes:
+                facts = {"status": "active", "adopted_at": stamp, "renewed_at": stamp, "confidence": result["confidence"], "predicted": result["predicted"], "observations": result["observations"]}
+                new = result["params"]
+                data["rag_config"].setdefault(tier, {})[query_type] = {**facts, "params": {k: new[k] for k in gauss.RAG_KEYS}, "previous": previous.get("params") or gauss.normalize_params({}, tier)}
+                data["memory_config"].setdefault(tier, {})[query_type] = {**facts, "params": {k: new[k] for k in gauss.MEMORY_KEYS}}
+            for tier, query_type in renewals:
+                for section in ("rag_config", "memory_config"):
+                    kept = (data[section].get(tier) or {}).get(query_type)
+                    if isinstance(kept, dict) and kept.get("status") == "active":
+                        kept["renewed_at"] = stamp
+        return merge
 
     def _learn_one(self, query_type: str, stats: dict[str, Any], history: list[dict[str, Any]], params: dict[str, Any], moment: datetime, current_mode: str,
                    summary: dict[str, Any]) -> None:

@@ -173,7 +173,30 @@ def _renumber(context: str, offset: int) -> str:
     return _EXCERPT_LABEL.sub(lambda m: f"[{int(m.group(1)) + offset}] ", context)
 
 
-async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
+MAX_TUNED_TOP_K = 10  # the CTO's own ceiling on excerpts per search, whatever a plan says (the optimizer's widest tier cap)
+
+
+def tuned_retrieval(execution_plan) -> dict:
+    """
+    The Gaussian Optimizer's tuned retrieval arguments carried by a "ready" plan: {"top_k": int, "similarity_threshold": float}, with only the keys that are valid. {} for no plan, a plan that
+    is not ready, or nothing usable, so retrieval is then called exactly as it always was. Re-checked HERE (top_k a whole number from 1 to MAX_TUNED_TOP_K, a threshold above 0 and at most 1):
+    a plan can tune retrieval but never push it outside the CTO's own bounds. NEVER RAISES.
+    """
+    try:
+        if not isinstance(execution_plan, dict) or execution_plan.get("status") != "ready" or not isinstance(execution_plan.get("rag_config"), dict):
+            return {}
+        raw, out = execution_plan["rag_config"], {}
+        k, t = raw.get("top_k"), raw.get("similarity_threshold")
+        if isinstance(k, int) and not isinstance(k, bool) and 1 <= k <= MAX_TUNED_TOP_K:
+            out["top_k"] = k
+        if isinstance(t, (int, float)) and not isinstance(t, bool) and 0.0 < t <= 1.0:
+            out["similarity_threshold"] = float(t)
+        return out
+    except Exception:
+        return {}
+
+
+async def _build_system_prompt(query: str, use_rag: bool, retrieval_args: dict | None = None) -> tuple[str, list]:
     """Return the full system prompt (constitution first) and the retrieved sources (empty if none)."""
     if not use_rag:
         return BASE_SYSTEM_PROMPT, []
@@ -200,7 +223,7 @@ async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
     try:
         from app.rag.retrieval import retrieve_context_with_sources
 
-        result = await retrieve_context_with_sources(query)
+        result = await retrieve_context_with_sources(query, **(retrieval_args or {}))  # the tuned top_k and threshold, only when the plan carried valid ones
     except Exception as exc:
         logger.warning("RAG unavailable (%s); answering without context.", type(exc).__name__)
         return BASE_SYSTEM_PROMPT, []
@@ -683,7 +706,28 @@ MAX_META_FINDING_CHARS = 300
 MAX_META_NOTES = 5
 
 
-def cos_meta(execution_plan, outcome: "ToolOutcome", *, model_used: str) -> dict | None:
+system_text = llm_cache.text_of  # the prompt as one string, whether it is a plain string or cache-marked blocks
+DEFAULT_RETRIEVAL_TOP_K = 5  # retrieval.DEFAULT_TOP_K: what a search used when the plan carried no tuned top_k
+CHARS_PER_TOKEN = 4  # the usual rough ratio; the token cost below is an ESTIMATE from the prompt's size, not the API's count
+
+
+def retrieval_record(sources: list, system_text: str, retrieval_args: dict) -> dict | None:
+    """
+    What the Gaussian Optimizer learns from (executionMeta.chief_of_staff.applied.retrieval): the retrieval parameters this answer USED, the mean similarity of the excerpts it got back
+    (relevance_score, 0 to 1) and the estimated tokens of its prompt (token_cost). None when nothing was retrieved. LIMITS: relevance is how well the excerpts MATCHED the question, not
+    whether the answer was good (a reviewer's verdict is blended in later by the engine); the token cost is characters / 4. No query text, no excerpt text. NEVER RAISES.
+    """
+    try:
+        scores = [float(s.score) for s in sources if isinstance(getattr(s, "score", None), (int, float)) and not isinstance(s.score, bool)]
+        if not scores:
+            return None
+        params = {"top_k": retrieval_args.get("top_k", DEFAULT_RETRIEVAL_TOP_K), "similarity_threshold": retrieval_args.get("similarity_threshold", 0.0)}
+        return {"params": params, "relevance_score": round(min(1.0, max(0.0, sum(scores) / len(scores))), 4), "token_cost": round(len(system_text or "") / CHARS_PER_TOKEN)}
+    except Exception:
+        return None
+
+
+def cos_meta(execution_plan, outcome: "ToolOutcome", *, model_used: str, retrieval: dict | None = None) -> dict | None:
     """
     The Chief of Staff's side of the audit record (stored under executionMeta["chief_of_staff"]): WHAT IT DECIDED (the plan, as given) next to WHAT THE CTO DID
     (the limits really applied, the tools really offered and removed, the model really used), so a person can compare the two. None when no plan was given, which keeps
@@ -694,7 +738,7 @@ def cos_meta(execution_plan, outcome: "ToolOutcome", *, model_used: str) -> dict
     try:
         constraints = execution_plan.get("constraints") if isinstance(execution_plan.get("constraints"), dict) else {}
         enforced = outcome.applied_max_rounds is not None or bool(outcome.tools_offered) or bool(outcome.tools_removed)
-        return {
+        record = {
             "enforced": enforced,
             "plan": {
                 "status": execution_plan.get("status"), "query_type": execution_plan.get("query_type"), "classification_source": execution_plan.get("classification_source"),
@@ -708,6 +752,9 @@ def cos_meta(execution_plan, outcome: "ToolOutcome", *, model_used: str) -> dict
                         "truncated_by_plan": bool(outcome.truncated_by_plan), "model": model_used, "model_switched": False,
                         "not_enforced": ["model_override"]},  # max_tool_rounds and max_output_tokens ARE enforced on the CTO path; only the model switch is still recorded, not applied
         }
+        if retrieval is not None:  # only when something was retrieved, so a run without retrieval is stored exactly as before; the Gaussian Optimizer's daily job reads this
+            record["applied"]["retrieval"] = retrieval
+        return record
     except Exception as exc:  # the audit row must never be lost to this
         logger.warning("CTO: the Chief of Staff audit record could not be built (%s); the answer is recorded without it", type(exc).__name__)
         return None
@@ -922,7 +969,8 @@ async def get_cto_result(
 
     messages.append({"role": "user", "content": query})
 
-    system, sources = await _build_system_prompt(query, use_rag)
+    retrieval_args = tuned_retrieval(execution_plan) if reader else {}
+    system, sources = await _build_system_prompt(query, use_rag, retrieval_args) if retrieval_args else await _build_system_prompt(query, use_rag)
     rules = distilled_rules_from_plan(execution_plan) if reader else []  # a no-tools review (reader=False) is shown no rules
     shared = await read_shared_context(shared_context) if reader else []
     constraints_block = architectural_constraints_block(rules, shared)
@@ -1092,7 +1140,7 @@ async def get_cto_result(
             authorization_request=authorization_request,
             # Telemetry (tool rounds, duration, stop reason, format findings, routine or not), stored in AgentAuditLog.executionMeta.
             execution_meta=_execution_meta(started=started, response=response, outcome=outcome, routine=is_routine_edit_task(_task_text(messages)), findings=format_findings,
-                                           chief_of_staff=cos_meta(execution_plan, outcome, model_used=model_id)),
+                                           chief_of_staff=cos_meta(execution_plan, outcome, model_used=model_id, retrieval=retrieval_record(sources, system_text(system), retrieval_args))),
         )
     # COO-LED APPROVAL (ships OFF: COO_AUTO_APPROVAL). A small task code classifies as "Safe to Implement" goes to the COO for review and,
     # if the COO says yes to integrity, safe and fully reported, is approved under the CEO's delegation. Anything else waits for the CEO.
