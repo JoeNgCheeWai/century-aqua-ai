@@ -42,6 +42,8 @@ from typing import Any, NamedTuple
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
 from app.orchestration import agent_registry as registry
+from app.orchestration import memory_controller as memory
+from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
@@ -471,6 +473,106 @@ def decompose_query(query: str, user_tier: str) -> list[dict[str, Any]]:
     return _decompose(query, user_tier)[0]
 
 
+BASELINE_CONFIDENCE = 1.0  # the plan's trust in its own parameters when nothing was learned: they are the reviewed defaults, not an estimate
+
+
+def _optimize(query_type: str, tier: str, agents: list[str], constraints: dict[str, Any], refused: bool, high_risk: bool = False) -> tuple[dict[str, Any], float, dict[str, Any]]:
+    """
+    Phase 4: apply what the optimization engine has LEARNED to this plan's limits. Returns (constraints, confidence_score, record). The record always says what happened
+    (``decision``: "applied", "shadow", "withheld" or "skipped", and why) so the plan explains itself. NEVER RAISES; on any problem the baseline constraints come back unchanged.
+
+    The live path READS only the stored parameters (a small JSON file): no database read and no model call. When it applies (or, in shadow mode, would apply) a change it also writes
+    ONE decision row to the audit trail (the engine's audit sink: a log line, plus AdminAuditLog when a database is configured). It applies a change only when ALL of these hold:
+    the optimizer is ``on``; the tier is Enterprise or Consultation; the request was not refused and is not destructive; a learned entry exists, is fresh and re-passes the evidence bar
+    (optimization_engine.is_significant); and the entry actually TIGHTENS the plan (optimization_engine.tighten: a lower round cap, a cheaper model, never more).
+    ``confidence_score`` is BASELINE_CONFIDENCE (1.0) when the plan is the defaults, else the entry's own confidence (sample size x success x review quality), so a lower
+    number means the Chief of Staff trusts its optimized limits less.
+    """
+    record: dict[str, Any] = {"decision": "skipped", "reason": "", "changes": [], "learned_confidence": None, "mode": None}
+    try:
+        record["mode"] = optimizer.mode()
+        if record["mode"] == "off":
+            record["reason"] = "the optimizer is switched off"
+        elif tier not in optimizer.OPTIMIZATION_TIERS:
+            record["reason"] = f"self-optimization is not available on the {tier} tier"
+        elif refused or not agents:
+            record["reason"] = "the request was refused, so there is nothing to optimize"
+        elif high_risk:
+            record["reason"] = "a destructive request keeps the full budget and the full review"
+        else:
+            engine = optimizer.get_engine()
+            learned = engine.learned_for(query_type)
+            if learned is None:
+                record.update(decision="withheld", reason="nothing has been learned for this query type yet (or it has expired)")
+            else:
+                significant, why = optimizer.is_significant(learned)
+                tightened, changes = optimizer.tighten(constraints, learned) if significant else (constraints, [])
+                record["learned_confidence"] = learned.get("confidence_score")
+                if not significant:
+                    record.update(decision="withheld", reason=why)
+                elif not changes:
+                    record.update(decision="withheld", reason="the learned parameters would not tighten this plan's limits")
+                elif record["mode"] == "shadow":
+                    record.update(decision="shadow", reason="shadow mode: the change was computed and logged, not applied", changes=changes)
+                else:
+                    record.update(decision="applied", reason="learned from past runs: " + "; ".join(learned.get("reasons") or []), changes=changes)
+                    constraints = tightened
+                if record["decision"] in ("applied", "shadow"):
+                    engine.record("plan_" + record["decision"], query_type=query_type, tier=tier, changes=changes, confidence_score=learned.get("confidence_score"), evidence=learned.get("evidence"))
+    except Exception as exc:
+        logger.error("chief_of_staff: the optimization step failed (%s); the baseline limits stand", type(exc).__name__)
+        record.update(decision="skipped", reason=f"the optimization step failed ({type(exc).__name__})", changes=[])
+    score = BASELINE_CONFIDENCE
+    if record["decision"] == "applied":
+        value = record["learned_confidence"]
+        score = round(float(value), 4) if isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 <= value <= 1.0 else 0.0
+    return constraints, score, record
+
+
+def _gate_memory(query_type: str, tier: str, agents: list[str], constraints: dict[str, Any], refused: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Memory Controller integration, Step 3: ask MemoryController.should_save_memory(query_type, agent) for EVERY selected agent BEFORE any of them runs, and take ``save_memory`` away from
+    each agent the controller says may not write. Returns (constraints, record). The record always says what happened (``decision``: "gated", "shadow", "allowed", "already_off" or
+    "skipped") and carries the distilled RULES that may be served for this tier, so the plan explains itself. NEVER RAISES; on any problem the constraints come back unchanged.
+
+    HOW IT BLOCKS. The plan's constraints carry ``tools_by_agent`` / ``allowed_tools`` / ``disabled_tools``; a gated ``save_memory`` moves from the first two to the third. An agent that
+    enforces the plan (today the CTO pilot, through its endpoint) neither OFFERS a disabled tool nor ACCEPTS a call to it, so the write is blocked in code, not by a prompt.
+    The line "Memory write gated by controller for query type: <type>" is logged by the controller each time it says no. In SHADOW mode the decision is computed and recorded but the
+    tools are left alone and that line is NOT logged (nothing was gated). The executives' own gate (app/memory/controller.py: salience, probation, kill switch) still runs after this one.
+    """
+    record: dict[str, Any] = {"decision": "skipped", "reason": "", "mode": None, "gated_agents": [], "rules": []}
+    try:
+        record["mode"] = memory.mode()
+        if record["mode"] == "off":
+            record["reason"] = "the memory controller is switched off"
+        elif refused or not agents:
+            record["reason"] = "the request was refused, so no agent will run"
+        else:
+            controller = memory.get_controller()
+            asks = controller.should_save_memory if record["mode"] == "on" else memory.should_save_memory  # shadow asks the pure gate: it must not log "gated"
+            blocked = [agent for agent in agents if not asks(query_type, agent)]
+            offered = {agent for agent, tools in (constraints.get("tools_by_agent") or {}).items() if memory.SAVE_TOOL in tools}
+            to_remove = [agent for agent in blocked if agent in offered]
+            if not blocked:
+                record.update(decision="allowed", reason=f"the controller allows episodic writes for a {query_type} request")
+            elif not to_remove:
+                record.update(decision="already_off", reason="the controller says no write, and the plan already offers no save_memory", gated_agents=blocked)
+            elif record["mode"] == "shadow":
+                record.update(decision="shadow", reason="shadow mode: the write would be gated, the tools are unchanged", gated_agents=to_remove)
+            else:
+                by_agent = {a: [t for t in tools if not (t == memory.SAVE_TOOL and a in to_remove)] for a, tools in constraints["tools_by_agent"].items()}
+                allowed = [t for t in dict.fromkeys(t for tools in by_agent.values() for t in tools)]
+                constraints = {**constraints, "tools_by_agent": by_agent, "allowed_tools": allowed,
+                               "disabled_tools": list(dict.fromkeys([*constraints.get("disabled_tools", []), memory.SAVE_TOOL]))}
+                record.update(decision="gated", reason=f"save_memory was removed for {', '.join(to_remove)}", gated_agents=to_remove)
+            if tier in memory.FULL_MEMORY_TIERS:  # the distilled rules are what an agent may be shown; the raw episodes are not
+                record["rules"] = controller.rules_for(tier)
+    except Exception as exc:
+        logger.error("chief_of_staff: the memory gate failed (%s); the plan's tools stand", type(exc).__name__)
+        record.update(decision="skipped", reason=f"the memory gate failed ({type(exc).__name__})", gated_agents=[])
+    return constraints, record
+
+
 def _run_sync(coroutine: Any) -> Any:
     """Run a coroutine to completion from this SYNCHRONOUS function. With no event loop in this thread (the normal case: the endpoint calls us through asyncio.to_thread) it
     uses asyncio.run; with one running (a caller that is itself async) it uses a worker thread with its own loop, so it can never block or re-enter the caller's loop."""
@@ -542,6 +644,12 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     found = classify(query, history)
     agents, notes, refused = _route(found.query_type, user_tier)
     constraints = generate_execution_constraints(found.query_type, agents)
+    constraints, confidence_score, optimization = _optimize(found.query_type, tier, agents, constraints, refused, found.high_risk)  # Phase 4: tighten from what was learned
+    constraints, memory_gate = _gate_memory(found.query_type, tier, agents, constraints, refused)  # Memory Controller: write-gate BEFORE any agent runs
+    if memory_gate["decision"] == "gated":
+        notes.append(f"Memory write gated by the controller for query type {found.query_type}: {memory_gate['reason']}.")
+    if optimization["decision"] == "applied":
+        notes.append("Self-optimization tightened the limits: " + "; ".join(optimization["changes"]) + f" (confidence {confidence_score}).")
     if found.high_risk:
         notes.append("Destructive wording detected: a person must approve this before anything runs.")
     decomposition = _decomposition_summary(sub_tasks, reason, decompose_calls)
@@ -573,6 +681,9 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         "user_tier": tier,
         "selected_agents": agents,
         "constraints": constraints,
+        "confidence_score": confidence_score,
+        "optimization": optimization,
+        "memory_gate": memory_gate,
         "estimated_cost_weight": sum(registry.get_agent(a).cost_weight for a in agents),
         "high_risk": found.high_risk,
         "router": {"model": ROUTER_TIER, "llm_calls": found.llm_calls},
