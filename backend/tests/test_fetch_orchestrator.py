@@ -29,7 +29,7 @@ from app.orchestration import fetch_orchestrator as orch  # noqa: E402
 from app.rag import web_search  # noqa: E402
 from tests.test_epistemic_tagger import FakeClaims, FakeStore, world  # noqa: E402
 
-G, H, T, S = reg.domain_keys()
+G, H, T, S = reg.CORE_DOMAINS  # the four core domains; the three strategic ones are the sweep's (tests/test_fetch_scheduler.py)
 TARGET = {k: c.target_documents for k, c in reg.REGISTRY.items()}
 PAGE = "Aquaculture water quality: nitrite and ammonia must be monitored daily in recirculating systems. " * 6
 
@@ -103,12 +103,16 @@ class Env:
     def __init__(self, counts=None, hits=None, switch="on", tavily="k", configured=True, unreadable=False):
         self.queue, self.claims, self.store = FakeQueue(), FakeClaims(), FakeStore()
         self.counts, self.hits, self.searches = counts if counts is not None else {}, hits if hits is not None else [], []
+        self.pauses = []  # how long the cycle WOULD have waited between searches: the real pause is replaced, so no test sleeps
         self.env = {"KNOWLEDGE_INGEST": switch, "TAVILY_API_KEY": tavily}
         self.configured, self.unreadable = configured, unreadable
 
     def search(self, query, include_domains=None):
         self.searches.append((query, include_domains))
         return web_search.SearchResult(True, "tavily", list(self.hits))
+
+    async def pause(self, seconds):
+        self.pauses.append(seconds)
 
     def count(self):
         """The coverage count: the given map, or (None, reason) when ``unreadable`` (the shape the real function returns when it cannot count)."""
@@ -120,6 +124,8 @@ class Env:
             mock.patch.object(cov, "count_documents_by_domain", self.count),
             mock.patch.object(db, "is_configured", return_value=self.configured),
             mock.patch.object(orch, "_log", mock.AsyncMock()),
+            mock.patch.object(orch, "_log_sweep", mock.AsyncMock()),
+            mock.patch.object(orch, "_pause", self.pause),
             mock.patch.dict(os.environ, self.env),
         ]
         for p in self.patchers:
@@ -259,9 +265,10 @@ class ScheduleTests(unittest.TestCase):
     def test_an_empty_knowledge_base_queues_every_domain_at_high_with_two_topics_each(self):
         result, env = self.schedule({})
         self.assertTrue(result.ok)
-        self.assertEqual([d.domain for d in result.domains], list(reg.domain_keys()))
+        self.assertEqual([d.domain for d in result.domains], list(reg.CORE_DOMAINS))  # the daily cycle feeds the core four; the strategic three are the sweep's
         self.assertTrue(all(d.priority == "HIGH" and len(d.added) == orch.MAX_NEW_PER_HIGH_DOMAIN for d in result.domains))
-        self.assertEqual(len(env.queue.rows), 2 * len(reg.domain_keys()))
+        self.assertEqual(len(env.queue.rows), 2 * len(reg.CORE_DOMAINS))
+        self.assertFalse(any(orch.parse_request(r["query"])[0] in reg.STRATEGIC_DOMAINS for r in env.queue.rows))
 
     def test_the_emptiest_domain_is_fed_first_and_a_covered_domain_gets_nothing(self):
         counts = {G: int(TARGET[G] * 0.6), H: 0, T: TARGET[T], S: int(TARGET[S] * 0.3)}

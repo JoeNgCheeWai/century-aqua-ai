@@ -1,0 +1,151 @@
+"""
+The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/cmo) to the Chief of Staff (app/orchestration/chief_of_staff.py): the "Great Wiring".
+
+    prepared = await cos_gateway.prepare("cao", request.message, request.user_tier, history, user_id)
+    result = await get_cao_result(prepared.message, history, ..., user_tier=prepared.tier, **prepared.plan_kwargs)
+
+  1. TIER. The request's optional ``user_tier`` is normalised (``effective_tier``); a missing or blank one is "pro", the backward-compatible default. It is the CALLER's claim: these
+     endpoints are internal and key-gated, and the caller (the platform's own server) knows the account. It goes to the Chief of Staff AND to the agent (where it decides whether the
+     record_prediction tool is offered), even with the Chief of Staff off. A default "pro" request changes nothing.
+  2. THE SWITCH. The Chief of Staff is called only when BOTH ``ENABLE_CHIEF_OF_STAFF`` (the master kill switch the CTO pilot uses) AND this endpoint's own flag
+     (``ENABLE_CHIEF_OF_STAFF_CAO`` / ``_COO`` / ``_CMO``) are on. Each is OFF unless exactly on/true/1/yes and is read on EVERY request. Off, nothing is imported or called.
+  3. PLAN-ONLY. ``orchestrate_request(..., execute=False)``: classification, routing, limits, optimisation, memory gating and (Enterprise and Consultation) decomposition, but NO specialist
+     is run, no whiteboard is created and nothing is synthesized: the endpoint answers with its own agent, so running the specialists too would double the cost for nothing.
+  4. ASYNC AND TIME. The call is synchronous, so it runs in ``asyncio.to_thread`` inside ``asyncio.wait_for`` (COS_TIMEOUT_SECONDS, default 10 as in the CTO pilot). On a timeout or ANY
+     error the endpoint carries on as if the Chief of Staff were off, and logs it. LIMIT: a timed-out thread cannot be stopped; it finishes in the background and its result is dropped.
+     The decomposer is a Sonnet call that is often slower than 10 s, so a decomposing tier may time out often until COS_TIMEOUT_SECONDS is raised.
+  5. THE SLICE. When the plan is a decomposition and exactly ONE independent sub-task is assigned to THIS endpoint's agent, its description REPLACES the message the agent is asked.
+     Otherwise the agent gets the user's own message. LIMIT: the other sub-tasks are NOT run, so an endpoint that took a slice answers only its part.
+  6. THE PLAN reaches the agent as ``execution_plan``: it removes the tools the plan and the memory gate switched off, refuses a call to one, and the audit row records plan and effect.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.orchestration.orchestrator_agent import normalize_tier
+
+logger = logging.getLogger(__name__)
+
+MASTER_ENV = "ENABLE_CHIEF_OF_STAFF"  # the same kill switch as the CTO pilot (api/cto.py)
+ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO"}
+TIMEOUT_ENV = "COS_TIMEOUT_SECONDS"
+DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by a test (importing it here would be circular)
+MAX_TIMEOUT_SECONDS = 120.0
+DEFAULT_TIER = "pro"
+_ON = ("on", "true", "1", "yes")
+
+
+def _on(name: str) -> bool:
+    return bool(name) and os.getenv(name, "").strip().lower() in _ON
+
+
+def enabled(agent_id: str) -> bool:
+    """True only when the master switch AND this endpoint's own flag are on. An agent that is not wired here (no flag) is never enabled."""
+    return _on(MASTER_ENV) and _on(ENDPOINT_ENVS.get(agent_id, ""))
+
+
+def timeout_seconds() -> float:
+    """COS_TIMEOUT_SECONDS, default DEFAULT_TIMEOUT_SECONDS. A blank, non-numeric, non-finite or non-positive value is the default (never an unbounded wait); the most is MAX_TIMEOUT_SECONDS."""
+    raw = os.getenv(TIMEOUT_ENV, "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+    return min(value, MAX_TIMEOUT_SECONDS) if math.isfinite(value) and value > 0 else DEFAULT_TIMEOUT_SECONDS
+
+
+def effective_tier(value: Any) -> str:
+    """The tier to use: "pro" when none was given (blank counts as none), else the known tier name, with an unrecognised one failing closed to "free" (the registry's rule)."""
+    return normalize_tier(value) if isinstance(value, str) and value.strip() else DEFAULT_TIER
+
+
+
+def select_slice(plan: Any, agent_id: str) -> tuple[dict[str, Any] | None, str]:
+    """
+    (the sub-task for ``agent_id``, why) from a plan-only decomposition, or (None, why not). Only a "ready" plan whose execution_mode is "plan_only" has sub-tasks to pick from. EXACTLY one
+    sub-task must be assigned to the agent (two would have to be merged, and guessing is worse than the baseline), and it must have no dependencies (it would presuppose another
+    agent's findings, which a plan-only run never produced). Pure; NEVER RAISES.
+    """
+    try:
+        if not isinstance(plan, dict) or plan.get("execution_mode") != "plan_only" or plan.get("status") != "ready":
+            return None, "the plan is not a decomposition"
+        tasks = ((plan.get("decomposition") or {}).get("sub_tasks")) or []
+        mine = [t for t in tasks if isinstance(t, dict) and t.get("assigned_agent") == agent_id]
+        if not mine:
+            return None, f"no sub-task is assigned to {agent_id}"
+        if len(mine) > 1:
+            return None, f"{len(mine)} sub-tasks are assigned to {agent_id}; the whole request is used"
+        task = mine[0]
+        if task.get("dependencies"):
+            return None, "the sub-task depends on another agent's findings, which a plan-only run does not produce"
+        if not isinstance(task.get("description"), str) or not task["description"].strip():
+            return None, "the sub-task has no description"
+        return task, "one independent sub-task is assigned to this agent"
+    except Exception as exc:
+        logger.warning("cos_gateway: the sub-tasks could not be read (%s); the whole request is used", type(exc).__name__)
+        return None, "the sub-tasks could not be read"
+
+
+@dataclass
+class Prepared:
+    """What an endpoint needs after the gateway: the message to ask, the tier, the plan (or None) and why."""
+
+    message: str
+    tier: str
+    plan: dict[str, Any] | None = None
+    sub_task: dict[str, Any] | None = None
+    note: str = ""
+    plan_kwargs: dict[str, Any] = field(default_factory=dict)  # {"execution_plan": plan} only when there IS a plan, so with the switch off the agent call is what it always was
+
+
+async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: list[dict[str, Any]], user_id: str) -> dict[str, Any] | None:
+    """The plan-only plan, or None. NEVER RAISES. The Chief of Staff is imported only here, so with the switches off it is never imported."""
+    try:
+        from app.orchestration.chief_of_staff import orchestrate_request
+
+        plan = await asyncio.wait_for(asyncio.to_thread(orchestrate_request, query, tier, history, user_id, False), timeout=timeout_seconds())
+        if not isinstance(plan, dict):
+            raise TypeError("the Chief of Staff returned something that is not a plan")
+        return plan
+    except Exception as exc:  # includes asyncio.TimeoutError. The message is not logged: it can carry request text.
+        logger.warning("CoS failed for %s (%s); it answers without a plan", agent_id.upper(), type(exc).__name__)
+        print(f"CoS failed for {agent_id.upper()} ({type(exc).__name__}); it answers without a plan", flush=True)
+        return None
+
+
+async def prepare(agent_id: str, message: str, user_tier: Any, history: list[dict[str, Any]], user_id: str = "unknown") -> Prepared:
+    """
+    Everything the endpoint needs before it calls its agent. Switched off, or the Chief of Staff failed: the user's message, the tier, and no plan. Otherwise the plan, annotated with the slice
+    when one was taken. NEVER RAISES.
+    """
+    tier = effective_tier(user_tier)
+    prepared = Prepared(message=message, tier=tier)
+    try:
+        if not enabled(agent_id):
+            return prepared
+        plan = await _ask_chief_of_staff(agent_id, message, tier, history, user_id)
+        if plan is None:
+            prepared.note = "the Chief of Staff failed or timed out: no plan"
+            return prepared
+        task, why = select_slice(plan, agent_id)
+        if task is not None:
+            plan = {**plan, "endpoint_sub_task": {"sub_task_id": task.get("sub_task_id"), "assigned_agent": agent_id, "constraints": dict(task.get("constraints") or {}),
+                                                  "instruction_replaced": True, "original_query_chars": len(message)}}
+            prepared.message, prepared.sub_task = task["description"].strip(), task
+        prepared.plan, prepared.note = plan, why
+        prepared.plan_kwargs = {"execution_plan": plan}
+        sliced = task.get("sub_task_id") if task else None
+        logger.info("CoS plan for %s: status=%s type=%s mode=%s agents=%s slice=%s", agent_id.upper(), plan.get("status"), plan.get("query_type"), plan.get("execution_mode"),
+                    plan.get("selected_agents"), sliced)
+        print(f"CoS plan for {agent_id.upper()}: status={plan.get('status')} type={plan.get('query_type')} mode={plan.get('execution_mode')} "
+              f"agents={plan.get('selected_agents')} slice={sliced}", flush=True)
+    except Exception as exc:  # the gateway must never break an endpoint
+        logger.error("cos_gateway: could not prepare %s (%s); the endpoint answers as it did before", agent_id, type(exc).__name__)
+        return Prepared(message=message, tier=tier)
+    return prepared

@@ -13,7 +13,7 @@ app/orchestration/parallel_executor.execute_plan (independent ones in parallel, 
 ``parallel_execution``. Any other tier or type, a destructive request, or ANY failure of the decomposer gives the standard single-agent plan, exactly as in Phase 1. This file
 never calls a specialist itself: the executor does.
 
-Only the pilot in api/cto.py imports this module (a test pins that); it uses the internal tier, which is NOT decomposed, so the pilot is unchanged. It is separate from the
+Only the API layer imports this module: api/cto.py (the pilot, internal tier, NOT decomposed) and api/cos_gateway.py (the CAO, COO and CMO endpoints, plan-only); a test pins that. It is separate from the
 live app/orchestration/orchestrator_agent.py (V1.1, used by the consultation and the executor), which it does not change or replace.
 
 WHAT THE MODEL DECIDES AND WHAT CODE DECIDES. Haiku picks ONE LABEL for the request and nothing else. Everything that costs money or grants power is plain code applied to
@@ -613,8 +613,13 @@ def _decomposition_summary(sub_tasks: list[dict[str, Any]], reason: str, calls: 
 
 
 # ----------------------------------------------------------------------------------------------------------- the entry point
-def orchestrate_request(query: str, user_tier: str, history: list | None = None, user_id: str | None = None) -> dict[str, Any]:
+def orchestrate_request(query: str, user_tier: str, history: list | None = None, user_id: str | None = None, execute: bool = True) -> dict[str, Any]:
     """
+    ``execute`` (default True: every existing caller is unchanged). With ``execute=False`` this is PLAN-ONLY: the request is classified, routed, limited, optimised and memory-gated, and
+    (Enterprise and Consultation) DECOMPOSED, but no SharedContext is created, no specialist is called, nothing is synthesized and nothing is written to a whiteboard. The plan comes back
+    with ``execution_mode`` "plan_only" when it holds two or more sub-tasks, and ``parallel_execution``, ``synthesis`` and ``final_response`` are None. The direct agent endpoints use this:
+    they answer the request themselves and need the plan, not a second run of the same specialists.
+
     Phase 3: after the parallel execution, ENTERPRISE and CONSULTATION plans with several sub-tasks are SYNTHESIZED (synthesizer.synthesize: one Sonnet call that reads the shared
     context). The plan then also carries ``synthesis`` (the text, status, contributing_agents, per-agent confidence and evidence, gaps, llm_calls) and ``final_response`` (the
     synthesized text; the executor's labelled join if no synthesis could be made; None when nothing ran). A single-task plan never calls the synthesizer. ``user_id`` scopes the
@@ -657,6 +662,9 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     who = user_id.strip() if isinstance(user_id, str) and user_id.strip() else DEFAULT_USER_ID
     if len(sub_tasks) > 1 and refused:
         notes.append("The request was split into sub-tasks but its routing was refused, so nothing was run.")
+    elif len(sub_tasks) > 1 and not execute:
+        who_would = ", ".join(a.upper() for a in dict.fromkeys(t["assigned_agent"] for t in sub_tasks))
+        notes.append(f"Decomposed into {len(sub_tasks)} sub-tasks for {who_would}; plan only: no specialist was run.")
     elif len(sub_tasks) > 1:
         try:
             parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who))
@@ -670,7 +678,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
             notes.append(f"Synthesis {synthesis['status']} from {', '.join(a.upper() for a in synthesis['contributing_agents']) or 'no agents'}.")
     final = synthesis["text"] if synthesis is not None else (parallel["synthesis_payload"]["combined_text"] or None) if parallel is not None else None
     return {
-        "execution_mode": "parallel" if parallel is not None else "single",
+        "execution_mode": "parallel" if parallel is not None else "plan_only" if (len(sub_tasks) > 1 and not execute and not refused) else "single",
         "decomposition": decomposition,
         "parallel_execution": parallel,
         "synthesis": synthesis,

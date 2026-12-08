@@ -25,9 +25,12 @@ ALL_URLS = [s.url for _, s in reg.all_sources()]
 
 
 class ShapeTests(unittest.TestCase):
-    def test_there_are_exactly_the_four_domains_in_a_fixed_order(self):
-        self.assertEqual(reg.domain_keys(), ("aquaculture_general", "fish_health", "aquaculture_technology", "scholar_academic"))
+    def test_there_are_exactly_the_seven_domains_in_a_fixed_order(self):
+        self.assertEqual(reg.domain_keys(), ("aquaculture_general", "fish_health", "aquaculture_technology", "scholar_academic", "geopolitics", "climate_change", "aqua_economics"))
         self.assertEqual(reg.DOMAINS, reg.domain_keys())
+        self.assertEqual(reg.CORE_DOMAINS + reg.STRATEGIC_DOMAINS, reg.DOMAINS)
+        self.assertEqual(reg.CORE_DOMAINS, ("aquaculture_general", "fish_health", "aquaculture_technology", "scholar_academic"))  # the first four are exactly what they were
+        self.assertEqual(reg.STRATEGIC_DOMAINS, ("geopolitics", "climate_change", "aqua_economics"))
 
     def test_every_domain_has_queries_sources_a_target_and_a_known_requester(self):
         for key, config in reg.REGISTRY.items():
@@ -78,6 +81,55 @@ class ShapeTests(unittest.TestCase):
         caps = reg.REGISTRY["fish_health"].reliability_caps
         self.assertLess(caps["industry_report"], 0.60)
         self.assertEqual(reg.REGISTRY["aquaculture_general"].reliability_caps, {})
+
+
+class StrategicDomainTests(unittest.TestCase):
+    """geopolitics, climate_change and aqua_economics: what each reads, and that the trust ladder puts an IPCC or WTO page above a news article."""
+
+    def source_names(self, key):
+        return {s.name for s in reg.REGISTRY[key].sources}
+
+    def test_each_strategic_domain_lists_the_sources_the_brief_names(self):
+        self.assertTrue({"World Trade Organization", "FAO GLOBEFISH"} <= self.source_names("geopolitics"))
+        self.assertTrue({"IPCC", "NOAA Fisheries Climate Change"} <= self.source_names("climate_change"))
+        self.assertTrue({"World Bank Commodity Markets", "World Bank Open Knowledge Repository"} <= self.source_names("aqua_economics"))
+        for key in ("geopolitics", "aqua_economics"):  # the brief names news outlets for these two; climate_change is agencies and journals only
+            self.assertTrue(any(s.source_type == "industry_report" for s in reg.REGISTRY[key].sources), f"{key} has no trade news source")
+
+    def test_each_strategic_domain_covers_the_topics_the_brief_names(self):
+        text = {key: " ".join(reg.REGISTRY[key].queries).lower() for key in reg.STRATEGIC_DOMAINS}
+        for word in ("trade", "regulation", "supply chain"):
+            self.assertIn(word, text["geopolitics"])
+        for word in ("sea level", "salinity", "temperature", "extreme weather"):
+            self.assertIn(word, text["climate_change"])
+        for word in ("fish prices", "feed", "demand", "investment"):
+            self.assertIn(word, text["aqua_economics"])
+
+    def test_intergovernmental_sources_outrank_trade_news_in_every_strategic_domain(self):
+        for key in reg.STRATEGIC_DOMAINS:
+            config = reg.REGISTRY[key]
+            official = [s.reliability for s in config.sources if s.source_type in ("document", "peer_reviewed")]
+            trade = [s.reliability for s in config.sources if s.source_type == "industry_report"]
+            if trade:  # climate_change has none: its ceiling is still checked below
+                self.assertGreater(min(official), max(trade), key)
+            self.assertLessEqual(config.reliability_caps["industry_report"], 0.60, key)
+            self.assertLessEqual(config.reliability_caps["blog"], 0.30, key)
+
+    def test_ipcc_is_the_most_trusted_source_in_climate_change_and_says_it_is_unconfirmed(self):
+        best = max(reg.REGISTRY["climate_change"].sources, key=lambda s: s.reliability)
+        self.assertEqual(best.name, "IPCC")
+        self.assertIn("NOT CONFIRMED", reg.IPCC.notes)  # the site refused an automated check: the registry says so rather than claiming it was verified
+
+    def test_the_strategic_domains_are_asked_for_with_a_requester_the_queue_knows(self):
+        for key in reg.STRATEGIC_DOMAINS:
+            self.assertIn(reg.REGISTRY[key].requester, fetch_queue.REQUESTERS)
+
+    def test_a_curated_strategic_page_finds_its_source(self):
+        self.assertEqual(reg.find_source("https://www.wto.org/english/tratop_e/rulesneg_e/fish_e/fish_e.htm")[1].name, "World Trade Organization")
+        self.assertEqual(reg.find_source("https://www.fao.org/in-action/globefish/news/x")[1].name, "FAO GLOBEFISH")
+        self.assertEqual(reg.find_source("https://www.fao.org/climate-change/en/news")[1].name, "FAO Climate Change")
+        self.assertEqual(reg.find_source("https://www.ipcc.ch/report/ar6/wg2/")[1].name, "IPCC")
+        self.assertEqual(reg.find_source("https://www.worldbank.org/en/research/commodity-markets/x")[1].name, "World Bank Commodity Markets")
 
 
 class VocabularyPinTests(unittest.TestCase):

@@ -64,7 +64,8 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(self.kind("https://www.biorxiv.org/content/x"), ("document", 0.45, "preprint"))
 
     def test_trade_magazines_are_industry_reports(self):
-        self.assertEqual(self.kind("https://www.thefishsite.com/articles/x"), ("industry_report", 0.60, "trade"))
+        self.assertEqual(self.kind("https://www.seafoodsource.com/news/x"), ("industry_report", 0.60, "trade"))  # a trade magazine that is not curated
+        self.assertEqual(self.kind("https://www.thefishsite.com/articles/x"), ("industry_report", 0.60, "curated"))  # curated for the strategic domains: same type and score
         self.assertEqual(self.kind("https://www.globalseafood.org/advocate/x"), ("industry_report", 0.60, "curated"))
 
     def test_blogs_social_platforms_and_wikis_score_low(self):

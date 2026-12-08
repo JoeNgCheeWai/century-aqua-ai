@@ -161,12 +161,16 @@ async def get_cao_result(
     memory: bool = True,
     tools: bool = True,
     user_tier: str | None = None,
+    execution_plan: dict | None = None,
 ) -> CAOResult:
     """
     Generate a strategic AI_CAO response and record it for accountability.
 
     ``user_tier`` is the caller's subscription tier. Only Enterprise and Consultation get the record_prediction tool (prediction_tools.py) and its prompt rule; with no tier (the
     default, and every existing caller) the CAO answers exactly as before, with no formal tracking.
+
+    ``execution_plan`` (optional): the orchestration plan the endpoint got from the Chief of Staff. A "ready" plan removes the tools it switched off from the list the model is offered
+    and refuses a call to one (exec_tools.plan_disabled_tools), and is recorded in the audit row's telemetry. Nothing else changes. None (the default) is exactly the old behaviour.
 
     The system prompt is the Executive Constitution FIRST, then the CAO's role
     prompt, then (when RAG finds something) the retrieved excerpts. The answer is
@@ -209,7 +213,7 @@ async def get_cao_result(
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the CAO's read-only tools (exec_tools). A cross-check review gets none, exactly as before.
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages,
-                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources))
+                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources), execution_plan=execution_plan)
     else:
         response = await llm_cache.create(
             _get_client(),
@@ -291,6 +295,7 @@ async def get_cao_result(
 
     audit_id = None
     if audit:
+        plan_meta = exec_tools.plan_execution_meta(AGENT_ID, execution_plan, outcome, model_used=model_id)  # None with no plan: the row is then recorded exactly as before
         audit_id, _ = await audit_module.record_response(
             AGENT_ID,
             user_id,
@@ -302,6 +307,7 @@ async def get_cao_result(
             scenarios=parsed.scenarios,
             pre_consultation_requests=parsed.pre_consultation_requests,
             authorization_request=authorization_request,
+            **({"execution_meta": plan_meta} if plan_meta is not None else {}),
         )
     # COO-LED APPROVAL (ships OFF): code sends animals, chemicals, statutory reporting and money to the CEO, always (exec_approval). Never raises.
     note = ""

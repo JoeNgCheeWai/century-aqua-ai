@@ -91,6 +91,11 @@ class ExecOutcome:
     user_id: str = ""
     rag_sources: list[str] = field(default_factory=list)
     predictions: list[dict[str, Any]] = field(default_factory=list)
+    # THE ORCHESTRATION PLAN (the Chief of Staff's execution plan, passed by the endpoint when ENABLE_CHIEF_OF_STAFF is on): what it really did to THIS answer's tool list.
+    # Facts for the audit record, written by code in tool_loop and never by the model. All empty when no plan was given.
+    plan_tools_offered: list[str] = field(default_factory=list)
+    plan_tools_removed: list[str] = field(default_factory=list)
+    plan_refused_calls: list[str] = field(default_factory=list)
     inventory_rows: int = 0
     cost_rows: int = 0
     farm_rows: int = 0
@@ -357,22 +362,128 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
         return _result(block, "ERROR: the read could not be completed", True)
 
 
+# ------------------------------------------------------------------------------------------------ the orchestration plan: tools it switched off
+COS_TOOL_DISABLED = "Tool not available: {name} is switched off for this request by the orchestration limits. Carry on without it."
+PLAN_MEMORY_GATED = ("gated", "already_off")  # the memory_gate decisions that mean "this kind of request may not write a memory"
+COS_META_NOTES = 5
+
+
+def _strs(value: Any, limit: int, width: int = 120) -> list[str]:
+    """The text items of a list (at most ``limit``, each cut to ``width``); anything else is []. Keeps what goes into the audit record plain and bounded."""
+    return [item[:width] for item in value[:limit] if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def plan_disabled_tools(role: str, execution_plan: Any) -> set[str]:
+    """
+    The tool names an orchestration plan switches OFF for ``role`` on this answer. An empty set (so nothing changes) for no plan, a plan that is not "ready" (a refused request
+    constrains nothing) or one that cannot be read. NEVER RAISES. Two sources, both written by code in the plan:
+      * ``constraints.disabled_tools`` (or a top-level ``disabled_tools``): applies when the plan SELECTED this role (or names no agents). A plan constrains the agents it chose, so a
+        factual question sent to the CAO, which the plan gave to Dr. Aqua, does not borrow Dr. Aqua's list. A tool the plan's own ``tools_by_agent`` still allows this role is kept:
+        the flat list is the union over every selected agent, and one agent's switch-off must not become another's.
+      * ``save_memory``, whenever ``memory_gate.decision`` is "gated" or "already_off": the memory controller said this TYPE of request may not write a memory, and that is true whichever
+        agent answers. In "shadow" mode the decision is "shadow" and nothing is removed.
+    """
+    try:
+        if not isinstance(execution_plan, dict) or execution_plan.get("status") != "ready":
+            return set()
+        raw = execution_plan.get("constraints") if isinstance(execution_plan.get("constraints"), dict) else {}
+        listed = raw.get("disabled_tools") if isinstance(raw.get("disabled_tools"), list) else execution_plan.get("disabled_tools")
+        selected = execution_plan.get("selected_agents")
+        disabled: set[str] = set()
+        if isinstance(listed, list) and (not isinstance(selected, list) or role in selected):
+            by_agent = raw.get("tools_by_agent") if isinstance(raw.get("tools_by_agent"), dict) else {}
+            kept = set(_strs(by_agent.get(role), 200))
+            disabled |= {t for t in listed if isinstance(t, str)} - kept
+        gate = execution_plan.get("memory_gate")
+        if isinstance(gate, dict) and gate.get("decision") in PLAN_MEMORY_GATED:
+            disabled.add(memory_tools.SAVE_TOOL)
+        return disabled
+    except Exception as exc:  # a plan must never fail an answer
+        logger.warning("exec_tools: the orchestration plan could not be read (%s); no tool is removed", type(exc).__name__)
+        return set()
+
+
+def _slice_record(value: Any) -> dict[str, Any] | None:
+    """The gateway's note that an agent was asked a sub-task instead of the user's message, bounded and plain; None when there is none."""
+    if not isinstance(value, dict):
+        return None
+    limits = value.get("constraints") if isinstance(value.get("constraints"), dict) else {}
+    return {"sub_task_id": str(value.get("sub_task_id") or "")[:20], "instruction_replaced": bool(value.get("instruction_replaced")),
+            "original_query_chars": value.get("original_query_chars") if isinstance(value.get("original_query_chars"), int) else None,
+            "max_tool_rounds": limits.get("max_tool_rounds"), "max_output_tokens": limits.get("max_output_tokens")}
+
+
+def cos_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str) -> dict[str, Any] | None:
+    """
+    The Chief of Staff's side of the audit record, stored under AgentAuditLog.executionMeta["chief_of_staff"] in the CTO pilot's shape: WHAT IT DECIDED (the plan, summarised) next to
+    WHAT THIS AGENT DID (the tools really offered and removed, the calls refused). None when no plan was given, so the stored telemetry stays exactly as it was. Plain JSON, bounded, no
+    query text and no answer text. ``not_enforced`` says honestly which limits of the plan were only recorded: here only TOOL AVAILABILITY is enforced. NEVER RAISES.
+    """
+    if not isinstance(execution_plan, dict):
+        return None
+    try:
+        constraints = execution_plan.get("constraints") if isinstance(execution_plan.get("constraints"), dict) else {}
+        gate = execution_plan.get("memory_gate") if isinstance(execution_plan.get("memory_gate"), dict) else {}
+        split = execution_plan.get("decomposition") if isinstance(execution_plan.get("decomposition"), dict) else {}
+        parallel = execution_plan.get("parallel_execution") if isinstance(execution_plan.get("parallel_execution"), dict) else {}
+        return {
+            "enforced": execution_plan.get("status") == "ready",
+            "role": role,
+            "plan": {
+                "status": execution_plan.get("status"), "query_type": execution_plan.get("query_type"), "classification_source": execution_plan.get("classification_source"),
+                "user_tier": execution_plan.get("user_tier"), "selected_agents": _strs(execution_plan.get("selected_agents"), 6, 40), "execution_mode": execution_plan.get("execution_mode"),
+                "high_risk": execution_plan.get("high_risk"), "estimated_cost_weight": execution_plan.get("estimated_cost_weight"), "confidence_score": execution_plan.get("confidence_score"),
+                "router": execution_plan.get("router"), "notes": _strs(execution_plan.get("notes"), COS_META_NOTES, 300),
+                "constraints": {"max_tool_rounds": constraints.get("max_tool_rounds"), "max_output_tokens": constraints.get("max_output_tokens"),
+                                "allowed_tools": _strs(constraints.get("allowed_tools"), 40, 60), "disabled_tools": _strs(constraints.get("disabled_tools"), 40, 60),
+                                "model_override": constraints.get("model_override")},
+                "memory_gate": {"decision": gate.get("decision"), "mode": gate.get("mode"), "gated_agents": _strs(gate.get("gated_agents"), 6, 40), "reason": str(gate.get("reason") or "")[:300]},
+                "decomposition": {"decomposed": split.get("decomposed"), "sub_task_count": split.get("sub_task_count"), "reason": str(split.get("reason") or "")[:200]},
+                "parallel_status": parallel.get("status"),
+                # Set by the endpoint's gateway when this agent was asked its slice of a decomposition INSTEAD of the user's own message: which sub-task, and its limits.
+                "endpoint_sub_task": _slice_record(execution_plan.get("endpoint_sub_task")),
+            },
+            "applied": {"tools_offered": list(outcome.plan_tools_offered), "tools_removed": list(outcome.plan_tools_removed), "refused_calls": list(outcome.plan_refused_calls),
+                        "model": model_used, "model_switched": False, "not_enforced": ["max_tool_rounds", "max_output_tokens", "model_override"]},
+        }
+    except Exception as exc:  # the audit row must never be lost to this
+        logger.warning("exec_tools: the orchestration audit record could not be built (%s); the answer is recorded without it", type(exc).__name__)
+        return None
+
+
+def plan_execution_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str) -> dict[str, Any] | None:
+    """The ``execution_meta`` an agent hands to audit.record_response: {"chief_of_staff": cos_meta(...)}, or None when no plan was given (the row is then recorded exactly as before)."""
+    meta = cos_meta(role, execution_plan, outcome, model_used=model_used)
+    return {"chief_of_staff": meta} if meta is not None else None
+
+
 async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, system: str, messages: list[dict],
                     extra_tools: list[dict] | None = None, extra_handler: Any = None, log_suffix: str = "", user_tier: str | None = None, user_id: str = "",
-                    rag_sources: list[str] | None = None) -> tuple[Any, ExecOutcome]:
+                    rag_sources: list[str] | None = None, execution_plan: dict | None = None) -> tuple[Any, ExecOutcome]:
     """
     ONE answer with the role's read-only tools on offer. ``extra_tools``/``extra_handler`` let the CMO keep its generate_image tool in the same
     loop: the handler gets a tool_use block and returns a tool_result or None. Bounded by MAX_TOOL_ROUNDS, then one last call with tools off.
     ``user_tier`` is the caller's tier. Only for the CAO and COO on Enterprise or Consultation is record_prediction ADDED to the tools; with no tier (every existing caller) the list is exactly
     SPECS[role], as before. ``user_id`` and ``rag_sources`` are kept on the outcome for the prediction tool.
+    ``execution_plan`` (optional, from the endpoint when the orchestration layer is on): the tools it switches off (plan_disabled_tools) are REMOVED from the list the model is offered AND
+    refused if the model calls one anyway (a prompt is not a gate). Only tool availability is enforced. With no plan nothing changes: same tools, same loop, byte for byte.
     """
     outcome = ExecOutcome(role, user_tier=user_tier, user_id=user_id or "", rag_sources=list(rag_sources or []))
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
         return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
 
     predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
-    common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": [*(extra_tools or []), *SPECS[role], *predictive]}
-    log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix + (" (prediction tracking on)" if predictive else ""))
+    disabled = plan_disabled_tools(role, execution_plan)  # empty with no plan
+    on_offer = [*(extra_tools or []), *SPECS[role], *predictive]
+    tools = [t for t in on_offer if t.get("name") not in disabled]
+    if execution_plan is not None:
+        outcome.plan_tools_offered = [t["name"] for t in tools]
+        outcome.plan_tools_removed = [t["name"] for t in on_offer if t.get("name") in disabled]
+    common: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system}
+    if tools:  # every tool switched off: no list at all (an empty one is not a valid request)
+        common["tools"] = tools
+    removed_note = f" (removed by the orchestration plan: {outcome.plan_tools_removed})" if outcome.plan_tools_removed else ""
+    log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix + (" (prediction tracking on)" if predictive else "") + removed_note)
     convo = list(messages)
     response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):
@@ -381,6 +492,11 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
         results = []
         for block in response.content:
             if getattr(block, "type", None) != "tool_use":
+                continue
+            if getattr(block, "name", None) in disabled:  # switched off by the plan, called anyway: refused in code, never run
+                logger.warning("exec_tools: %s refused for %s, the orchestration plan switched it off for this request", block.name, role)
+                outcome.plan_refused_calls.append(str(block.name))
+                results.append(_result(block, COS_TOOL_DISABLED.format(name=block.name), True))
                 continue
             done = await handle_block(role, block, outcome)
             if done is None and extra_handler is not None:

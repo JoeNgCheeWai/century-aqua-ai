@@ -1,11 +1,14 @@
 """
-The FETCH ORCHESTRATOR: fills the four knowledge domains on a schedule, emptiest domain first (Phase 2 of the fetcher orchestration).
+The FETCH ORCHESTRATOR: fills the knowledge domains on a schedule, emptiest domain first (Phase 2 of the fetcher orchestration).
 
     schedule_fetch_cycle()   reads the coverage, ranks the domains, and calls prioritize_domain for each one that needs documents (at most MAX_DOMAINS_PER_CYCLE).
     prioritize_domain(...)   puts a few of a domain's topics on the EXISTING fetch queue (app/governance/fetch_queue.py) as FetchRequest rows.
     execute_fetch_cycle()    takes the orchestrator's own PENDING requests, searches the domain's curated sources, and ingests every result through the EXISTING
                              web_ingest.ingest_to_rag with epistemic tags worked out by app/orchestration/epistemic_tagger.py.
-    run_fetch_cycle()        schedule, then execute: what the daily endpoint calls.
+    run_fetch_cycle()        schedule, then execute: what the daily endpoint calls. It feeds the four CORE domains.
+    run_full_sweep()         the STRATEGIC sweep: geopolitics, climate_change and aqua_economics, which the 48-hour job (fetch_scheduler.py) calls. It queues topics for those
+                             domains and runs them, with a pause between searches, and writes one ``fetch_sweep`` audit row and the line "Fetched X geopolitics, Y climate, Z
+                             economics docs.". It uses the same switches, queue, ingest and tags as the daily cycle: only the domains, the pause and the log differ.
 
 HOW IT USES THE EXISTING QUEUE. A FetchRequest has a query, a requester and a priority, and no URL column. The orchestrator marks its own requests with a query prefix,
 ``[orch:<domain>] <topic>``, and reads the domain back from it when the request is run. The executives' requests (no prefix) are never touched. The curated sources of
@@ -24,6 +27,11 @@ THE RULES, ALL IN CODE:
     counts, and every cycle writes one AdminAuditLog row (action ``fetch_cycle``).
   * ONE AT A TIME per process (a flag). Two processes are kept apart by fetch_queue.claim, which only one caller can win per request.
   * run_fetch_cycle schedules NOTHING while fetching is switched off, so requests that could not be run never pile up in the queue the executives share.
+  * RATE LIMITED. Between two searches the cycle waits ``source_delay()`` seconds (FETCH_SOURCE_DELAY_SECONDS, default 5, never above 60). A search is the only call to an outside
+    service a request makes: the page text comes back in the search result, so the pages themselves are not fetched by us. The pause is therefore between SEARCH calls.
+  * THE DAILY CYCLE AND THE SWEEP DO NOT SHARE DOMAINS. schedule_fetch_cycle feeds the four core domains only (its ``domains`` default), because the three strategic ones start at
+    zero documents and would otherwise always rank first and starve them. run_full_sweep feeds the strategic three and ignores coverage: news and prices age, so a count that has
+    reached its target is not a reason to stop reading them. It is bounded instead (MAX_FETCHES_PER_SWEEP searches, at most 5 pages each).
 Nothing here raises into its caller: a problem is a field in the result.
 """
 
@@ -31,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -52,6 +61,12 @@ MAX_NEW_PER_HIGH_DOMAIN = 2
 MAX_PENDING_PER_DOMAIN = 3
 MAX_FETCHES_PER_CYCLE = 3
 MIN_RELIABILITY = 0.45  # a result whose class of source scores under this is not ingested: blogs (0.40) and an unclassified page (0.40) never get in
+SOURCE_DELAY_ENV = "FETCH_SOURCE_DELAY_SECONDS"
+DEFAULT_SOURCE_DELAY, MAX_SOURCE_DELAY = 5.0, 60.0
+SWEEP_TOPICS_PER_DOMAIN = 2  # topics queued per strategic domain in one sweep
+MAX_FETCHES_PER_SWEEP = 6  # searches one sweep may run (2 for each of the 3 strategic domains)
+SWEEP_ACTION = "fetch_sweep"
+SWEEP_LABELS = {registry.DOMAIN_GEOPOLITICS: "geopolitics", registry.DOMAIN_CLIMATE: "climate", registry.DOMAIN_ECONOMICS: "economics"}  # the words of the summary line
 _MARK_RE = re.compile(r"^\[orch:([a-z][a-z0-9_]{0,39})\] (.+)$")
 
 _running = False  # True while run_fetch_cycle is working in this process (a plain flag, not a Lock: a Lock made at import can bind to the wrong event loop)
@@ -201,19 +216,20 @@ async def prioritize_domain(domain: str, config: registry.DomainConfig | None = 
     return result
 
 
-async def schedule_fetch_cycle() -> ScheduleResult:
+async def schedule_fetch_cycle(domains: tuple[str, ...] | None = None) -> ScheduleResult:
     """
     Rank the domains by how far each is from its target (coverage_tracker) and queue topics for the emptiest ones: at most MAX_DOMAINS_PER_CYCLE domains, the
     furthest-behind first, each at the priority its coverage deserves (HIGH, MED or LOW). A covered domain gets nothing. When coverage cannot be counted NOTHING is queued
-    and ``ok`` is False with the reason. Never raises.
+    and ``ok`` is False with the reason. ``domains`` limits which domains may be queued; it defaults to the CORE four (the strategic three belong to run_full_sweep). Never raises.
     """
     try:
         report = await coverage_tracker.get_coverage()
         if not report.ok:
             return ScheduleResult(False, report.error, report.as_dict())
+        allowed = set(registry.CORE_DOMAINS if domains is None else domains)
         priorities = coverage_tracker.adjust_priorities(report.domains)
         results = []
-        for item in coverage_tracker.rank_domains(report.domains)[:MAX_DOMAINS_PER_CYCLE]:
+        for item in [d for d in coverage_tracker.rank_domains(report.domains) if d.domain in allowed][:MAX_DOMAINS_PER_CYCLE]:
             how_many = MAX_NEW_PER_HIGH_DOMAIN if priorities[item.domain] == "HIGH" else MAX_NEW_PER_DOMAIN
             results.append(await prioritize_domain(item.domain, None, priority=priorities[item.domain], how_many=how_many))
         return ScheduleResult(True, coverage=report.as_dict(), domains=results)
@@ -286,10 +302,33 @@ async def _run_request(request: dict[str, Any]) -> RequestOutcome:
     return outcome
 
 
-async def execute_fetch_cycle(max_requests: int = MAX_FETCHES_PER_CYCLE) -> ExecuteResult:
+def source_delay() -> float:
     """
-    Run the orchestrator's own PENDING requests, highest priority first, at most ``max_requests`` (never more than MAX_FETCHES_PER_CYCLE). Each is claimed atomically
-    (a request another process already took is skipped), searched on the domain's curated hosts, screened, and ingested through web_ingest with its epistemic tags.
+    Seconds to wait between two searches (the calls to an outside service): FETCH_SOURCE_DELAY_SECONDS, default 5, at most MAX_SOURCE_DELAY. An unset, negative, non-numeric
+    or non-finite value is the default, never a silent zero: a typo must not remove the rate limit. 0 is accepted when written on purpose (for a test or a paid plan).
+    """
+    raw = os.getenv(SOURCE_DELAY_ENV, "").strip()
+    if not raw:
+        return DEFAULT_SOURCE_DELAY
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SOURCE_DELAY
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_SOURCE_DELAY
+    return min(value, MAX_SOURCE_DELAY)
+
+
+async def _pause(seconds: float) -> None:
+    """The wait between two searches. Its own function so a test can replace it and see how long the cycle WOULD have waited."""
+    await asyncio.sleep(seconds)
+
+
+async def execute_fetch_cycle(max_requests: int = MAX_FETCHES_PER_CYCLE, *, domains: tuple[str, ...] | None = None, cap: int = MAX_FETCHES_PER_CYCLE) -> ExecuteResult:
+    """
+    Run the orchestrator's own PENDING requests, highest priority first, at most ``max_requests`` (never more than ``cap``, which is MAX_FETCHES_PER_CYCLE unless the sweep raises
+    it to its own bound). ``domains`` limits which domains' requests run (None: any registered domain). Each is claimed atomically (a request another process already took is
+    skipped), searched on the domain's curated hosts, screened, and ingested through web_ingest with its epistemic tags. Between two searches it waits source_delay() seconds.
     Does nothing, and says why, when fetching is switched off or there is no Tavily key. Never raises.
     """
     try:
@@ -303,11 +342,16 @@ async def execute_fetch_cycle(max_requests: int = MAX_FETCHES_PER_CYCLE) -> Exec
         if pending is None:
             return ExecuteResult(False, "the fetch queue is not available")
         result = ExecuteResult(True)
+        allowed = None if domains is None else set(domains)
+        limit = max(0, min(int(max_requests), int(cap)))
         for request in pending:
-            if len(result.outcomes) >= max(0, min(int(max_requests), MAX_FETCHES_PER_CYCLE)):
+            if len(result.outcomes) >= limit:
                 break
-            if parse_request(request["query"]) is None:
+            parsed = parse_request(request["query"])
+            if parsed is None or (allowed is not None and parsed[0] not in allowed):
                 continue
+            if result.outcomes:
+                await _pause(source_delay())  # the rate limit: one search, then a pause, then the next
             if not await db.run(fetch_queue.claim, request["id"]):
                 continue  # another process won it
             result.outcomes.append(await _run_request(request))
@@ -356,7 +400,7 @@ async def run_fetch_cycle() -> dict[str, Any]:
         if reason:
             return {"started": False, "reason": reason}
         schedule = await schedule_fetch_cycle()
-        execute = await execute_fetch_cycle()
+        execute = await execute_fetch_cycle(domains=registry.CORE_DOMAINS)  # the strategic three belong to run_full_sweep
         await _log({"scheduled": schedule.added, "ran": len(execute.outcomes), "ingested": execute.ingested, "schedule_ok": schedule.ok,
                     "note": "" if schedule.ok else schedule.error[:120], "requests": [o.as_dict() for o in execute.outcomes]})
         return {"started": True, "schedule": schedule.as_dict(), "execute": execute.as_dict()}
@@ -366,3 +410,58 @@ async def run_fetch_cycle() -> dict[str, Any]:
     finally:
         _running = False
 
+
+
+# ------------------------------------------------------------------------------------------------------------------------ the strategic sweep (every 48 hours)
+def sweep_summary(counts: dict[str, int]) -> str:
+    """The one line every sweep logs: "Fetched X geopolitics, Y climate, Z economics docs." Counts are NEW documents only (a duplicate is not one). Pure."""
+    return "Fetched " + ", ".join(f"{int(counts.get(key, 0))} {label}" for key, label in SWEEP_LABELS.items()) + " docs."
+
+
+def _sweep_log_sync(entry: dict[str, Any]) -> None:
+    with db.transaction() as conn:
+        conn.cursor().execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+                              (ACTOR_ID, SWEEP_ACTION, "FetchRequest", "", db.json_param(entry)))
+
+
+async def _log_sweep(entry: dict[str, Any]) -> None:
+    print(f"fetch sweep: {entry['summary']} (new={entry['new_documents']} duplicates={entry['duplicates']} ran={entry['ran']} {entry.get('note', '')})", flush=True)
+    if not db.is_configured():
+        return
+    try:
+        await asyncio.wait_for(db.run(_sweep_log_sync, entry), timeout=4.0)
+    except Exception as exc:  # best-effort: a sweep is never blocked by its log
+        logger.error("fetch_orchestrator: could not log the sweep (%s)", type(exc).__name__)
+
+
+async def run_full_sweep() -> dict[str, Any]:
+    """
+    One STRATEGIC sweep: queue topics for geopolitics, climate_change and aqua_economics, run them (a pause of source_delay() seconds between searches), ingest every result through
+    web_ingest with its epistemic tags, and log "Fetched X geopolitics, Y climate, Z economics docs." to the console and to the audit trail (action ``fetch_sweep``).
+    Same gates as the daily cycle: nothing happens (and nothing is queued) while KNOWLEDGE_INGEST is off or there is no Tavily key. A page already in the knowledge base is a duplicate
+    and is not counted. Shares the one-at-a-time flag with run_fetch_cycle. Never raises. Returns {started, reason, counts, new_documents, duplicates, ran, summary, schedule_ok}.
+    """
+    global _running
+    empty = {key: 0 for key in SWEEP_LABELS}
+    if _running:
+        return {"started": False, "reason": "a fetch cycle is already running in this process", "counts": empty, "new_documents": 0}
+    _running = True
+    try:
+        reason = blocked_reason()
+        if reason:
+            return {"started": False, "reason": reason, "counts": empty, "new_documents": 0}
+        queued = [await prioritize_domain(key, None, priority="MED", how_many=SWEEP_TOPICS_PER_DOMAIN) for key in registry.STRATEGIC_DOMAINS]
+        execute = await execute_fetch_cycle(MAX_FETCHES_PER_SWEEP, domains=registry.STRATEGIC_DOMAINS, cap=MAX_FETCHES_PER_SWEEP)
+        counts = {key: sum(len(o.ingested) for o in execute.outcomes if o.domain == key) for key in SWEEP_LABELS}
+        duplicates = sum(o.duplicates for o in execute.outcomes)
+        schedule_ok = not any(q.skipped.startswith("could not") or "not available" in q.skipped for q in queued)
+        entry = {"summary": sweep_summary(counts), "counts": counts, "new_documents": sum(counts.values()), "duplicates": duplicates, "ran": len(execute.outcomes),
+                 "queued": sum(len(q.added) for q in queued), "schedule_ok": schedule_ok, "note": "" if execute.ran else execute.reason[:120],
+                 "requests": [o.as_dict() for o in execute.outcomes]}
+        await _log_sweep(entry)
+        return {"started": True, "reason": execute.reason, **{k: entry[k] for k in ("counts", "new_documents", "duplicates", "ran", "summary", "schedule_ok")}}
+    except Exception as exc:
+        logger.error("fetch_orchestrator: the sweep failed (%s)", type(exc).__name__)
+        return {"started": False, "reason": f"the sweep failed ({type(exc).__name__})", "counts": empty, "new_documents": 0}
+    finally:
+        _running = False

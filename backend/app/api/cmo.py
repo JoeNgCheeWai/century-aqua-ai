@@ -33,7 +33,8 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from app.agents.cmo_agent import AGENT_ID, get_cmo_result
-from app.api.cao import CAORequest, CAOResponse
+from app.api import cos_gateway
+from app.api.cao import CAOResponse, ExecutiveRequest
 from app.api.cto import ExecutionPlan, PlainSummary
 from app.api.security import require_actor, require_agent_active, require_cmo_key
 from app.governance import audit
@@ -41,7 +42,7 @@ from app.governance import audit
 router = APIRouter()
 
 # Same request shape as the other executives, under a CMO name for readability and for OpenAPI.
-CMORequest = CAORequest
+CMORequest = ExecutiveRequest  # the CAO's request plus the optional user_tier (default "pro")
 
 
 class CMOAuthorizationRequest(BaseModel):
@@ -90,7 +91,10 @@ async def cmo(
         if epoch is not None and request.reset_epoch is not None and request.reset_epoch < epoch:
             history_dicts, history_discarded = [], True
 
-        result = await get_cmo_result(request.message, history_dicts, user_id=user_id, model_tier=request.model)
+        # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CMO on, else nothing is called). Built from the history the CMO will
+        # really see. A failure or timeout is logged and the CMO answers as before. The CMO has no prediction tool, so it gets the plan but not the tier: get_cmo_result takes no user_tier.
+        prepared = await cos_gateway.prepare(AGENT_ID, request.message, request.user_tier, history_dicts, user_id)
+        result = await get_cmo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, **prepared.plan_kwargs)
         return CMOResponse(
             response=result.reply,
             reply=result.reply,
