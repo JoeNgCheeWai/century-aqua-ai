@@ -819,5 +819,703 @@ class DecisionLogOnTheRealDbTests(WithDb):
         self.assertGreater(ctl._log_skip_until, 0.0)
 
 
+# ================================================================================================ 5. THE ORCHESTRATION MEMORY CONTROLLER (app/orchestration/memory_controller.py)
+# Everything above tests app/memory/controller.py, the gate on the executives' own save_memory/search_memory calls. Everything BELOW tests the Chief of Staff's layer on top of it
+# (write-gating by query type, consolidation into distilled rules, prediction resolution, epistemic weights) and its integration with the Phase 4 learning cycle and the Chief of
+# Staff. No database, no network, no model: episodes, outcomes and the archiver are injected, and the params file is a temp file.
+import json  # noqa: E402
+import re  # noqa: E402
+import tempfile  # noqa: E402
+from datetime import datetime, timedelta  # noqa: E402
+
+from app.orchestration import chief_of_staff as cos  # noqa: E402
+from app.orchestration import memory_controller as mc  # noqa: E402
+from app.orchestration import optimization_engine as oe  # noqa: E402
+from tests.test_optimization_engine import row, runs  # noqa: E402,F401  (synthetic audit rows in the shape the CTO pilot writes)
+
+T0 = datetime(2026, 12, 8, 12, 0, 0)
+LESSON = {"title": "Pond 3 ammonia", "insight": "Pond 3 ammonia spikes follow evening feeds; an aeration fix resolved it twice because DO fell below 4 mg/L.", "context": "Seen on two incidents."}
+
+
+def mem_mode(value="on", archive=None):
+    env = {mc.MODE_ENV: value}
+    if archive is not None:
+        env[mc.ARCHIVE_ENV] = archive
+    return mock.patch.dict(os.environ, env)
+
+
+class McHarness:
+    """A MemoryController over a temp params file, with injected episodes, outcomes and archiver, and an audit list."""
+
+    def __init__(self, episodes=None, outcomes=None, archive_ok=True):
+        self._folder = tempfile.TemporaryDirectory()
+        self.store = oe.ParamStore(Path(self._folder.name) / "params.json")
+        self.audit, self.archived, self.episodes, self.outcomes, self.archive_ok = [], [], episodes or [], outcomes or {}, archive_ok
+        self.controller = mc.MemoryController(store=self.store, episodes=lambda owner: self.episodes if owner == mc.POOL_USER_ID else [],
+                                              outcome=lambda p: self.outcomes.get(p["id"]), archiver=self._archive, audit=self.audit.append)
+
+    def _archive(self, vector_id, actor, reason):
+        self.archived.append((vector_id, actor, reason))
+        return self.archive_ok
+
+    def decisions(self):
+        return [e["decision"] for e in self.audit]
+
+    def close(self):
+        self._folder.cleanup()
+
+
+def episode(n, role="CAO", insight=None, title=None):
+    return {"vectorId": f"mem-{n:032x}", "role": role, "title": title or "Pond 3 ammonia spike after evening feed", "context": "",
+            "insight": insight or "Pond 3 ammonia spikes after the evening feed and an aeration fix resolved it", "createdAt": T0 - timedelta(days=30 - n)}
+
+
+class WriteGateTests(unittest.TestCase):
+    def test_routine_code_and_chitchat_never_reach_episodic_memory(self):
+        for query_type in ("routine_code", "chitchat"):
+            for agent in ("cto", "cao", "coo", "cmo", "cso"):
+                self.assertFalse(mc.should_save_memory(query_type, agent, LESSON), (query_type, agent))
+                self.assertFalse(mc.should_save_memory(query_type, agent), (query_type, agent))  # plan time too: no content is needed to know
+
+    def test_factual_and_analytical_requests_do_not_write_either(self):
+        for query_type in ("factual", "analytical"):
+            self.assertFalse(mc.should_save_memory(query_type, "cao", LESSON), query_type)
+
+    def test_a_strategic_request_may_write_a_real_lesson(self):
+        self.assertTrue(mc.should_save_memory("strategic", "cao", LESSON))
+        self.assertTrue(mc.should_save_memory("strategic", "coo"))  # plan time: no content yet
+        self.assertTrue(mc.should_save_memory("strategic", "cao", {"title": "t", "insight": "Never feed shrimp after dark in summer because DO falls below 4 mg/L overnight."}))
+
+    def test_a_strategic_request_still_cannot_save_routine_content(self):
+        for content in ({"title": "Fixed a typo", "insight": "Fixed a typo in a comment.", "context": ""}, {"title": "", "insight": "   "}, {"title": "x", "insight": ""}, "", 7, [], {}):
+            self.assertFalse(mc.should_save_memory("strategic", "cao", content), repr(content))
+
+    def test_an_unknown_query_type_or_agent_fails_closed(self):
+        for query_type in ("complex_code", "", None, 7, "STRATEGIC"):
+            self.assertFalse(mc.should_save_memory(query_type, "cao", LESSON), repr(query_type))
+        for agent in ("ceo", "", None, 5):
+            self.assertFalse(mc.should_save_memory("strategic", agent, LESSON), repr(agent))
+
+    def test_the_gate_never_raises_and_a_gate_fault_does_not_lose_a_strategic_lesson(self):
+        with mock.patch.object(mc.ctl, "salience", side_effect=RuntimeError("boom")), self.assertLogs("app.orchestration.memory_controller", level="ERROR"):
+            self.assertTrue(mc.should_save_memory("strategic", "cao", LESSON))  # fails OPEN, as the executives' own gate does
+            self.assertFalse(mc.should_save_memory("routine_code", "cao", LESSON))  # but never opens for a routine request
+
+    def test_a_blocked_write_logs_the_exact_line_the_brief_asks_for(self):
+        h = McHarness()
+        self.addCleanup(h.close)
+        with self.assertLogs("app.orchestration.memory_controller", level="INFO") as logs:
+            self.assertFalse(h.controller.should_save_memory("routine_code", "cto", LESSON))
+        self.assertIn("Memory write gated by controller for query type: routine_code", "\n".join(logs.output))
+        self.assertEqual(mc.GATE_LOG_MESSAGE.format(query_type="chitchat"), "Memory write gated by controller for query type: chitchat")
+
+    def test_an_allowed_write_logs_nothing(self):
+        h = McHarness()
+        self.addCleanup(h.close)
+        with self.assertNoLogs("app.orchestration.memory_controller", level="INFO"):
+            self.assertTrue(h.controller.should_save_memory("strategic", "cao", LESSON))
+
+    def test_the_gates_query_types_are_the_chief_of_staffs(self):
+        self.assertEqual(mc.QUERY_TYPES, cos.QUERY_TYPES)
+        self.assertEqual(mc.WRITE_ALLOWED_TYPES, {"strategic"})
+
+
+class SourceWeightMathTests(unittest.TestCase):
+    def test_accuracy_of_a_boolean_a_number_and_a_label(self):
+        self.assertEqual((mc.score_prediction(True, True), mc.score_prediction(True, False)), (1.0, 0.0))
+        self.assertEqual(mc.score_prediction(2.0, 2.0, 1.0), 1.0)
+        self.assertEqual(mc.score_prediction(2.0, 2.5, 1.0), 0.5)  # half the tolerance off
+        self.assertEqual(mc.score_prediction(2.0, 5.0, 1.0), 0.0)  # beyond the tolerance
+        self.assertEqual((mc.score_prediction("Rise ", "rise"), mc.score_prediction("rise", "fall")), (1.0, 0.0))
+
+    def test_an_outcome_that_cannot_be_compared_is_none_never_a_guess(self):
+        for args in ((2.0, 2.0, None), (2.0, 2.0, 0), (2.0, 2.0, -1), (True, 1), (1, True), ("a", 1), (None, 1, 1), (2.0, "x", 1), (float("nan"), 1.0, 1), ("", "")):
+            self.assertIsNone(mc.score_prediction(*args), args)
+
+    def test_a_confident_miss_costs_more_than_a_hedged_one_and_the_step_is_bounded(self):
+        confident, hedged = mc.adjusted_factor(1.0, 0.0, 90), mc.adjusted_factor(1.0, 0.0, 55)
+        self.assertLess(confident, hedged)
+        self.assertGreaterEqual(confident, 1.0 - mc.MISS_STEP)
+        self.assertEqual(mc.adjusted_factor(1.0, 0.0, 100), round(1.0 - mc.MISS_STEP, 4))
+
+    def test_a_hit_only_restores_a_discount_and_the_factor_stays_in_bounds(self):
+        self.assertEqual(mc.adjusted_factor(1.0, 1.0, 90), 1.0)  # never above 1.0
+        self.assertGreater(mc.adjusted_factor(0.8, 1.0, 90), 0.8)
+        value = 1.0
+        for _ in range(50):
+            value = mc.adjusted_factor(value, 0.0, 100)
+        self.assertEqual(value, mc.FACTOR_MIN)
+        self.assertEqual(mc.adjusted_factor("junk", 0.0, None), mc.adjusted_factor(1.0, 0.0, None))
+
+    def test_the_two_signals_combine_without_undoing_each_other(self):
+        entry = mc.apply_component(None, reception=0.9)
+        self.assertEqual((entry["reception_factor"], entry["prediction_factor"], entry["factor"]), (0.9, 1.0, 0.9))
+        entry = mc.apply_component(entry, prediction=0.8)
+        self.assertEqual((entry["reception_factor"], entry["prediction_factor"], entry["factor"]), (0.9, 0.8, 0.72))
+        self.assertEqual(mc.apply_component(entry, reception=0.95)["prediction_factor"], 0.8)  # the reception update kept the prediction signal
+        self.assertEqual(mc.apply_component({"factor": 0.85})["reception_factor"], 0.85)  # an entry from before the split counts as reception
+        self.assertEqual(mc.apply_component({"reception_factor": 0.1, "prediction_factor": 0.1})["factor"], mc.FACTOR_MIN)
+
+    def test_the_constants_agree_with_the_phase_4_engine(self):
+        self.assertEqual((mc.FACTOR_MIN, mc.FACTOR_MAX, mc.FACTOR_STEP), (oe.SOURCE_FACTOR_MIN, oe.SOURCE_FACTOR_MAX, oe.MAX_SOURCE_STEP))
+
+
+class PredictionTests(unittest.TestCase):
+    def setUp(self):
+        self.h = McHarness()
+        self.addCleanup(self.h.close)
+        self.c = self.h.controller
+        self.due = T0 + timedelta(days=14)
+
+    def record(self, **over):
+        args = dict(user_id="u1", claim="Ammonia in pond 3 will stay under 1 mg/L", predicted=0.8, resolution_date=self.due, source_id="Blog X", tier="enterprise",
+                    tolerance=0.5, metric={"kind": "water_quality", "parameter": "ammonia", "site": "pond 3"}, confidence_pct=90, agent_id="cao", now=T0)
+        args.update(over)
+        with mem_mode():
+            return self.c.record_prediction(**args)
+
+    def test_a_prediction_is_stored_with_a_resolution_date_and_a_measurable_outcome(self):
+        pid = self.record()
+        saved = json.loads(self.h.store.path.read_text(encoding="utf-8"))["predictions"][pid]
+        self.assertEqual((saved["status"], saved["predicted"], saved["tolerance"], saved["resolution_date"][:10], saved["source_id"]), ("open", 0.8, 0.5, "2026-12-22", "Blog X"))
+        self.assertEqual(saved["metric"], {"kind": "water_quality", "parameter": "ammonia", "site": "pond 3"})
+        self.assertIn("prediction_recorded", self.h.decisions())
+
+    def test_a_prediction_that_cannot_be_measured_or_resolved_in_time_is_refused(self):
+        for over in ({"tolerance": None}, {"tolerance": 0}, {"resolution_date": T0 - timedelta(days=1)}, {"resolution_date": T0}, {"resolution_date": "not a date"},
+                     {"resolution_date": T0 + timedelta(days=mc.MAX_RESOLUTION_DAYS + 1)}, {"claim": " "}, {"source_id": None}, {"user_id": ""}, {"predicted": None},
+                     {"predicted": " "}, {"metric": {"kind": "water_quality"}}):
+            with self.assertRaises(mc.MemoryControlError, msg=str(over)):
+                self.record(**over)
+
+    def test_only_enterprise_and_consultation_may_store_predictions(self):
+        for tier in ("free", "pro", "internal", "platinum", None):
+            with self.assertRaises(mc.MemoryControlError, msg=str(tier)):
+                self.record(tier=tier)
+        self.assertTrue(self.record(tier="consultation").startswith("pred-"))
+
+    def test_the_queue_of_open_predictions_is_bounded(self):
+        with mock.patch.object(mc, "MAX_OPEN_PREDICTIONS", 2):
+            self.record()
+            self.record()
+            with self.assertRaises(mc.MemoryControlError):
+                self.record()
+
+    def test_resolving_returns_an_accuracy_score_after_the_date_and_stores_it(self):
+        pid = self.record()
+        with mem_mode():
+            score = self.c.resolve_prediction(pid, 0.9, now=self.due + timedelta(days=1))  # off by 0.1 of a 0.5 tolerance
+        self.assertEqual(score, 0.8)
+        saved = self.c.get_prediction(pid)
+        self.assertEqual((saved["status"], saved["accuracy"], saved["actual"], saved["weight_applied"]), ("resolved", 0.8, 0.9, False))
+
+    def test_nothing_is_resolved_before_its_resolution_date(self):
+        pid = self.record()
+        with mem_mode(), self.assertRaises(mc.PredictionNotDue):
+            self.c.resolve_prediction(pid, 0.9, now=self.due - timedelta(seconds=1))
+        self.assertEqual(self.c.get_prediction(pid)["status"], "open")
+        with mem_mode():
+            self.assertEqual(self.c.resolve_prediction(pid, 0.8, now=self.due), 1.0)  # on the date itself it is due
+
+    def test_a_prediction_resolves_once_and_an_unknown_id_is_an_error(self):
+        pid = self.record()
+        with mem_mode():
+            first = self.c.resolve_prediction(pid, 0.8, now=self.due)
+            again = self.c.resolve_prediction(pid, 99.0, now=self.due + timedelta(days=3))  # a later, different outcome changes nothing
+            self.assertEqual((first, again), (1.0, 1.0))
+            for bad in ("pred-nope", None, 5):
+                with self.assertRaises(mc.UnknownPrediction):
+                    self.c.resolve_prediction(bad, 1.0, now=self.due)
+
+    def test_an_outcome_of_the_wrong_kind_leaves_the_prediction_open(self):
+        pid = self.record()
+        with mem_mode(), self.assertRaises(mc.MemoryControlError):
+            self.c.resolve_prediction(pid, "high", now=self.due)
+        self.assertEqual(self.c.get_prediction(pid)["status"], "open")
+
+    def test_shadow_computes_but_stores_nothing_and_off_refuses(self):
+        pid = self.record()
+        with mem_mode("shadow"):
+            self.assertEqual(self.c.resolve_prediction(pid, 0.8, now=self.due), 1.0)
+            self.assertTrue(self.c.record_prediction("u1", "claim", True, self.due, "Blog X", tier="enterprise", now=T0).startswith("shadow-"))  # a shadow id, nothing stored
+        self.assertEqual(self.c.get_prediction(pid)["status"], "open")
+        with mem_mode("off"), self.assertRaises(mc.MemoryControlError):
+            self.c.resolve_prediction(pid, 0.8, now=self.due)
+
+    def test_only_predictions_past_their_date_are_due_oldest_first(self):
+        early, late = self.record(resolution_date=T0 + timedelta(days=2)), self.record(resolution_date=T0 + timedelta(days=9))
+        self.assertEqual(self.c.due_predictions(now=T0 + timedelta(days=1)), [])
+        self.assertEqual([p["id"] for p in self.c.due_predictions(now=T0 + timedelta(days=3))], [early])
+        self.assertEqual([p["id"] for p in self.c.due_predictions(now=T0 + timedelta(days=10))], [early, late])
+
+
+class EpistemicWeightTests(unittest.TestCase):
+    def setUp(self):
+        self.h = McHarness()
+        self.addCleanup(self.h.close)
+        self.c = self.h.controller
+
+    def update(self, source, accuracy, **over):
+        args = dict(confidence_pct=90, tier="enterprise", prediction_id=None)
+        args.update(over)
+        with mem_mode():
+            return self.c.update_epistemic_weight(source, accuracy, **args)
+
+    def test_a_failed_prediction_lowers_the_sources_weight_and_a_confirmed_one_restores_it(self):
+        miss = self.update("Blog X", 0.0)
+        self.assertEqual((miss["applied"], miss["old_factor"], miss["new_factor"]), (True, 1.0, 0.91))  # 0.10 x (1 - 0) x 0.90
+        self.assertEqual(self.c.source_factor("Blog X"), 0.91)
+        hit = self.update("Blog X", 1.0)
+        self.assertGreater(hit["new_factor"], hit["old_factor"])
+        self.assertLessEqual(hit["new_factor"], 1.0)
+
+    def test_a_high_confidence_claim_from_a_low_reliability_source_is_downgraded_after_failed_predictions(self):
+        # BEFORE: the claim is stated at 90% (High), and the source has no learned history.
+        before = mc.downgrade_claim(90, self.c.source_factor("Blog X"))
+        self.assertEqual((before["effective_pct"], before["band_after"], before["downgraded"]), (90, "High", False))
+        # Three of its confident predictions resolve and all fail.
+        for n in range(3):
+            self.update("Blog X", 0.0, confidence_pct=90, prediction_id=f"pred-{n}")
+        factor = self.c.source_factor("Blog X")
+        after = mc.downgrade_claim(90, factor)
+        self.assertLess(factor, 0.75)
+        self.assertEqual((after["claimed_pct"], after["band_before"], after["band_after"], after["downgraded"]), (90, "High", "Medium", True))
+        self.assertLess(after["effective_pct"], 75)  # below the High band cutoff
+
+    def test_a_hedged_miss_moves_the_weight_less_than_a_confident_one(self):
+        hedged, sure = self.update("Hedger", 0.0, confidence_pct=55), self.update("Sure", 0.0, confidence_pct=95)
+        self.assertLess(hedged["old_factor"] - hedged["new_factor"], sure["old_factor"] - sure["new_factor"])
+        self.assertEqual((hedged["new_factor"], sure["new_factor"]), (0.945, 0.905))
+
+    def test_the_same_prediction_moves_a_weight_only_once(self):
+        first = self.update("Blog X", 0.0, prediction_id="pred-1")
+        again = self.update("Blog X", 0.0, prediction_id="pred-1")
+        self.assertEqual((first["applied"], again["applied"]), (True, False))
+        self.assertEqual(self.c.source_factor("Blog X"), first["new_factor"])
+        self.assertIn("already", again["reason"])
+
+    def test_the_weight_never_leaves_its_bounds_and_never_rises_above_one(self):
+        for n in range(60):
+            self.update("Blog X", 0.0, confidence_pct=100, prediction_id=f"m{n}")
+        self.assertEqual(self.c.source_factor("Blog X"), mc.FACTOR_MIN)
+        for n in range(200):
+            self.update("Good", 1.0, prediction_id=f"h{n}")
+        self.assertEqual(self.c.source_factor("Good"), 1.0)
+
+    def test_only_enterprise_and_consultation_calibrate(self):
+        for tier in ("free", "pro", "internal", "platinum", None):
+            result = self.update("Blog X", 0.0, tier=tier)
+            self.assertFalse(result["applied"], tier)
+            self.assertIn("enterprise and consultation", result["reason"])
+        self.assertEqual(self.c.source_factor("Blog X"), 1.0)
+        self.assertTrue(self.update("Blog X", 0.0, tier="consultation")["applied"])
+
+    def test_a_bad_score_or_source_changes_nothing_and_never_raises(self):
+        for source, score in (("Blog X", None), ("Blog X", -0.1), ("Blog X", 1.5), ("Blog X", True), ("Blog X", "high"), ("", 0.0), (None, 0.0), ("Blog X", float("nan"))):
+            self.assertFalse(self.update(source, score)["applied"], (source, score))
+        self.assertEqual(self.c.source_factor("Blog X"), 1.0)
+
+    def test_shadow_and_off_compute_or_refuse_but_store_nothing(self):
+        with mem_mode("shadow"):
+            result = self.c.update_epistemic_weight("Blog X", 0.0, confidence_pct=90, tier="enterprise")
+        self.assertEqual((result["applied"], result["new_factor"]), (False, 0.91))
+        self.assertEqual(self.c.source_factor("Blog X"), 1.0)
+        with mem_mode("off"):
+            self.assertFalse(self.c.update_epistemic_weight("Blog X", 0.0, tier="enterprise")["applied"])
+
+    def test_the_decision_is_audited_with_the_numbers_and_never_text(self):
+        self.update("Blog X", 0.0, prediction_id="pred-9")
+        entry = next(e for e in self.h.audit if e["decision"] == "epistemic_weight_updated")
+        self.assertEqual((entry["source"], entry["old_factor"], entry["new_factor"], entry["accuracy"], entry["claimed_confidence"]), ("Blog X", 1.0, 0.91, 0.0, 90))
+
+
+class ConsolidationTests(unittest.TestCase):
+    def setUp(self):
+        self.h = McHarness(episodes=[episode(n) for n in range(1, 5)])
+        self.addCleanup(self.h.close)
+        self.c = self.h.controller
+
+    def consolidate(self, mode_value="on", archive=None, tier="enterprise", user=mc.POOL_USER_ID):
+        with mem_mode(mode_value, archive):
+            return self.c.consolidate_episodes(user, tier=tier, now=T0)
+
+    def rules(self):
+        return json.loads(self.h.store.path.read_text(encoding="utf-8"))["rules"] if self.h.store.path.exists() else {}
+
+    def test_similar_episodes_become_one_distilled_rule_and_the_raw_ones_are_untouched_by_default(self):
+        report = self.consolidate()
+        rules = list(self.rules().values())
+        self.assertEqual(len(rules), 1)
+        self.assertEqual((rules[0]["episodes"], rules[0]["status"], rules[0]["owner"], rules[0]["role"]), (4, "active", mc.POOL_USER_ID, "CAO"))
+        self.assertIn("ammonia spikes after the evening feed", rules[0]["rule"])
+        self.assertIn("distilled from 4 similar episodes", rules[0]["rule"])
+        self.assertEqual(self.h.archived, [])  # the archive switch is off: the raw episodes are not even archived
+        self.assertIn("NOT archived", report)
+        self.assertIn("never deleted", report)
+
+    def test_with_the_archive_switch_on_the_raw_episodes_are_archived_after_the_rule_is_saved(self):
+        order = []
+        self.h.controller._archiver = lambda sig, actor, reason: order.append(bool(self.rules())) or True
+        report = self.consolidate(archive="on")
+        self.assertEqual(order, [True] * 4)  # the rule was already on disk each time an episode was archived
+        self.assertIn("4 raw episode(s) archived (kept, never deleted)", report)
+
+    def test_archiving_is_a_soft_status_change_never_a_delete(self):
+        self.consolidate(archive="on")
+        self.assertEqual({a[0] for a in self.h.archived}, {episode(n)["vectorId"] for n in range(1, 5)})
+        self.assertTrue(all(a[1] == "chief_of_staff" and a[2].startswith("consolidated into rule-") for a in self.h.archived))
+        source = (BACKEND_DIR / "app" / "orchestration" / "memory_controller.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"(?i)\bDELETE\s+FROM\b", source))  # no SQL DELETE anywhere in the module
+        self.assertIn("ctl.archive(", source)  # it goes through the executives' soft archive
+
+    def test_a_failed_archive_leaves_that_episode_active_and_the_rule_saved(self):
+        h = McHarness(episodes=[episode(n) for n in range(1, 5)], archive_ok=False)
+        self.addCleanup(h.close)
+        with mem_mode("on", "on"):
+            report = h.controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=T0)
+        self.assertEqual(len(json.loads(h.store.path.read_text(encoding="utf-8"))["rules"]), 1)  # the rule stands
+        self.assertIn("4 could not be archived and stay active", report)
+
+    def test_a_retried_consolidation_refreshes_the_same_rule_and_does_not_duplicate_it(self):
+        self.consolidate()
+        self.consolidate()
+        self.assertEqual(len(self.rules()), 1)
+        self.assertEqual(mc.rule_id("p", ["b", "a"]), mc.rule_id("p", ["a", "b"]))  # the id depends on the episodes, not their order
+        self.assertNotEqual(mc.rule_id("p", ["a"]), mc.rule_id("q", ["a"]))
+
+    def test_a_few_or_dissimilar_episodes_distil_nothing(self):
+        mixed = [episode(1), episode(2, insight="Fish feed price rose in March", title="Feed price"), episode(3, insight="The aerator belt wore out", title="Belt")]
+        for episodes in ([episode(1), episode(2)], mixed):
+            h = McHarness(episodes=episodes)
+            self.addCleanup(h.close)
+            with mem_mode():
+                report = h.controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=T0)
+            self.assertIn("nothing to distil", report)
+            self.assertFalse(h.store.path.exists())
+
+    def test_only_enterprise_and_consultation_consolidate(self):
+        for tier in ("free", "pro", "internal", "platinum", None):
+            self.assertIn("enterprise and consultation", self.consolidate(tier=tier), tier)
+        self.assertEqual(self.rules(), {})
+        self.assertIn("distilled 1 rule", self.consolidate(tier="consultation"))
+
+    def test_shadow_saves_no_rule_and_archives_nothing_and_off_does_nothing(self):
+        self.assertIn("WOULD distil", self.consolidate("shadow", archive="on"))
+        self.assertEqual((self.rules(), self.h.archived), ({}, []))
+        self.assertIn("switched off", self.consolidate("off"))
+        self.assertIn("switched off", self.consolidate("nonsense"))  # a typo means off, never on
+        self.assertEqual((self.rules(), self.h.archived), ({}, []))
+
+    def test_a_tenant_is_never_handed_the_executive_pools_episodes(self):
+        self.assertIn("nothing to distil", self.consolidate(user="tenant-a"))
+        self.assertEqual(self.rules(), {})
+        self.assertIn("no user", self.c.consolidate_episodes(None, tier="enterprise"))
+
+    def test_a_persons_own_lessons_are_never_consolidated_or_archived(self):
+        h = McHarness(episodes=[episode(n, role="CEO") for n in range(1, 6)])
+        self.addCleanup(h.close)
+        with mem_mode("on", "on"):
+            self.assertIn("nothing to distil", h.controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=T0))
+        self.assertEqual(h.archived, [])
+
+    def test_a_broken_episode_source_never_raises(self):
+        self.h.controller._episodes = lambda owner: 1 / 0
+        with self.assertLogs("app.orchestration.memory_controller", level="ERROR"):
+            self.assertIn("could not read", self.consolidate())
+
+    def test_the_rule_quota_per_owner_is_bounded(self):
+        with mock.patch.object(mc, "MAX_RULES_PER_OWNER", 0):
+            self.assertIn("not saved", self.consolidate(archive="on"))
+        self.assertEqual(self.h.archived, [])  # nothing is archived without a rule to stand in for it
+
+
+class DistilledRulesAreWhatAgentsAreServedTests(unittest.TestCase):
+    def setUp(self):
+        self.h = McHarness(episodes=[episode(n) for n in range(1, 5)])
+        self.addCleanup(self.h.close)
+        with mem_mode("on"):
+            self.h.controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=T0)
+
+    def test_enterprise_and_consultation_are_served_the_rule_not_the_raw_episodes(self):
+        with mem_mode():
+            for tier in ("enterprise", "consultation"):
+                served = self.h.controller.rules_for(tier)
+                self.assertEqual(len(served), 1, tier)
+                self.assertEqual(set(served[0]), {"id", "rule", "episodes", "role"})  # no raw vector ids, no raw text
+                self.assertEqual(served[0]["episodes"], 4)
+
+    def test_other_tiers_off_and_other_owners_are_served_nothing(self):
+        with mem_mode():
+            for tier in ("free", "pro", "internal", None):
+                self.assertEqual(self.h.controller.rules_for(tier), [], tier)
+            self.assertEqual(self.h.controller.rules_for("enterprise", owner="tenant-a"), [])
+        with mem_mode("off"):
+            self.assertEqual(self.h.controller.rules_for("enterprise"), [])
+
+    def test_a_query_picks_the_matching_rule_and_the_limit_holds(self):
+        with mem_mode():
+            self.assertEqual(len(self.h.controller.rules_for("enterprise", query_words={"ammonia"})), 1)
+            self.assertEqual(self.h.controller.rules_for("enterprise", query_words={"salinity"}), [])
+            self.assertEqual(self.h.controller.rules_for("enterprise", limit=0), [])
+
+
+class TheDailyLearningCycleResolvesPredictionsTests(unittest.TestCase):
+    """optimization_engine.learn() calling the memory controller: only predictions past their resolution date, only the allowed tiers, weights into the shared params file."""
+
+    def setUp(self):
+        self.h = McHarness()
+        self.addCleanup(self.h.close)
+        self.audit = []
+        self.engine = oe.OptimizationEngine(store=self.h.store, history=lambda: [], audit=self.audit.append, claims=lambda: {}, memory=self.h.controller)
+        self.due = T0 + timedelta(days=5)
+
+    def predict(self, **over):
+        args = dict(user_id="u1", claim="Ammonia stays under 1 mg/L", predicted=0.8, resolution_date=self.due, source_id="Blog X", tier="enterprise", tolerance=0.5,
+                    metric={"kind": "water_quality", "parameter": "ammonia"}, confidence_pct=90, now=T0)
+        args.update(over)
+        with mem_mode():
+            return self.h.controller.record_prediction(**args)
+
+    def cycle(self, when, optimizer_mode="on", memory_mode="on"):
+        with mock.patch.dict(os.environ, {oe.MODE_ENV: optimizer_mode, mc.MODE_ENV: memory_mode}):
+            return self.engine.learn(now=when)
+
+    def stored(self):
+        return json.loads(self.h.store.path.read_text(encoding="utf-8"))
+
+    def test_a_failed_prediction_resolved_by_the_cycle_lowers_the_sources_weight_in_the_shared_file(self):
+        pid = self.predict()
+        self.h.outcomes[pid] = 3.0  # the farm data says ammonia was 3.0 mg/L: the prediction (0.8, tolerance 0.5) failed
+        summary = self.cycle(self.due + timedelta(days=1))
+        self.assertEqual((summary["memory"]["resolved"], summary["memory"]["weights_updated"]), (1, 1))
+        saved = self.stored()
+        self.assertEqual(saved["predictions"][pid]["status"], "resolved")
+        self.assertTrue(saved["predictions"][pid]["weight_applied"])
+        self.assertEqual((saved["sources"]["Blog X"]["prediction_factor"], saved["sources"]["Blog X"]["factor"]), (0.91, 0.91))
+        self.assertIn("epistemic_weight_updated", self.h.decisions())  # the controller's own decision, with the numbers
+        self.assertIn("memory_cycle", [e["decision"] for e in self.audit])  # and the engine's summary of the memory step
+
+    def test_a_prediction_is_not_touched_before_its_resolution_date(self):
+        pid = self.predict()
+        self.h.outcomes[pid] = 3.0  # the data is already there, but the date has not passed
+        summary = self.cycle(self.due - timedelta(hours=1))
+        self.assertEqual((summary["memory"]["due"], summary["memory"]["resolved"]), (0, 0))
+        self.assertEqual(self.stored()["predictions"][pid]["status"], "open")
+        self.assertNotIn("Blog X", self.stored()["sources"])
+
+    def test_with_no_outcome_data_the_prediction_waits_and_moves_nothing(self):
+        pid = self.predict()
+        summary = self.cycle(self.due + timedelta(days=1))
+        self.assertEqual((summary["memory"]["due"], summary["memory"]["waiting_for_data"], summary["memory"]["resolved"]), (1, 1, 0))
+        self.assertEqual(self.h.controller.get_prediction(pid)["status"], "open")
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 1.0)
+
+    def test_a_prediction_that_never_gets_data_expires_without_moving_a_weight(self):
+        pid = self.predict()
+        summary = self.cycle(self.due + timedelta(days=mc.EXPIRE_AFTER_DAYS + 1))
+        self.assertEqual(summary["memory"]["expired"], 1)
+        self.assertEqual(self.h.controller.get_prediction(pid)["status"], "expired")
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 1.0)
+
+    def test_a_confirmed_prediction_does_not_lower_the_weight_and_the_cycle_is_idempotent(self):
+        pid = self.predict()
+        self.h.outcomes[pid] = 0.8
+        self.cycle(self.due + timedelta(days=1))
+        again = self.cycle(self.due + timedelta(days=2))
+        self.assertEqual((again["memory"]["due"], again["memory"]["resolved"]), (0, 0))  # already resolved and applied: nothing is due
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 1.0)
+
+    def test_a_crash_between_resolving_and_weighting_is_finished_by_the_next_cycle(self):
+        pid = self.predict()
+        with mem_mode():
+            self.h.controller.resolve_prediction(pid, 3.0, now=self.due + timedelta(hours=1))  # resolved, but the weight update never ran
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 1.0)
+        self.assertEqual(self.cycle(self.due + timedelta(days=1))["memory"]["weights_updated"], 1)
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 0.91)
+        self.cycle(self.due + timedelta(days=2))
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 0.91)  # and a third cycle does not apply it twice
+
+    def test_a_prediction_stored_for_a_tier_that_may_not_calibrate_is_skipped(self):
+        pid = self.predict()
+        self.h.store.update(lambda data: data["predictions"][pid].__setitem__("tier", "pro"))  # a tampered or legacy entry
+        self.h.outcomes[pid] = 3.0
+        summary = self.cycle(self.due + timedelta(days=1))
+        self.assertEqual((summary["memory"]["skipped_tier"], summary["memory"]["resolved"]), (1, 0))
+        self.assertEqual(self.h.controller.source_factor("Blog X"), 1.0)
+
+    def test_the_cycle_keeps_the_reception_and_prediction_signals_apart(self):
+        self.engine._claims = lambda: {"Blog X": ["Rejected"] * 12 + ["Approved"] * 3}  # the Phase 4 reception signal
+        pid = self.predict()
+        self.h.outcomes[pid] = 3.0
+        self.cycle(self.due + timedelta(days=1))
+        entry = self.stored()["sources"]["Blog X"]
+        self.assertEqual((entry["reception_factor"], entry["prediction_factor"]), (0.95, 0.91))
+        self.assertEqual(entry["factor"], round(0.95 * 0.91, 4))
+
+    def test_the_constraint_learning_does_not_wipe_the_memory_sections(self):
+        pid = self.predict()
+        self.h.store.update(lambda data: data["rules"].__setitem__("rule-x", {"id": "rule-x", "owner": mc.POOL_USER_ID, "status": "active", "rule": "r"}))
+        self.engine._history = lambda: [row(rounds=1, cap=3) for _ in range(60)]
+        self.cycle(self.due - timedelta(days=1))
+        saved = self.stored()
+        self.assertIn("rule-x", saved["rules"])
+        self.assertIn(pid, saved["predictions"])
+        self.assertIn("routine_code", saved["constraints"])
+
+    def test_shadow_in_either_controller_reports_but_changes_nothing(self):
+        pid = self.predict()
+        self.h.outcomes[pid] = 3.0
+        for engine_mode, memory_mode in (("on", "shadow"), ("shadow", "on")):
+            summary = self.cycle(self.due + timedelta(days=1), optimizer_mode=engine_mode, memory_mode=memory_mode)
+            self.assertEqual((summary["memory"]["mode"], summary["memory"]["resolved"]), ("shadow", 0), (engine_mode, memory_mode))
+        self.assertEqual(self.h.controller.get_prediction(pid)["status"], "open")
+
+    def test_off_in_either_controller_skips_the_memory_step(self):
+        pid = self.predict()
+        self.h.outcomes[pid] = 3.0
+        for engine_mode, memory_mode in (("off", "on"), ("on", "off")):
+            summary = self.cycle(self.due + timedelta(days=1), optimizer_mode=engine_mode, memory_mode=memory_mode)
+            self.assertEqual(summary.get("memory", {}).get("resolved", 0), 0, (engine_mode, memory_mode))
+        self.assertEqual(self.h.controller.get_prediction(pid)["status"], "open")
+
+    def test_a_failing_memory_step_never_costs_the_constraint_learning(self):
+        self.h.controller.due_predictions = lambda *a, **k: 1 / 0
+        with self.assertLogs("app.orchestration.optimization_engine", level="ERROR"):
+            summary = self.cycle(self.due)
+        self.assertTrue(summary["saved"])
+        self.assertIn("memory_step_failed", [e["decision"] for e in self.audit])
+
+    def test_the_cycle_consolidates_the_executive_pool_when_everything_is_on(self):
+        self.h.episodes = [episode(n) for n in range(1, 5)]
+        summary = self.cycle(T0)
+        self.assertIn("distilled 1 rule", summary["memory"]["consolidation"])
+        self.assertEqual(len(self.stored()["rules"]), 1)
+
+
+class FakeRouter:
+    """The Haiku routing client (the same shape as in test_chief_of_staff): answers a scripted label."""
+
+    def __init__(self, reply):
+        self.calls, self.reply = [], reply
+        self.messages = SimpleNamespace(create=self._create)
+
+    def _create(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(content=[SimpleNamespace(type="text", text=self.reply)])
+
+
+class TheChiefOfStaffGatesMemoryWritesBeforeAnyAgentRunsTests(unittest.TestCase):
+    """orchestrate_request end to end with a REAL controller over a temp file; the routing model is a scripted fake and no agent is ever called."""
+
+    def setUp(self):
+        self.h = McHarness(episodes=[episode(n) for n in range(1, 5)])
+        self.addCleanup(self.h.close)
+        with mem_mode("on"):
+            self.h.controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=T0)  # one distilled rule is on file
+        patcher = mock.patch.object(mc, "get_controller", lambda: self.h.controller)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def plan(self, query, label, tier="enterprise", memory_mode="on"):
+        with mem_mode(memory_mode), mock.patch.dict(os.environ, {oe.MODE_ENV: "off"}), mock.patch.object(cos, "_client", FakeRouter(label)), \
+                mock.patch.object(cos, "_decomposer_client", FakeRouter('{"simple": true}')):
+            return cos.orchestrate_request(query, tier)
+
+    def test_a_routine_code_plan_is_gated_and_the_exact_log_line_is_written(self):
+        with self.assertLogs("app.orchestration.memory_controller", level="INFO") as logs:
+            p = self.plan("Fix the typo in the README heading", "routine_code")
+        self.assertEqual((p["status"], p["selected_agents"]), ("ready", ["cto"]))
+        self.assertIn("Memory write gated by controller for query type: routine_code", "\n".join(logs.output))  # the line the brief asks for
+        self.assertNotIn("save_memory", p["constraints"]["allowed_tools"])
+        self.assertNotIn("save_memory", p["constraints"]["tools_by_agent"]["cto"])
+        self.assertIn("save_memory", p["constraints"]["disabled_tools"])
+        # The Phase 1 tool policy had already switched save_memory off for routine_code, so the controller found nothing left to remove: the decision says so honestly.
+        self.assertEqual((p["memory_gate"]["decision"], p["memory_gate"]["gated_agents"]), ("already_off", ["cto"]))
+
+    def test_a_chitchat_or_factual_plan_is_gated_too(self):
+        for label, query in (("chitchat", "thanks, that helps a lot today"), ("factual", "what is the ideal dissolved oxygen for tilapia ponds")):
+            with self.assertLogs("app.orchestration.memory_controller", level="INFO") as logs:
+                p = self.plan(query, label)
+            self.assertIn(f"Memory write gated by controller for query type: {label}", "\n".join(logs.output))
+            self.assertNotIn("save_memory", p["constraints"]["allowed_tools"], label)
+
+    def test_a_strategic_plan_keeps_save_memory_and_logs_no_gate_line(self):
+        with self.assertNoLogs("app.orchestration.memory_controller", level="INFO"):
+            p = self.plan("5-year viability of a RAS farm in Vietnam", "strategic")
+        self.assertEqual(p["memory_gate"]["decision"], "allowed")
+        self.assertIn("save_memory", p["constraints"]["allowed_tools"])
+        self.assertNotIn("save_memory", p["constraints"]["disabled_tools"])
+
+    def test_a_gated_save_is_removed_from_a_plan_that_offered_it_for_only_the_agent_refused(self):
+        base = cos.generate_execution_constraints("strategic", ["cao", "coo"])
+        self.assertIn("save_memory", base["tools_by_agent"]["cao"])
+        with mem_mode("on"), mock.patch.object(mc, "should_save_memory", side_effect=lambda qt, agent, content=None: agent != "cao"):
+            constraints, record = cos._gate_memory("strategic", "enterprise", ["cao", "coo"], base, False)
+        self.assertEqual((record["decision"], record["gated_agents"]), ("gated", ["cao"]))
+        self.assertNotIn("save_memory", constraints["tools_by_agent"]["cao"])
+        self.assertIn("save_memory", constraints["tools_by_agent"]["coo"])  # only the agent the controller said no to
+        self.assertIn("save_memory", constraints["disabled_tools"])
+        self.assertIn("save_memory", base["tools_by_agent"]["cao"])  # the input plan was not modified
+
+    def test_shadow_decides_but_leaves_the_tools_alone_and_logs_no_gate_line(self):
+        base = cos.generate_execution_constraints("strategic", ["cao", "coo"])
+        with mem_mode("shadow"), mock.patch.object(mc, "should_save_memory", return_value=False), self.assertNoLogs("app.orchestration.memory_controller", level="INFO"):
+            constraints, record = cos._gate_memory("strategic", "enterprise", ["cao", "coo"], base, False)
+        self.assertEqual((record["decision"], constraints), ("shadow", base))
+
+    def test_off_and_refused_plans_are_left_alone(self):
+        self.assertEqual(self.plan("Fix the typo in the README heading", "routine_code", memory_mode="off")["memory_gate"]["decision"], "skipped")
+        refused = self.plan("5-year viability of a RAS farm", "strategic", tier="pro")
+        self.assertEqual((refused["status"], refused["memory_gate"]["decision"]), ("refused", "skipped"))
+
+    def test_the_distilled_rules_ride_on_the_plan_for_enterprise_and_consultation_only(self):
+        for tier in ("enterprise", "consultation"):
+            p = self.plan("5-year viability of a RAS farm in Vietnam", "strategic", tier=tier)
+            self.assertEqual(len(p["memory_gate"]["rules"]), 1, tier)
+            self.assertEqual(set(p["memory_gate"]["rules"][0]), {"id", "rule", "episodes", "role"})
+        self.assertEqual(self.plan("what is biofloc", "factual", tier="pro")["memory_gate"]["rules"], [])
+
+    def test_a_broken_controller_never_breaks_a_plan(self):
+        with mock.patch.object(mc, "get_controller", side_effect=RuntimeError("boom")), self.assertLogs("app.orchestration.chief_of_staff", level="ERROR"):
+            p = self.plan("5-year viability of a RAS farm", "strategic")
+        self.assertEqual((p["status"], p["memory_gate"]["decision"]), ("ready", "skipped"))
+        self.assertIn("save_memory", p["constraints"]["allowed_tools"])  # the plan's tools stand
+
+    def test_the_plan_is_plain_json_and_every_earlier_key_is_still_there(self):
+        p = self.plan("5-year viability of a RAS farm in Vietnam", "strategic")
+        json.dumps(p)
+        for key in ("status", "query_type", "constraints", "confidence_score", "optimization", "memory_gate", "synthesis", "final_response", "execution_mode"):
+            self.assertIn(key, p)
+
+
+class TheModuleStaysIsolatedTests(unittest.TestCase):
+    def test_no_agent_file_imports_it_and_it_calls_no_model(self):
+        source = (BACKEND_DIR / "app" / "orchestration" / "memory_controller.py").read_text(encoding="utf-8")
+        for name in ("anthropic", "llm_cache", "get_cto_answer", "cto_agent", "cao_agent", "memory_tools.save("):
+            self.assertNotIn(name, source)
+        for path in (BACKEND_DIR / "app" / "agents").glob("*.py"):
+            self.assertNotIn("orchestration.memory_controller", path.read_text(encoding="utf-8", errors="ignore"), path.name)
+
+    def test_it_is_a_separate_module_from_the_executives_controller(self):
+        self.assertIsNot(mc, ctl)
+        self.assertEqual(ctl.DEFAULT_MODE, "shadow")  # app/memory/controller.py keeps its own shadow default, untouched
+
+    def test_the_default_modes_are_the_safe_ones(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(mc.MODE_ENV, None)
+            os.environ.pop(mc.ARCHIVE_ENV, None)
+            self.assertEqual(mc.mode(), "on")
+            self.assertFalse(mc.archive_enabled())  # raw memories are never archived unless that is switched on separately
+        for bad in ("enabled", "1", "true", "ONN"):
+            with mock.patch.dict(os.environ, {mc.MODE_ENV: bad}):
+                self.assertEqual(mc.mode(), "off", bad)  # a typo means off, never on
+
+    def test_the_most_restrictive_mode_wins(self):
+        self.assertEqual(mc.combine_modes("on", "on"), "on")
+        self.assertEqual(mc.combine_modes("on", "shadow"), "shadow")
+        self.assertEqual(mc.combine_modes("shadow", "off"), "off")
+        self.assertEqual(mc.combine_modes("on", "typo"), "off")
+
+
 if __name__ == "__main__":
     unittest.main()
