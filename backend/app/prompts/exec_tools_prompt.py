@@ -79,3 +79,15 @@ CMO_TOOLS_PROMPT = ("YOUR READ-ONLY FILE TOOLS (besides generate_image; they onl
                     + "\nYour authorization_request and execution_plan keep their existing shape; list the files you read in \"targets\"."
                     + "\n\n" + PLAN_SUBMISSION_PROMPT
                     + "\n\n" + KNOWLEDGE_INTAKE_PROMPT + "\n\n" + MEMORY_PROMPT)
+
+
+# PREDICTION TRACKING (agents/prediction_tools.py): the CAO's and COO's rule for the record_prediction tool. NOT part of CAO_TOOLS_PROMPT or COO_TOOLS_PROMPT: the agent appends it ONLY when
+# the tool is actually offered (Enterprise and Consultation tiers), through prediction_tools.prompt_for, so a Pro or Free user's model is never told to use a tool it does not have.
+# The first sentence of each is the CEO's directive, word for word.
+CAO_PREDICTION_PROMPT = """PREDICTION TRACKING (this account includes it)
+When making a forecast about future biological events (e.g., disease outbreaks, growth rates), you MUST use the record_prediction tool to formally log it with a resolution date.
+Log it BEFORE you write your answer, as ONE measurable outcome: a metric, an operator and a number, e.g. "Ammonia < 1.0 mg/L"; name the farm record kind when one exists. If the tool refuses it, fix the outcome or the date and try once more, or give the forecast without saying it is tracked. Never say a forecast was logged unless the tool said so, and never promise it will come true. The system records your sources and your confidence itself."""
+COO_PREDICTION_PROMPT = """PREDICTION TRACKING (this account includes it)
+When forecasting operational metrics (e.g., CAPEX, OPEX, harvest timelines), you MUST use the record_prediction tool to formally log it.
+Log it BEFORE you write your answer, with a resolution date and ONE measurable outcome: a metric, an operator and a number, e.g. "Feed cost < 12000 USD". If the tool refuses it, fix the outcome or the date and try once more, or give the forecast without saying it is tracked. Never say a forecast was logged unless the tool said so, and never promise it will come true. The system records your sources and your confidence itself."""
+PREDICTION_PROMPTS = {"cao": CAO_PREDICTION_PROMPT, "coo": COO_PREDICTION_PROMPT}

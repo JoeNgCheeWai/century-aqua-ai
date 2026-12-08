@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 from anthropic import AsyncAnthropic
 
-from app.agents import exec_checks, exec_requests, exec_tools, language_guard, operational_approval
+from app.agents import exec_checks, exec_requests, exec_tools, language_guard, operational_approval, prediction_tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
@@ -165,9 +165,13 @@ async def get_coo_result(
     model_tier: str | None = None,
     memory: bool = True,
     tools: bool = True,
+    user_tier: str | None = None,
 ) -> COOResult:
     """
     Generate an AI_COO response and record it for accountability.
+
+    ``user_tier`` is the caller's subscription tier. Only Enterprise and Consultation get the record_prediction tool (prediction_tools.py) and its prompt rule; with no tier (the
+    default, and every existing caller) the COO answers exactly as before, with no formal tracking.
 
     The system prompt is the Executive Constitution FIRST, then the COO's role prompt
     (ten pillars and the output format), then (when RAG finds something) the retrieved
@@ -200,6 +204,9 @@ async def get_coo_result(
         # The OPERATIONS SUMMARY: when the CEO asks for it, the COO is given the system's own exact numbers (read from the audit log, never
         # estimated by a model). Only for a real conversation (memory=True): a cross-check review or the operational review itself gets none.
         system, _ = await operations_log.with_facts(system, query)
+    prediction_rule = prediction_tools.prompt_for(AGENT_ID, user_tier) if tools else ""  # "" unless record_prediction is really on offer: a Pro user's model is never told to use it
+    if prediction_rule:
+        system = system + "\n\n" + prediction_rule
 
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
@@ -208,7 +215,8 @@ async def get_coo_result(
     model_id = resolve_model(model_tier, COO_MODEL)
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the COO's read-only tools (exec_tools). A cross-check or operational review gets none, exactly as before.
-        response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=COO_MAX_TOKENS, system=system, messages=messages)
+        response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=COO_MAX_TOKENS, system=system, messages=messages,
+                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources))
     else:
         response = await llm_cache.create(
             _get_client(),
@@ -244,6 +252,7 @@ async def get_coo_result(
     if parsed.reasoning_chain:
         model_text += "\n\n" + "\n".join(parsed.reasoning_chain)
     score = score_response(model_text)
+    await prediction_tools.finalize(outcome, score.confidence)  # the confidence this answer STATED goes onto the predictions it logged (none logged: nothing happens; never raises)
 
     # THE LANGUAGE GUARD (language_guard.py), after scoring so the score stays on the model's own words. It relabels the robotic phrases, removes a
     # sentence that hands the CEO's routine task to "your operations manager" or offers to build it later, and KEEPS any sentence that states a

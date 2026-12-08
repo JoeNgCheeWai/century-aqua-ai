@@ -97,6 +97,23 @@ app.include_router(orchestrate_router)
 # The Tier 4 consultation (POST /api/orchestrate/consult) has its OWN INTERNAL_CONSULT_KEY; it answers 503 until set.
 app.include_router(consult_router)
 
+
+# The Chief of Staff's self-optimization (app/orchestration/optimization_engine.py): the 24-hour learning job. OFF unless ORCHESTRATION_OPTIMIZER_SCHEDULE is on/true/1/yes (and the
+# optimizer itself is not "off"), so a deploy that does not set it starts exactly as before. start_learning_job never raises; with the switch off it does nothing.
+@app.on_event("startup")
+async def _start_optimization_job() -> None:
+    from app.orchestration import optimization_engine
+
+    optimization_engine.start_learning_job()
+
+
+@app.on_event("shutdown")
+async def _stop_optimization_job() -> None:
+    from app.orchestration import optimization_engine
+
+    await optimization_engine.stop_learning_job()
+
+
 # Comma-separated list of allowed frontend origins (no trailing slashes).
 # Defaults keep local development working.
 ALLOWED_ORIGINS = [

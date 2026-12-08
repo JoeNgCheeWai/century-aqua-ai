@@ -13,7 +13,7 @@ from anthropic import AsyncAnthropic
 
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
-from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, language_guard, operational_approval
+from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, language_guard, operational_approval, prediction_tools
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
@@ -160,9 +160,13 @@ async def get_cao_result(
     model_tier: str | None = None,
     memory: bool = True,
     tools: bool = True,
+    user_tier: str | None = None,
 ) -> CAOResult:
     """
     Generate a strategic AI_CAO response and record it for accountability.
+
+    ``user_tier`` is the caller's subscription tier. Only Enterprise and Consultation get the record_prediction tool (prediction_tools.py) and its prompt rule; with no tier (the
+    default, and every existing caller) the CAO answers exactly as before, with no formal tracking.
 
     The system prompt is the Executive Constitution FIRST, then the CAO's role
     prompt, then (when RAG finds something) the retrieved excerpts. The answer is
@@ -193,6 +197,9 @@ async def get_cao_result(
     system, sources = await _build_system_prompt(query, use_rag)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
+    prediction_rule = prediction_tools.prompt_for(AGENT_ID, user_tier) if tools else ""  # "" unless record_prediction is really on offer: a Pro user's model is never told to use it
+    if prediction_rule:
+        system = system + "\n\n" + prediction_rule
 
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
@@ -201,7 +208,8 @@ async def get_cao_result(
     model_id = resolve_model(model_tier, CAO_MODEL)
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the CAO's read-only tools (exec_tools). A cross-check review gets none, exactly as before.
-        response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages)
+        response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages,
+                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources))
     else:
         response = await llm_cache.create(
             _get_client(),
@@ -243,6 +251,7 @@ async def get_cao_result(
     if parsed.reasoning_chain:
         model_text += "\n\n" + "\n".join(parsed.reasoning_chain)
     score = score_response(model_text)
+    await prediction_tools.finalize(outcome, score.confidence)  # the confidence this answer STATED goes onto the predictions it logged (none logged: nothing happens; never raises)
 
     # THE LANGUAGE GUARD (language_guard.py), after scoring so the score stays on the model's own words. It relabels the robotic phrases, removes a
     # sentence that hands the CEO's routine task to "a fish vet" or offers to draft it later, and KEEPS any sentence that states a legal or
