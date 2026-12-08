@@ -15,6 +15,7 @@ What is proven:
     python -m unittest tests.test_chief_of_staff   (from backend/)
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from app.agents.model_tiers import tier_model  # noqa: E402
 from app.orchestration import agent_registry as reg  # noqa: E402
 from app.orchestration import chief_of_staff as cos  # noqa: E402
 from app.orchestration import parallel_executor as pe  # noqa: E402
+from app.orchestration import synthesizer as synth_module  # noqa: E402
 
 ALL_TIERS = ("free", "pro", "enterprise", "consultation", "internal")
 CORE = {"dr_aqua", "cao", "coo", "cmo", "cto", "cso"}
@@ -652,13 +654,15 @@ class FakeAgents:
         return {a: v for a, v in self.killed.items() if a in agent_ids}
 
 
-def full_plan(query, tier, split=SPLIT_PLAN, label="strategic", agents=None):
-    """orchestrate_request end to end: the router answers ``label``, the decomposer ``split``, the specialists are FakeAgents. Returns (plan, router, decomposer, agents)."""
+def full_plan(query, tier, split=SPLIT_PLAN, label="strategic", agents=None, user_id=None):
+    """orchestrate_request end to end: the router answers ``label``, the decomposer ``split``, the specialists are FakeAgents and the synthesizer's model is a fake (kept on
+    ``agents.synth``, so no test can reach a real model). Returns (plan, router, decomposer, agents)."""
     agents = agents or FakeAgents()
     router, split_client = FakeRouter(label), decomposer(split)
-    with mock.patch.object(cos, "_client", router), mock.patch.object(cos, "_decomposer_client", split_client), \
+    agents.synth = FakeRouter("Bottom line: scripted synthesis.\n\n## Confidence & Evidence\nScripted.\n\nRecommendation for human review: decide.")
+    with mock.patch.object(cos, "_client", router), mock.patch.object(cos, "_decomposer_client", split_client), mock.patch.object(synth_module, "_client", agents.synth), \
             mock.patch.object(pe, "_answer_function", agents.answer_for), mock.patch.object(pe, "_killed_agents", agents.kill_state):
-        return cos.orchestrate_request(query, tier), router, split_client, agents
+        return cos.orchestrate_request(query, tier, user_id=user_id), router, split_client, agents
 
 
 class OrchestrateRequestDecomposesFirstTests(unittest.TestCase):
@@ -733,6 +737,98 @@ class OrchestrateRequestDecomposesFirstTests(unittest.TestCase):
         self.assertEqual((par["status"], par["completed_count"]), ("partial", 1))
         self.assertEqual(par["synthesis_payload"]["gaps"][0]["agent"], "cmo")
         self.assertFalse(par["synthesis_payload"]["complete"])
+
+
+THREE_WAY = {"simple": False, "sub_tasks": [
+    {"key": "bio", "agent": "cao", "description": "Assess the biological feasibility of marine tilapia in Vietnam.", "max_output_tokens": 1500},
+    {"key": "ops", "agent": "coo", "description": "Assess the logistics and cost of expanding to Vietnam.", "max_output_tokens": 1500},
+    {"key": "mkt", "agent": "cmo", "description": "Assess the Vietnam market for marine tilapia.", "max_output_tokens": 1500},
+]}
+VIETNAM_QUERY = "Assess the viability of expanding marine tilapia farming to Vietnam"
+
+
+class TheSynthesisFollowsTheParallelRunTests(unittest.TestCase):
+    def test_a_multi_task_consultation_plan_is_synthesized_after_the_executor_from_the_shared_context(self):
+        p, _, _, agents = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY, user_id="alice")
+        self.assertEqual(p["execution_mode"], "parallel")
+        self.assertEqual(len(agents.synth.calls), 1)  # one Sonnet synthesis
+        synthesis = p["synthesis"]
+        self.assertEqual((synthesis["status"], synthesis["llm_calls"], synthesis["model"]), ("synthesized", 1, "sonnet"))
+        self.assertEqual(p["final_response"], synthesis["text"])
+        body = agents.synth.calls[0]["messages"][0]["content"]
+        for agent in ("CAO", "COO", "CMO"):
+            self.assertIn(f"<<<FINDING from {agent}", body)  # the synthesizer read what each agent wrote on the whiteboard
+        self.assertEqual(synthesis["orchestration_run_id"], p["parallel_execution"]["orchestration_run_id"])  # the SAME run's board
+        self.assertTrue(synthesis["text"].strip().splitlines()[-1].startswith("Recommendation for human review:"))
+        json.dumps(p)
+
+    def test_the_plan_names_which_agents_contributed_with_their_confidence_and_evidence(self):
+        p, *_ = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY)
+        synthesis = p["synthesis"]
+        self.assertEqual(synthesis["contributing_agents"], ["cao", "coo", "cmo"])
+        self.assertEqual({c["agent"] for c in synthesis["contributions"]}, {"cao", "coo", "cmo"})
+        for contribution in synthesis["contributions"]:
+            self.assertEqual(set(contribution), {"agent", "sub_task_id", "confidence_pct", "confidence_band", "evidence", "truncated"})
+        self.assertEqual(synthesis["gaps"], [])
+        self.assertTrue(any(n.startswith("Synthesis synthesized from CAO, COO, CMO") for n in p["notes"]), p["notes"])
+
+    def test_the_whiteboard_is_a_new_run_each_time(self):
+        first, *_ = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY, user_id="alice")
+        second, *_ = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY, user_id="alice")
+        self.assertNotEqual(first["synthesis"]["orchestration_run_id"], second["synthesis"]["orchestration_run_id"])
+
+    def test_a_killed_agent_is_a_gap_the_synthesizer_is_told_about(self):
+        killed = FakeAgents(killed={"coo": {"killed_at": "now", "reason": "blocked_by_kill_switch"}})
+        p, _, _, agents = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY, agents=killed)
+        self.assertEqual(p["synthesis"]["contributing_agents"], ["cao", "cmo"])
+        self.assertEqual(p["synthesis"]["gaps"], [{"agent": "coo", "status": "blocked_by_kill_switch"}])
+        self.assertIn("COO (blocked_by_kill_switch): did not contribute", agents.synth.calls[0]["messages"][0]["content"])
+
+    def test_a_synthesis_failure_keeps_the_labelled_join_and_never_breaks_the_plan(self):
+        with mock.patch.object(cos, "synthesize", side_effect=RuntimeError("SECRET boom")), self.assertLogs("app.orchestration.chief_of_staff", level="ERROR") as logs:
+            broken, *_ = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY)
+        self.assertIsNone(broken["synthesis"])
+        self.assertEqual(broken["parallel_execution"]["status"], "completed")
+        self.assertEqual(broken["final_response"], broken["parallel_execution"]["synthesis_payload"]["combined_text"])  # the executor's labelled join stands in
+        self.assertNotIn("SECRET", "\n".join(logs.output))
+
+
+class SynthesisIsGatedByTierAndByTheNumberOfSubTasksTests(unittest.TestCase):
+    def test_a_single_task_plan_never_calls_the_synthesizer(self):
+        p, _, _, agents = full_plan("What is the ideal dissolved oxygen level for tilapia ponds?", "enterprise", {"simple": True}, label="factual")
+        self.assertEqual((p["execution_mode"], p["synthesis"], p["final_response"], agents.synth.calls, agents.calls), ("single", None, None, [], []))
+
+    def test_pro_and_free_get_no_synthesis_and_no_model_call(self):
+        for tier in ("free", "pro"):
+            p, _, split_client, agents = full_plan(VIETNAM_QUERY, tier, THREE_WAY)
+            self.assertEqual((p["synthesis"], p["final_response"], agents.synth.calls, split_client.calls, agents.calls), (None, None, [], [], []), tier)
+
+    def test_the_synthesis_tiers_are_the_decomposition_tiers(self):
+        self.assertEqual(synth_module.SYNTHESIS_TIERS, cos.DECOMPOSE_TIERS)
+
+    def test_a_tier_outside_the_synthesis_tiers_is_not_synthesized_even_with_several_results(self):
+        with mock.patch.object(cos, "SYNTHESIS_TIERS", frozenset({"internal"})):
+            p, _, _, agents = full_plan(VIETNAM_QUERY, "consultation", THREE_WAY)
+        self.assertEqual((p["execution_mode"], p["synthesis"], agents.synth.calls), ("parallel", None, []))
+        self.assertEqual(p["final_response"], p["parallel_execution"]["synthesis_payload"]["combined_text"])
+
+    def test_the_enterprise_tier_is_synthesized_too(self):
+        two = {"simple": False, "sub_tasks": [{"key": "a", "agent": "cao", "description": "Biology of the species."}, {"key": "b", "agent": "coo", "description": "Costs of the farm."}]}
+        p, _, _, agents = full_plan(VIETNAM_QUERY, "enterprise", two)
+        self.assertEqual((p["synthesis"]["status"], len(agents.synth.calls), p["synthesis"]["contributing_agents"]), ("synthesized", 1, ["cao", "coo"]))
+
+    def test_the_whiteboard_is_cleared_when_the_run_ends(self):
+        seen = []
+        real = cos.SharedContext
+
+        class Spy(real):
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                seen.append(self)
+        with mock.patch.object(cos, "SharedContext", Spy):
+            full_plan(VIETNAM_QUERY, "consultation", THREE_WAY)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(asyncio.run(seen[0].get_all_findings())["key_count"], 0)  # nothing of the run is left in memory
 
 
 class TheChiefOfStaffStillCallsNoAgentItselfTests(unittest.TestCase):

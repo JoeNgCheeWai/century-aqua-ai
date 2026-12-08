@@ -43,7 +43,9 @@ from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
 from app.orchestration import agent_registry as registry
 from app.orchestration.orchestrator_agent import is_high_risk
-from app.orchestration.parallel_executor import MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
+from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
+from app.orchestration.shared_context import SharedContext
+from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
 
@@ -480,6 +482,25 @@ def _run_sync(coroutine: Any) -> Any:
         return pool.submit(asyncio.run, coroutine).result()
 
 
+async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """
+    Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then (only for a SYNTHESIS tier and only because there are several
+    sub-tasks) the synthesis READING THE SAME whiteboard, then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error.
+    """
+    context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
+    try:
+        parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
+        synthesis = None
+        if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
+            try:
+                synthesis = await synthesize(context, query, user_id=user_id)
+            except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
+                logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
+        return parallel, synthesis
+    finally:
+        await context.clear()
+
+
 def _decomposition_summary(sub_tasks: list[dict[str, Any]], reason: str, calls: int) -> dict[str, Any]:
     agents = list(dict.fromkeys(t["assigned_agent"] for t in sub_tasks))
     return {
@@ -490,8 +511,13 @@ def _decomposition_summary(sub_tasks: list[dict[str, Any]], reason: str, calls: 
 
 
 # ----------------------------------------------------------------------------------------------------------- the entry point
-def orchestrate_request(query: str, user_tier: str, history: list | None = None) -> dict[str, Any]:
+def orchestrate_request(query: str, user_tier: str, history: list | None = None, user_id: str | None = None) -> dict[str, Any]:
     """
+    Phase 3: after the parallel execution, ENTERPRISE and CONSULTATION plans with several sub-tasks are SYNTHESIZED (synthesizer.synthesize: one Sonnet call that reads the shared
+    context). The plan then also carries ``synthesis`` (the text, status, contributing_agents, per-agent confidence and evidence, gaps, llm_calls) and ``final_response`` (the
+    synthesized text; the executor's labelled join if no synthesis could be made; None when nothing ran). A single-task plan never calls the synthesizer. ``user_id`` scopes the
+    shared context (one whiteboard per user and run); None is a generic id, which is still a fresh whiteboard per call.
+
     Phase 2: decompose_query runs FIRST. With two or more sub-tasks (ENTERPRISE and CONSULTATION only) and a routable request, they go to parallel_executor.execute_plan and
     the plan below gains ``execution_mode`` "parallel", ``decomposition`` and ``parallel_execution`` (the executor's result, including its synthesis_payload). Otherwise
     ``execution_mode`` is "single", ``parallel_execution`` is None, and every other key is exactly what Phase 1 returned: the standard single-agent routing.
@@ -519,21 +545,28 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None)
     if found.high_risk:
         notes.append("Destructive wording detected: a person must approve this before anything runs.")
     decomposition = _decomposition_summary(sub_tasks, reason, decompose_calls)
-    parallel = None
+    parallel, synthesis = None, None
+    who = user_id.strip() if isinstance(user_id, str) and user_id.strip() else DEFAULT_USER_ID
     if len(sub_tasks) > 1 and refused:
         notes.append("The request was split into sub-tasks but its routing was refused, so nothing was run.")
     elif len(sub_tasks) > 1:
         try:
-            parallel = _run_sync(execute_plan(sub_tasks, user_tier=tier))
+            parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who))
         except Exception as exc:  # the executor does not raise for an agent's failure; this is for a bug in it. Only the type is kept.
             logger.error("chief_of_staff: the parallel execution failed (%s)", type(exc).__name__)
-            parallel = {"status": "failed", "errors": [type(exc).__name__], "sub_task_count": len(sub_tasks), "completed_count": 0, "waves": [], "results": [],
-                        "synthesis_payload": {"sections": [], "gaps": [], "combined_text": "", "complete": False, "note": "The parallel execution failed."}, "duration_ms": 0}
+            parallel = {"status": "failed", "errors": [type(exc).__name__], "orchestration_run_id": None, "shared_keys": [], "sub_task_count": len(sub_tasks), "completed_count": 0,
+                        "waves": [], "results": [], "synthesis_payload": {"sections": [], "gaps": [], "combined_text": "", "complete": False, "note": "The parallel execution failed."},
+                        "duration_ms": 0}
         notes.append(f"Decomposed into {len(sub_tasks)} sub-tasks for {', '.join(a.upper() for a in dict.fromkeys(t['assigned_agent'] for t in sub_tasks))}; parallel execution {parallel['status']}.")
+        if synthesis is not None:
+            notes.append(f"Synthesis {synthesis['status']} from {', '.join(a.upper() for a in synthesis['contributing_agents']) or 'no agents'}.")
+    final = synthesis["text"] if synthesis is not None else (parallel["synthesis_payload"]["combined_text"] or None) if parallel is not None else None
     return {
         "execution_mode": "parallel" if parallel is not None else "single",
         "decomposition": decomposition,
         "parallel_execution": parallel,
+        "synthesis": synthesis,
+        "final_response": final,
         "status": "refused" if refused else "ready",
         "query_type": found.query_type,
         "classification_source": found.source,

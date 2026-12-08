@@ -28,7 +28,18 @@ is the part it can: ``max_output_tokens`` clips the answer that is KEPT (about C
 ``max_tool_rounds`` is recorded only: there are no tool rounds to count on this path.
 
 THE SYNTHESIS PAYLOAD is a labelled join of the completed answers plus the gaps (every sub-task that did not complete, with its reason). NO model merges or reconciles
-them: where two agents disagree, both views are in the payload. A later phase may add a model synthesis on top of it.
+them: where two agents disagree, both views are in the payload. (Phase 3 adds a model synthesis on top of it: app/orchestration/synthesizer.py.)
+
+THE SHARED CONTEXT (Phase 3). Every plan gets a SharedContext (app/orchestration/shared_context.py), made at the start of execute_plan unless the caller hands one in (the Chief of
+Staff does, so its synthesizer can read the same whiteboard afterwards). It is scoped to ONE ``user_id`` and ONE run id, so two tenants' runs never share data. The executor passes it
+to its own sub-task runner; the agents' answer functions are NOT changed and know nothing of it, so the executor writes on their behalf:
+  * when a sub-task completes, its finding is written under the sub-task's ``output_key`` (default ``finding.<sub_task_id>``) AS THAT AGENT, as
+    {sub_task_id, agent, description, answer, epistemic, truncated}; ``epistemic`` is shared_context.epistemic_tags(answer): the confidence, the evidence and the CEO-review flag the
+    answer states about itself;
+  * a dependent sub-task is given what its prerequisites WROTE: its prompt is built from ``context.read`` of their output keys, not from a private copy, so the whiteboard is the
+    one channel between agents. A prerequisite whose finding is not on the board counts as not completed;
+  * a sub-task that did not complete is recorded under the reserved key ``plan.gaps`` (written by the executor) so the synthesizer can say what is missing. Keys starting
+    ``plan.`` belong to the executor; a plan may not use one as an ``output_key``.
 """
 
 from __future__ import annotations
@@ -40,6 +51,9 @@ from typing import Any
 
 from app.agents import registry as live_registry
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
+from app.orchestration.shared_context import (
+    EXECUTOR, GAPS_KEY, RESERVED_PREFIX, ContextError, SharedContext, epistemic_tags, valid_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +99,23 @@ def _levels(sub_tasks: list[dict]) -> dict[str, int] | None:
     return levels
 
 
+def _output_key(task: dict) -> str:
+    """The shared-context key this sub-task's finding is written under: its ``output_key`` when the plan names one, else ``finding.<sub_task_id>``."""
+    named = task.get("output_key")
+    return named if isinstance(named, str) and named else f"finding.{task.get('sub_task_id')}"
+
+
+def _key_errors(task: dict, sid: str) -> list[str]:
+    key = _output_key(task)
+    if "output_key" in task and not (isinstance(task["output_key"], str) and task["output_key"]):
+        return [f"sub-task {sid!r}: output_key must be a non-empty string"]
+    if not valid_key(key):
+        return [f"sub-task {sid!r}: its shared-context key {key!r} is not valid (letters, digits and _ . : -, at most 64 characters)"]
+    if key.startswith(RESERVED_PREFIX):
+        return [f"sub-task {sid!r}: keys starting {RESERVED_PREFIX!r} belong to the executor"]
+    return []
+
+
 def _shape_errors(sub_tasks: list[dict]) -> list[str]:
     errors: list[str] = []
     seen: set[str] = set()
@@ -108,6 +139,10 @@ def _shape_errors(sub_tasks: list[dict]) -> list[str]:
             errors.append(f"sub-task {sid!r}: dependencies must be a list of sub_task_ids")
         if "constraints" in task and not isinstance(task["constraints"], dict):
             errors.append(f"sub-task {sid!r}: constraints must be an object")
+        errors.extend(_key_errors(task, sid))
+    keys = [_output_key(t) for t in sub_tasks if isinstance(t, dict) and isinstance(t.get("sub_task_id"), str)]
+    if len(keys) != len(set(keys)) and not errors:
+        errors.append("two sub-tasks write to the same shared-context key")
     return errors
 
 
@@ -223,8 +258,35 @@ def _payload(results: list[dict]) -> dict:
 
 # ----------------------------------------------------------------------------------------------------------- the entry point
 def _invalid(sub_tasks: Any, errors: list[str]) -> dict:
-    return {"status": "invalid", "errors": errors, "sub_task_count": len(sub_tasks) if isinstance(sub_tasks, list) else 0, "completed_count": 0, "waves": [],
-            "results": [], "synthesis_payload": _payload([]), "duration_ms": 0}
+    return {"status": "invalid", "errors": errors, "orchestration_run_id": None, "shared_keys": [], "sub_task_count": len(sub_tasks) if isinstance(sub_tasks, list) else 0,
+            "completed_count": 0, "waves": [], "results": [], "synthesis_payload": _payload([]), "duration_ms": 0}
+
+
+async def _read_upstream(task: dict, by_id: dict[str, dict], context: Any) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """(what the prerequisites wrote, the prerequisites with NOTHING on the board). Reads through the context: it is the channel between agents. Never raises."""
+    upstream: list[tuple[str, str, str]] = []
+    missing: list[str] = []
+    for dep in task.get("dependencies") or []:
+        entry = await context.read_entry(_output_key(by_id[dep]))
+        value = entry["value"] if entry else None
+        answer = value.get("answer") if isinstance(value, dict) else None
+        if isinstance(answer, str) and answer.strip() and entry["agent_id"] == by_id[dep]["assigned_agent"]:
+            upstream.append((dep, entry["agent_id"], answer))
+        else:
+            missing.append(dep)
+    return upstream, missing
+
+
+async def _write_finding(context: Any, task: dict, record: dict) -> str | None:
+    """Put a completed sub-task's finding on the whiteboard AS ITS AGENT. Returns None on success, else why it could not (a type name, never text). Never raises."""
+    finding = {"sub_task_id": task["sub_task_id"], "agent": task["assigned_agent"], "description": record["description"], "answer": record["output"],
+               "epistemic": epistemic_tags(record["output"]), "truncated": record["truncated"]}
+    try:
+        await context.view_for(task["assigned_agent"]).write(_output_key(task), finding)
+    except ContextError as exc:
+        logger.warning("parallel_executor: the finding of %s could not be written to the shared context (%s)", task["sub_task_id"], type(exc).__name__)
+        return type(exc).__name__
+    return None
 
 
 async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str, str]], user_tier: str | None, user_id: str, gate: asyncio.Semaphore) -> dict:
@@ -259,24 +321,31 @@ async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str,
 
 
 
-async def execute_plan(sub_tasks: list[dict], *, user_tier: str | None = None, user_id: str = DEFAULT_USER_ID) -> dict:
+async def execute_plan(sub_tasks: list[dict], *, user_tier: str | None = None, user_id: str = DEFAULT_USER_ID, context: SharedContext | None = None) -> dict:
     """
     Run the plan: independent sub-tasks in parallel (``asyncio.gather``), a dependent one after the sub-tasks it needs. Returns a plain dict:
       status             "completed" (all done), "partial" (some done), "failed" (none done) or "invalid" (refused before anything ran: ZERO agent calls)
       errors             why a plan was invalid (else [])
+      orchestration_run_id  the shared context's run id (None for an invalid plan)
+      shared_keys        the keys on the whiteboard when the plan ended
       sub_task_count, completed_count
       waves              the sub_task_ids grouped by when they could start ([[independent ones], [the ones that needed them], ...])
       results            one record per sub-task, in plan order: status, output, error (a type name only), truncated, constraints, wave, duration_ms
       synthesis_payload  {sections, gaps, combined_text, complete, note}: the labelled join for the final response
       duration_ms
     ``user_tier`` (optional): when given, an agent that tier cannot reach under the live registry is refused per sub-task. Never raises for an agent's failure.
+    ``context`` (optional): the SharedContext to use. None (the default) makes a NEW one for this plan, scoped to ``user_id`` and a fresh run id. A caller that passes one (the Chief
+    of Staff) must have made it for the same ``user_id``; a context made for another user is refused as an invalid plan, with zero agent calls.
     """
     started = time.monotonic()
     errors = validate_plan(sub_tasks)
+    if not errors and context is not None and not context.belongs_to(user_id, context.orchestration_run_id):
+        errors = ["the shared context was made for a different user"]
     if errors:
         logger.warning("parallel_executor: the plan was refused before anything ran (%d problem(s))", len(errors))
         return _invalid(sub_tasks, errors)
 
+    context = context if context is not None else SharedContext(user_id)  # one whiteboard per plan, scoped to this user and this run
     tasks = [dict(t) for t in sub_tasks]
     by_id = {t["sub_task_id"]: t for t in tasks}
     levels = _levels(tasks) or {}
@@ -289,11 +358,16 @@ async def execute_plan(sub_tasks: list[dict], *, user_tier: str | None = None, u
         if deps:
             await asyncio.gather(*(futures[d] for d in deps), return_exceptions=True)  # the plan is acyclic, so every one of these finishes
         unmet = [d for d in deps if results.get(d, {}).get("status") != COMPLETED]
+        upstream: list[tuple[str, str, str]] = []
+        if not unmet:  # what a dependent agent builds on is what its prerequisites WROTE on the whiteboard
+            upstream, unmet = await _read_upstream(task, by_id, context)
         if unmet:
             results[sid] = _record(task, SKIPPED, wave=levels[sid], error=f"depends on {', '.join(unmet)}, which did not complete")
             return
-        upstream = [(d, by_id[d]["assigned_agent"], results[d]["output"] or "") for d in deps]
-        results[sid] = await _run_sub_task(task, wave=levels[sid], upstream=upstream, user_tier=user_tier, user_id=user_id, gate=gate)
+        record = await _run_sub_task(task, wave=levels[sid], upstream=upstream, user_tier=user_tier, user_id=user_id, gate=gate)
+        if record["status"] == COMPLETED and await _write_finding(context, task, record) is not None:
+            record = {**record, "status": FAILED, "output": None, "error": "shared_context_write_failed"}  # a finding that cannot be shared cannot feed the others
+        results[sid] = record
 
     # All futures are created before any of them runs, so a dependency's future always exists when a dependent looks for it.
     futures.update({sid: asyncio.ensure_future(run_one(sid)) for sid in by_id})
@@ -310,6 +384,12 @@ async def execute_plan(sub_tasks: list[dict], *, user_tier: str | None = None, u
     missing = "the plan's deadline passed, or the sub-task stopped unexpectedly, before it finished"
     ordered = [results.get(t["sub_task_id"]) or _record(t, TIMED_OUT, wave=levels[t["sub_task_id"]], error=missing) for t in tasks]
     completed = sum(1 for r in ordered if r["status"] == COMPLETED)
+    payload = _payload(ordered)
+    if payload["gaps"]:  # what is MISSING goes on the whiteboard too (written by the executor, not an agent), so the synthesizer can say so
+        try:
+            await context.write(EXECUTOR, GAPS_KEY, payload["gaps"])
+        except ContextError as exc:
+            logger.warning("parallel_executor: the gaps could not be written to the shared context (%s)", type(exc).__name__)
     waves: list[list[str]] = []
     for task in tasks:
         while len(waves) <= levels[task["sub_task_id"]]:
@@ -318,11 +398,13 @@ async def execute_plan(sub_tasks: list[dict], *, user_tier: str | None = None, u
     return {
         "status": "completed" if completed == len(ordered) else ("partial" if completed else "failed"),
         "errors": [],
+        "orchestration_run_id": context.orchestration_run_id,
+        "shared_keys": await context.keys(),
         "sub_task_count": len(ordered),
         "completed_count": completed,
         "waves": waves,
         "results": ordered,
-        "synthesis_payload": _payload(ordered),
+        "synthesis_payload": payload,
         "duration_ms": int((time.monotonic() - started) * 1000),
     }
 
