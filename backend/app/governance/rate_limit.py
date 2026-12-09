@@ -46,3 +46,71 @@ class PairRateLimiter:
 
 
 limiter = PairRateLimiter()
+
+
+class RollingWindowLimiter:
+    """
+    A ROLLING window limit per key: at most ``max_calls`` in any ``window`` seconds (not a fixed block that resets all at once: each call frees its own slot ``window`` seconds after it
+    was made). Used by the public Dr. Aqua endpoint (10 messages per 5 hours). Same limits as PairRateLimiter, stated plainly: the state is in memory, per process, so a restart clears
+    it and N instances would allow N times the limit (Render runs one instance). The key table is bounded (MAX_KEYS): when it is full, keys whose window has passed are dropped first.
+    """
+
+    MAX_KEYS = 50_000
+
+    def __init__(self, max_calls: int, window: float, clock=time.monotonic):
+        self.max_calls = max_calls
+        self.window = window
+        self._clock = clock
+        self._calls: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def _trim(self, calls: deque[float], now: float) -> None:
+        while calls and now - calls[0] >= self.window:
+            calls.popleft()
+
+    def _make_room(self, now: float) -> None:
+        if len(self._calls) < self.MAX_KEYS:
+            return
+        for key in [k for k, c in self._calls.items() if not c or now - c[-1] >= self.window]:
+            del self._calls[key]
+        while len(self._calls) >= self.MAX_KEYS:  # still full of live keys: drop the oldest-inserted one (a flood of fake keys cannot grow memory without bound)
+            del self._calls[next(iter(self._calls))]
+
+    def acquire(self, key: str) -> float:
+        """Take one slot. 0.0 if allowed; otherwise the seconds until a slot frees (and nothing is recorded for the refused call)."""
+        now = self._clock()
+        with self._lock:
+            calls = self._calls.get(key)
+            if calls is None:
+                self._make_room(now)
+                calls = self._calls[key] = deque()
+            self._trim(calls, now)
+            if len(calls) >= self.max_calls:
+                return max(0.001, self.window - (now - calls[0]))
+            calls.append(now)
+            return 0.0
+
+    def refund(self, key: str) -> None:
+        """Give back the newest slot of ``key`` (the message got no answer, so it must not be charged)."""
+        with self._lock:
+            calls = self._calls.get(key)
+            if calls:
+                calls.pop()
+
+    def used(self, key: str) -> int:
+        now = self._clock()
+        with self._lock:
+            calls = self._calls.get(key)
+            if not calls:
+                return 0
+            self._trim(calls, now)
+            return len(calls)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._calls.clear()
+
+
+DR_AQUA_MAX_MESSAGES = 10
+DR_AQUA_WINDOW_SECONDS = 5 * 3600.0
+dr_aqua_limiter = RollingWindowLimiter(DR_AQUA_MAX_MESSAGES, DR_AQUA_WINDOW_SECONDS)

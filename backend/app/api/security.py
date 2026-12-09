@@ -51,6 +51,10 @@ ORCHESTRATION_KEY_HEADER = "X-Internal-Orchestration-Key"
 # And for the kill-switch admin endpoints (POST /api/admin/agents/{agent}/kill and /restore): their own key, their own header. No agent key opens them.
 ADMIN_KEY_ENV = "INTERNAL_ADMIN_KEY"
 ADMIN_KEY_HEADER = "X-Internal-Admin-Key"
+# And for the PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua). Unlike the executives' keys it is OPTIONAL on a request: no key means an anonymous FREE caller. Sending it marks the caller as the
+# platform's own trusted server (the Next.js route), which may name the signed-in user (X-User-Id) so the SERVER can look up that user's real plan. A wrong key is refused (401), never ignored.
+DR_AQUA_KEY_ENV = "INTERNAL_DR_AQUA_KEY"
+DR_AQUA_KEY_HEADER = "X-Internal-Dr-Aqua-Key"
 _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
 
 
@@ -88,6 +92,11 @@ def require_cmo_key(provided: str | None) -> None:
 def require_cso_key(provided: str | None) -> None:
     """The CSO endpoint's gate: INTERNAL_CSO_KEY in the X-Internal-CSO-Key header. Fails closed (503) if unset."""
     require_internal_key(provided, CSO_KEY_ENV, CSO_KEY_HEADER)
+
+
+def require_dr_aqua_key(provided: str | None) -> None:
+    """The check for a Dr. Aqua caller that PRESENTS a key: INTERNAL_DR_AQUA_KEY in X-Internal-Dr-Aqua-Key. 503 if the server has none, 401 if it does not match. Call it only when a key was sent."""
+    require_internal_key(provided, DR_AQUA_KEY_ENV, DR_AQUA_KEY_HEADER)
 
 
 def require_council_key(provided: str | None) -> None:
