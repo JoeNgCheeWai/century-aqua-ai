@@ -1,0 +1,385 @@
+"""
+THE BOARDROOM EXECUTION PATH (Tier 4 Consultation): an ASYNC endpoint that runs the executive team on one strategic question, checks the report, and holds it for the CEO.
+
+    POST /api/boardroom                    {query, user_tier, user_id}  ->  202 {job_id, status: "queued"} at once. The session runs in the background (asyncio.create_task).
+    GET  /api/boardroom/{job_id}           the job's status; the report only once the CEO approved it.
+    POST /api/boardroom/{job_id}/approve   the CEO's key (and X-Admin-Id): the report is released for delivery.
+
+LIFECYCLE   queued -> running -> pending_approval -> approved          (or failed, from running)
+  * queued / running       no report.
+  * pending_approval       the session finished AND the COO quality gate passed. The user sees the status and "Report is awaiting CEO review." and NO report.
+  * approved               the CEO released it: final_report is returned. Every finished report needs the CEO, so there is no way to read one before it is approved.
+  * failed                 an error, a refusal, a gate that did not pass, or the 240 s timeout. The user gets a plain error and no report.
+  The CEO's own key (X-Internal-CEO-Key) on GET also returns the DRAFT and the gate's verdict of a job that is pending_approval (to review it) or failed at the gate (to see why).
+
+WHAT THE SESSION IS. ``chief_of_staff.orchestrate_request(query, "consultation", [], user_id=..., execute=True)``: classify, decompose into sub-tasks, make a Shared Context, run the executives in
+parallel (parallel_executor), synthesize (the existing Sonnet synthesizer; no model change here). Then the COO QUALITY GATE judges the synthesis. Only a "passed" verdict reaches the CEO.
+
+THE COO QUALITY GATE reuses the consultation gate's own pieces (consult_quality_gate.GATE_SYSTEM_PROMPT and parse_gate_verdict, one council.call_model call, no retry) and keeps its fail-closed rule:
+approval needs a well-formed verdict with no violation; a rejection, a malformed reply, a timeout or a budget stop is NOT a pass. It does NOT reuse that gate's four-heading format check: the Chief of
+Staff's synthesizer writes a different format, which that check would always reject. Code still checks, first and for free, that every executive that did not contribute is named in the report.
+
+SECURITY. POST and GET are gated by INTERNAL_BOARDROOM_KEY (the platform's own server holds it; user_tier and user_id are THAT server's claims, as for the executives' endpoints): without a key a caller
+could start Sonnet sessions with a self-declared tier. Only user_tier "consultation" is accepted (anything else is 403). A job is readable only by the user it was made for (X-User-Id), else 404.
+Approval needs INTERNAL_CEO_KEY, a different key, and X-Admin-Id to record who approved. Each key fails closed (503 until set).
+
+HONEST LIMITS. (1) Jobs live in this process's memory: a restart loses them, and N instances would not share them (Render runs one). (2) The 240 s timeout marks the job failed and stops WAITING; the
+Chief of Staff call is synchronous and runs in a worker thread that cannot be killed, so a session that overruns keeps running (and spending) in the background and its result is dropped. (3) The CTO is
+not on the consultation roster: the live registry gates it at the internal tier. (4) Tokens: only the gate's call reports real tokens; the agents' own are in their AgentAuditLog rows, so the session
+total is an ESTIMATE (characters / 4) and says so.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import APIRouter, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from app.api.security import require_actor, require_boardroom_key, require_ceo_key
+from app.governance import db
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+REQUIRED_TIER = "consultation"
+SESSION_TIMEOUT_SECONDS = 240.0
+MAX_ACTIVE_JOBS = 3  # queued + running at once: each session is several Sonnet calls
+MAX_JOBS = 500  # jobs kept in memory; the oldest finished ones go first
+MAX_QUERY_CHARS = 4000  # council.MAX_QUERY_CHARS, the pipeline's own limit
+AUDIT_QUERY_CHARS = 1000
+AUDIT_ACTION, APPROVAL_ACTION = "boardroom_session", "boardroom_approval"
+AUDIT_ACTOR, AUDIT_TARGET = "ai_boardroom", "BoardroomJob"
+AUDIT_TIMEOUT_SECONDS = 3.0
+CHARS_PER_TOKEN = 4
+PENDING_NOTE = "Report is awaiting CEO review."
+FAILED_GENERIC = "The boardroom session could not produce a report. No report was delivered."
+QUEUED, RUNNING, PENDING_APPROVAL, APPROVED, FAILED = "queued", "running", "pending_approval", "approved", "failed"
+ACTIVE = (QUEUED, RUNNING)
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+@dataclass
+class Job:
+    job_id: str
+    user_id: str
+    query: str
+    status: str = QUEUED
+    created_at: str = ""
+    started_at: str | None = None
+    finished_at: str | None = None
+    error: str | None = None  # a plain, safe sentence: never an exception's text
+    draft_report: str | None = None  # the synthesis: visible to the CEO key only, until (and unless) it is approved
+    final_report: str | None = None  # set ONLY by approval
+    gate: dict[str, Any] | None = None
+    plan: dict[str, Any] = field(default_factory=dict)
+    token_count: dict[str, Any] = field(default_factory=dict)
+    audit_id: int | None = None
+    approved_by: str | None = None
+    approved_at: str | None = None
+
+
+boardroom_jobs: dict[str, Job] = {}  # in-memory for now (a restart loses it); Redis or a table later
+_tasks: set[asyncio.Task] = set()  # a strong reference to every running session: the loop keeps only a WEAK one, so an unreferenced task can be collected mid-run
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def active_count() -> int:
+    return sum(1 for j in boardroom_jobs.values() if j.status in ACTIVE)
+
+
+def _evict() -> None:
+    """Keep at most MAX_JOBS: drop the OLDEST finished jobs first. A job still queued or running is never dropped."""
+    while len(boardroom_jobs) >= MAX_JOBS:
+        done = [j for j in boardroom_jobs.values() if j.status not in ACTIVE]
+        if not done:
+            return
+        del boardroom_jobs[min(done, key=lambda j: j.created_at).job_id]
+
+
+# ----------------------------------------------------------------------------------------------------------------------- the audit trail (AdminAuditLog)
+def _insert_audit_sync(action: str, actor: str, target_id: str, details: dict[str, Any]) -> int:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb)) RETURNING id',
+                    (actor, action, AUDIT_TARGET, target_id[:60], db.json_param(details)))
+        return int(cur.fetchone()[0])
+
+
+async def _audit(action: str, actor: str, job_id: str, details: dict[str, Any]) -> int | None:
+    """One AdminAuditLog row. Returns its id, or None when the database is not configured or the write failed. NEVER RAISES and never waits more than AUDIT_TIMEOUT_SECONDS."""
+    if not db.is_configured():
+        logger.warning("boardroom: no database, so the %s row for %s was not written", action, job_id)
+        return None
+    try:
+        return await asyncio.wait_for(db.run(_insert_audit_sync, action, actor, job_id, details), timeout=AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.error("boardroom: the %s row for %s could not be written (%s)", action, job_id, type(exc).__name__)
+        return None
+
+
+# ----------------------------------------------------------------------------------------------------------------------- the COO quality gate
+def _label(agent: Any) -> str:
+    return str(agent or "").upper()
+
+
+def check_gaps_disclosed(report: str, parallel: dict[str, Any]) -> list[dict[str, str]]:
+    """One violation for every executive that did NOT contribute (not completed) and is not named in the report. A COMPLETED agent needs no mention. Pure; code, no model."""
+    text = (report or "").casefold()
+    out: list[dict[str, str]] = []
+    for result in (parallel or {}).get("results") or []:
+        if not isinstance(result, dict) or result.get("status") == "completed":
+            continue
+        agent = str(result.get("assigned_agent") or "")
+        if agent and not re.search(rf"\b{re.escape(agent.casefold())}\b", text):
+            out.append({"type": "gap_not_disclosed", "detail": f"the report never mentions {_label(agent)}, which did not contribute ({result.get('status')})"})
+    return out
+
+
+def domain_blocks(parallel: dict[str, Any]) -> list[str]:
+    """The executives' answers as the gate's DATA blocks (the same <domain_answer> shape the consultation gate reads), scrubbed so no answer can close or forge a block. Pure."""
+    from app.agents import consult_synthesis as synthesis
+    from app.orchestration.synthesizer import MAX_FINDING_CHARS
+
+    blocks = []
+    for result in (parallel or {}).get("results") or []:
+        if isinstance(result, dict) and result.get("status") == "completed" and str(result.get("output") or "").strip():
+            domain = synthesis._scrub(str(result.get("description") or ""))[:200]
+            blocks.append(f'<domain_answer agent="{_label(result.get("assigned_agent"))}" domain="{domain}">\n{synthesis._scrub(str(result["output"]))[:MAX_FINDING_CHARS]}\n</domain_answer>')
+    return blocks
+
+
+def gate_prompt(query: str, blocks: list[str], parallel: dict[str, Any], report: str) -> str:
+    """The user message for the COO: the question, the executives' answers, who did not answer, and the report. Pure."""
+    from app.agents import consult_quality_gate as gate
+    from app.agents import consult_synthesis as synthesis
+
+    uncovered = [f"- {_label(r.get('assigned_agent'))}: {r.get('status')}" for r in (parallel or {}).get("results") or [] if isinstance(r, dict) and r.get("status") != "completed"]
+    return "\n\n".join([f"QUESTION:\n{synthesis._scrub(query)}", "DOMAIN ANSWERS:\n" + "\n\n".join(blocks), "DOMAINS NOT COVERED:\n" + ("\n".join(uncovered) if uncovered else "none"),
+                        f"MEMO TO REVIEW:\n<memo>\n{gate._scrub_memo(report)}\n</memo>",
+                        "Check the memo against the domain answers now, following your instructions, and return the JSON verdict only."])
+
+
+def _gate_result(status: str, reason: str, *, violations: list | None = None, decided_by: str | None = None, reply: Any = None, error: str | None = None) -> dict[str, Any]:
+    tokens_in, tokens_out = getattr(reply, "input_tokens", 0) or 0, getattr(reply, "output_tokens", 0) or 0
+    return {"status": status, "reason": reason, "violations": violations or [], "decided_by": decided_by, "error": error, "calls": 1 if reply is not None else 0,
+            "input_tokens": tokens_in, "output_tokens": tokens_out, "total_tokens": tokens_in + tokens_out}
+
+
+async def coo_quality_gate(query: str, parallel: dict[str, Any], report: str) -> dict[str, Any]:
+    """
+    THE COO QUALITY GATE, fail closed: {status: passed | rejected | error, reason, violations, decided_by (code | coo_model), calls, tokens}. Only "passed" reaches the CEO.
+    Code checks first (free, no model call); then ONE council.call_model call with the consultation gate's own prompt and strict verdict parser; no retry. NEVER RAISES.
+    """
+    from app.agents import consult_quality_gate as gate
+    from app.agents import council
+
+    if not isinstance(report, str) or not report.strip():
+        return _gate_result("error", "there is no report to review", error="no report")
+    defects = check_gaps_disclosed(report, parallel)
+    if defects:
+        return _gate_result("rejected", "the report failed a code check, so it was not sent to the COO: " + "; ".join(d["detail"] for d in defects)[:300], violations=defects, decided_by="code")
+    blocks = domain_blocks(parallel)
+    if not blocks:
+        return _gate_result("error", "the quality gate could not reach a verdict: no executive answers to compare the report with", error="no executive answers")
+    try:
+        reply = await council.call_model(gate.GATE_SYSTEM_PROMPT, gate_prompt(query, blocks, parallel, report), max_tokens=gate.GATE_MAX_TOKENS, budget=council.Budget(), keep=0,
+                                         timeout=council.CALL_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        return _gate_result("error", "the quality gate could not reach a verdict: the call timed out", error="timeout")
+    except council.BudgetExceeded:
+        return _gate_result("error", "the quality gate could not reach a verdict: budget", error="budget")
+    except Exception as exc:  # only the type: the provider's text can carry request data
+        return _gate_result("error", f"the quality gate could not reach a verdict: call failed ({type(exc).__name__})", error=type(exc).__name__)
+    if reply.truncated or reply.stop_reason == "refusal" or not (reply.text or "").strip():
+        return _gate_result("error", "the quality gate could not reach a verdict: the reply was cut off, refused or empty", reply=reply, error="unusable reply")
+    verdict = gate.parse_gate_verdict(reply.text)
+    if verdict.failure:  # no usable verdict is never an approval
+        return _gate_result("error", f"the quality gate could not reach a verdict: {verdict.failure}", reply=reply, error=verdict.failure)
+    if verdict.approved:
+        return _gate_result("passed", verdict.reason, decided_by="coo_model", reply=reply)
+    return _gate_result("rejected", verdict.reason, violations=verdict.violations, decided_by="coo_model", reply=reply)
+
+
+# ----------------------------------------------------------------------------------------------------------------------- the session
+def estimate_tokens(text: str) -> int:
+    return max(0, len(text or "")) // CHARS_PER_TOKEN
+
+
+def token_count(query: str, parallel: dict[str, Any], report: str, gate: dict[str, Any] | None) -> dict[str, Any]:
+    """The session's token count. The GATE's tokens are the API's own; the agents' and the synthesizer's are ESTIMATED from the text (characters / 4): their real counts are in each agent's
+    AgentAuditLog row, and the synthesizer reports none. So ``total`` is an estimate and ``basis`` says so."""
+    outputs = sum(estimate_tokens(str(r.get("output") or "")) for r in (parallel or {}).get("results") or [] if isinstance(r, dict))
+    synth_out, gate_total = estimate_tokens(report or ""), int((gate or {}).get("total_tokens") or 0)
+    return {"estimated_input": estimate_tokens(query), "estimated_agent_output": outputs, "estimated_synthesis_output": synth_out, "gate_total": gate_total,
+            "total": estimate_tokens(query) + outputs + synth_out + gate_total,
+            "basis": "estimate: the gate's tokens are the API's own; everything else is characters / 4 (the agents' real counts are in their AgentAuditLog rows)"}
+
+
+def _plan_facts(plan: dict[str, Any]) -> dict[str, Any]:
+    """The plan's facts for the job and the audit row: ids, statuses and counts. No query, no answer, no routing notes (they can carry request text)."""
+    parallel = plan.get("parallel_execution") if isinstance(plan.get("parallel_execution"), dict) else {}
+    return {"status": plan.get("status"), "query_type": plan.get("query_type"), "execution_mode": plan.get("execution_mode"), "selected_agents": list(plan.get("selected_agents") or [])[:8],
+            "parallel_status": parallel.get("status"), "sub_task_count": parallel.get("sub_task_count"), "completed_count": parallel.get("completed_count"),
+            "agents": [{"agent": r.get("assigned_agent"), "status": r.get("status")} for r in parallel.get("results") or [] if isinstance(r, dict)][:8],
+            "synthesis_status": (plan.get("synthesis") or {}).get("status") if isinstance(plan.get("synthesis"), dict) else None}
+
+
+def _orchestrate(query: str, user_id: str) -> dict[str, Any]:
+    """The Chief of Staff's full run: orchestrate_request(query, "consultation", history=[], user_id, execute=True). Synchronous (it blocks on the SDK), so it is called from a worker
+    thread. Imported here, so a failed import is a failed job, not a failed app."""
+    from app.orchestration.chief_of_staff import orchestrate_request
+
+    return orchestrate_request(query, REQUIRED_TIER, history=[], user_id=user_id, execute=True)
+
+
+async def _finish(job: Job, details: dict[str, Any]) -> None:
+    """Write the session's AdminAuditLog row (query, job_id, final token count) and remember its id. Never raises."""
+    gate = {k: job.gate.get(k) for k in ("status", "decided_by", "calls", "total_tokens")} if job.gate else None
+    row = {"job_id": job.job_id, "query": job.query[:AUDIT_QUERY_CHARS], "user_id": job.user_id, "tier": REQUIRED_TIER, "status": job.status, "error": job.error,
+           "final_token_count": job.token_count.get("total"), "token_count": job.token_count, "gate": gate, "plan": job.plan, "started_at": job.started_at, "finished_at": job.finished_at, **details}
+    job.audit_id = await _audit(AUDIT_ACTION, AUDIT_ACTOR, job.job_id, row)
+
+
+async def _fail(job: Job, why: str, *, details: dict[str, Any]) -> None:
+    job.status, job.error, job.finished_at = FAILED, why, _now()
+    job.final_report = None  # a failed job never carries a deliverable
+    await _finish(job, details)
+
+
+def _elapsed(began: float) -> float:
+    return round(time.monotonic() - began, 1)
+
+
+async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+    """The session proper: the Chief of Staff run, then the COO gate. Returns (parallel, report, gate), or None after failing the job (no report was produced)."""
+    plan = await asyncio.to_thread(_orchestrate, job.query, job.user_id)
+    plan = plan if isinstance(plan, dict) else {}
+    job.plan = _plan_facts(plan)
+    parallel = plan.get("parallel_execution") if isinstance(plan.get("parallel_execution"), dict) else {}
+    report = plan.get("final_response")
+    if plan.get("status") != "ready" or not isinstance(report, str) or not report.strip():
+        job.token_count = token_count(job.query, parallel, "", None)
+        await _fail(job, FAILED_GENERIC, details={"reason": "no_report", "elapsed_seconds": _elapsed(began)})
+        return None
+    return parallel, report, await coo_quality_gate(job.query, parallel, report)
+
+
+async def _session(job: Job) -> None:
+    """
+    The background task: run the session under ONE 240 s limit (the Chief of Staff run AND the gate share it), and leave the job in a terminal or waiting state.
+    NEVER RAISES (an uncaught error becomes a failed job with a plain message, never a job stuck on "running").
+    """
+    job.status, job.started_at = RUNNING, _now()
+    began = time.monotonic()
+    try:
+        try:
+            out = await asyncio.wait_for(_run_and_gate(job, began), timeout=SESSION_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            job.token_count = token_count(job.query, {}, "", None)
+            logger.error("boardroom %s: timed out after %.0f s", job.job_id, SESSION_TIMEOUT_SECONDS)
+            await _fail(job, f"The boardroom session did not finish within {SESSION_TIMEOUT_SECONDS:.0f} seconds, so it was stopped. No report was delivered.",
+                        details={"reason": "timeout", "timeout_seconds": SESSION_TIMEOUT_SECONDS, "elapsed_seconds": _elapsed(began)})
+            return
+        if out is None:  # _run_and_gate already failed the job
+            return
+        parallel, report, gate = out
+        job.gate, job.token_count, job.draft_report = gate, token_count(job.query, parallel, report, gate), report  # the draft is for the CEO's eyes only
+        if gate["status"] != "passed":  # fail closed: a rejection or no verdict never reaches the CEO as a deliverable
+            await _fail(job, FAILED_GENERIC, details={"reason": f"quality_gate_{gate['status']}", "elapsed_seconds": _elapsed(began)})
+            return
+        job.status, job.finished_at = PENDING_APPROVAL, _now()  # the gate passed: now the CEO
+        await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began)})
+    except asyncio.CancelledError:
+        job.status, job.error, job.finished_at = FAILED, "The boardroom session was cancelled. No report was delivered.", _now()
+        raise
+    except Exception as exc:  # only the type is kept: the text can carry the query
+        logger.error("boardroom %s: the session failed (%s)", job.job_id, type(exc).__name__)
+        await _fail(job, FAILED_GENERIC, details={"reason": "error", "error_type": type(exc).__name__, "elapsed_seconds": _elapsed(began)})
+
+
+# ----------------------------------------------------------------------------------------------------------------------- the endpoints
+class BoardroomRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=MAX_QUERY_CHARS)  # the strategic question
+    user_tier: str = Field(..., min_length=1, max_length=32)  # must be "consultation"
+    user_id: str = Field(..., pattern=r"^[A-Za-z0-9_.:@+\-]{1,100}$")  # who owns the job (the same id format as every actor header)
+
+
+def _view(job: Job, *, ceo: bool) -> dict[str, Any]:
+    """What a caller may see. final_report exists ONLY once the CEO approved it. The CEO's own key also sees the draft and the gate's verdict (to review it, or to see why it failed)."""
+    out: dict[str, Any] = {"job_id": job.job_id, "status": job.status, "final_report": job.final_report if job.status == APPROVED else None, "audit_id": job.audit_id,
+                           "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at}
+    if job.status == PENDING_APPROVAL:
+        out["note"] = PENDING_NOTE
+    if job.status == FAILED:
+        out["error"] = job.error
+    if job.status == APPROVED:
+        out["approved_at"] = job.approved_at
+    if ceo:
+        out.update({"draft_report": job.draft_report, "gate": job.gate, "token_count": job.token_count, "user_id": job.user_id, "approved_by": job.approved_by})
+    return out
+
+
+def _job_or_404(job_id: str) -> Job:
+    job = boardroom_jobs.get(job_id) if _UUID.match(job_id or "") else None
+    if job is None:
+        raise HTTPException(status_code=404, detail="No such boardroom job.")
+    return job
+
+
+@router.post("/api/boardroom", status_code=202)
+async def start_boardroom(request: BoardroomRequest, x_internal_boardroom_key: str | None = Header(default=None)):
+    """Queue one boardroom session and answer AT ONCE with {job_id, status: "queued"}. The session runs in the background."""
+    require_boardroom_key(x_internal_boardroom_key)  # before anything else: no key, no session, no model call
+    if request.user_tier.strip().lower() != REQUIRED_TIER:
+        raise HTTPException(status_code=403, detail=f"The boardroom is available to the {REQUIRED_TIER} tier only.")
+    if not request.query.strip():
+        raise HTTPException(status_code=422, detail="query must not be blank.")
+    if active_count() >= MAX_ACTIVE_JOBS:
+        raise HTTPException(status_code=429, detail="The boardroom is busy with other sessions. Try again shortly.", headers={"Retry-After": "60"})
+    _evict()
+    job = Job(job_id=str(uuid.uuid4()), user_id=request.user_id, query=request.query.strip(), created_at=_now())
+    boardroom_jobs[job.job_id] = job
+    task = asyncio.create_task(_session(job))
+    _tasks.add(task)  # the loop holds only a weak reference to a task
+    task.add_done_callback(_tasks.discard)
+    return {"job_id": job.job_id, "status": QUEUED}
+
+
+@router.get("/api/boardroom/{job_id}")
+async def boardroom_status(job_id: str, x_internal_boardroom_key: str | None = Header(default=None), x_internal_ceo_key: str | None = Header(default=None),
+                           x_user_id: str | None = Header(default=None)):
+    """The job's status. The owner (the Boardroom key plus X-User-Id) sees the report only once the CEO approved it; the CEO's key sees the draft too."""
+    if x_internal_ceo_key is not None:
+        require_ceo_key(x_internal_ceo_key)
+        return _view(_job_or_404(job_id), ceo=True)
+    require_boardroom_key(x_internal_boardroom_key)
+    owner = require_actor(x_user_id, "X-User-Id", required=True)
+    job = _job_or_404(job_id)
+    if job.user_id != owner:  # another user's job looks exactly like one that does not exist
+        raise HTTPException(status_code=404, detail="No such boardroom job.")
+    return _view(job, ceo=False)
+
+
+@router.post("/api/boardroom/{job_id}/approve")
+async def approve_boardroom(job_id: str, x_internal_ceo_key: str | None = Header(default=None), x_admin_id: str | None = Header(default=None)):
+    """The CEO releases a report that PASSED the COO gate. Only a job in pending_approval can be approved: the CEO key cannot release a failed or still-running one."""
+    require_ceo_key(x_internal_ceo_key)
+    approver = require_actor(x_admin_id, "X-Admin-Id", required=True)
+    job = _job_or_404(job_id)
+    if job.status != PENDING_APPROVAL or not job.draft_report:
+        raise HTTPException(status_code=409, detail=f"The job is {job.status}; only a job in {PENDING_APPROVAL} can be approved.")
+    job.status, job.final_report, job.approved_by, job.approved_at = APPROVED, job.draft_report, approver, _now()  # no await since the check: two approvals cannot both pass
+    audit_id = await _audit(APPROVAL_ACTION, approver, job.job_id, {"job_id": job.job_id, "user_id": job.user_id, "approved_by": approver, "approved_at": job.approved_at,
+                                                                     "session_audit_id": job.audit_id, "gate_status": (job.gate or {}).get("status")})
+    return {"job_id": job.job_id, "status": APPROVED, "ready_for_delivery": True, "approved_by": approver, "approved_at": job.approved_at, "approval_audit_id": audit_id}

@@ -55,6 +55,12 @@ ADMIN_KEY_HEADER = "X-Internal-Admin-Key"
 # platform's own trusted server (the Next.js route), which may name the signed-in user (X-User-Id) so the SERVER can look up that user's real plan. A wrong key is refused (401), never ignored.
 DR_AQUA_KEY_ENV = "INTERNAL_DR_AQUA_KEY"
 DR_AQUA_KEY_HEADER = "X-Internal-Dr-Aqua-Key"
+# The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}): its own key, for the platform's own server. And the CEO's key, which alone may APPROVE a report
+# for delivery (and read one still awaiting approval). Neither opens any other endpoint and no other key opens these.
+BOARDROOM_KEY_ENV = "INTERNAL_BOARDROOM_KEY"
+BOARDROOM_KEY_HEADER = "X-Internal-Boardroom-Key"
+CEO_KEY_ENV = "INTERNAL_CEO_KEY"
+CEO_KEY_HEADER = "X-Internal-CEO-Key"
 _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
 
 
@@ -97,6 +103,16 @@ def require_cso_key(provided: str | None) -> None:
 def require_dr_aqua_key(provided: str | None) -> None:
     """The check for a Dr. Aqua caller that PRESENTS a key: INTERNAL_DR_AQUA_KEY in X-Internal-Dr-Aqua-Key. 503 if the server has none, 401 if it does not match. Call it only when a key was sent."""
     require_internal_key(provided, DR_AQUA_KEY_ENV, DR_AQUA_KEY_HEADER)
+
+
+def require_boardroom_key(provided: str | None) -> None:
+    """The Boardroom endpoints' gate: INTERNAL_BOARDROOM_KEY in X-Internal-Boardroom-Key. Fails closed (503) if unset, 401 if missing or wrong."""
+    require_internal_key(provided, BOARDROOM_KEY_ENV, BOARDROOM_KEY_HEADER)
+
+
+def require_ceo_key(provided: str | None) -> None:
+    """The CEO's gate (approving a boardroom report): INTERNAL_CEO_KEY in X-Internal-CEO-Key. Fails closed (503) if unset, 401 if missing or wrong."""
+    require_internal_key(provided, CEO_KEY_ENV, CEO_KEY_HEADER)
 
 
 def require_council_key(provided: str | None) -> None:

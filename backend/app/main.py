@@ -31,6 +31,7 @@ from app.api.authorization import router as authorization_router
 from app.api.cao import router as cao_router
 from app.api.ceo_notifications import router as ceo_notifications_router
 from app.api.cmo import router as cmo_router
+from app.api.boardroom import router as boardroom_router
 from app.api.consult import router as consult_router
 from app.api.coo_decisions import router as coo_decisions_router
 from app.api.coo import router as coo_router
@@ -100,6 +101,9 @@ app.include_router(donations_router)
 app.include_router(orchestrate_router)
 # The Tier 4 consultation (POST /api/orchestrate/consult) has its OWN INTERNAL_CONSULT_KEY; it answers 503 until set.
 app.include_router(consult_router)
+# The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}, POST /api/boardroom/{job_id}/approve): async, consultation tier only, a report is held for the CEO.
+# INTERNAL_BOARDROOM_KEY opens the first two, INTERNAL_CEO_KEY the approval; each answers 503 until set.
+app.include_router(boardroom_router)
 
 
 # The Chief of Staff's self-optimization (app/orchestration/optimization_engine.py): the 24-hour learning job. OFF unless ORCHESTRATION_OPTIMIZER_SCHEDULE is on/true/1/yes (and the
