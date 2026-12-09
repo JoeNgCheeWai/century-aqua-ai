@@ -114,3 +114,10 @@ class RollingWindowLimiter:
 DR_AQUA_MAX_MESSAGES = 10
 DR_AQUA_WINDOW_SECONDS = 5 * 3600.0
 dr_aqua_limiter = RollingWindowLimiter(DR_AQUA_MAX_MESSAGES, DR_AQUA_WINDOW_SECONDS)
+
+
+# The founder console's read endpoints (app/api/founder_console.py): at most 100 requests in any 60 seconds PER KEY (the founder key and the CEO key each have their own budget, shared by
+# every endpoint that key opens). Checked only AFTER the key is verified, so a caller with a wrong key cannot spend the real key's budget.
+CONSOLE_MAX_REQUESTS = 100
+CONSOLE_WINDOW_SECONDS = 60.0
+console_limiter = RollingWindowLimiter(CONSOLE_MAX_REQUESTS, CONSOLE_WINDOW_SECONDS)

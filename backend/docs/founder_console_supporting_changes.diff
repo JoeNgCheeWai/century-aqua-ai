@@ -1,0 +1,112 @@
+﻿diff --git a/backend/.env.example b/backend/.env.example
+index ecf4271..0d0d9af 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -41,6 +41,8 @@ DR_AQUA_INTERNAL_USERS=
+ INTERNAL_BOARDROOM_KEY=
+ # INTERNAL_CEO_KEY is the CEO's key, in the X-Internal-CEO-Key header: the only key that may APPROVE a finished boardroom report for delivery (POST /api/boardroom/{job_id}/approve, which also needs X-Admin-Id) and read one that is still awaiting approval. Same format and rules. Without it approval answers 503, so no report can ever be delivered.
+ INTERNAL_CEO_KEY=
++# INTERNAL_FOUNDER_KEY is the founder console's READ-ONLY key, in the X-Internal-Founder-Key header: it opens GET /api/agents/status, GET /api/system/pulse and GET /api/audit/recent (backend/app/api/founder_console.py) and nothing else. GET /api/boardroom/pending (the jobs waiting for the CEO) is gated by INTERNAL_CEO_KEY above, in the X-Internal-CEO-Key header. All four allow 100 requests per minute per key. A random 64-character hex string, secret, DIFFERENT from every other key. Without it the three founder endpoints answer 503.
++INTERNAL_FOUNDER_KEY=
+ # Database for the audit log, agent state and kill switch. Use the SAME database as the frontend
+ # (Neon in production, the DIRECT non-pooled URL is fine). Falls back to DATABASE_URL if unset.
+ # Without it the agents still answer, but nothing is audit-logged and the kill switch returns 503.
+diff --git a/backend/app/api/security.py b/backend/app/api/security.py
+index 5d84947..2fa16dd 100644
+--- a/backend/app/api/security.py
++++ b/backend/app/api/security.py
+@@ -61,6 +61,9 @@ BOARDROOM_KEY_ENV = "INTERNAL_BOARDROOM_KEY"
+ BOARDROOM_KEY_HEADER = "X-Internal-Boardroom-Key"
+ CEO_KEY_ENV = "INTERNAL_CEO_KEY"
+ CEO_KEY_HEADER = "X-Internal-CEO-Key"
++# The founder console (GET /api/agents/status, /api/system/pulse, /api/audit/recent): its own READ-ONLY key. It opens nothing else, and no other key opens those three.
++FOUNDER_KEY_ENV = "INTERNAL_FOUNDER_KEY"
++FOUNDER_KEY_HEADER = "X-Internal-Founder-Key"
+ _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
+ 
+ 
+@@ -115,6 +118,11 @@ def require_ceo_key(provided: str | None) -> None:
+     require_internal_key(provided, CEO_KEY_ENV, CEO_KEY_HEADER)
+ 
+ 
++def require_founder_key(provided: str | None) -> None:
++    """The founder console's gate: INTERNAL_FOUNDER_KEY in X-Internal-Founder-Key. Fails closed (503) if unset, 401 if missing or wrong."""
++    require_internal_key(provided, FOUNDER_KEY_ENV, FOUNDER_KEY_HEADER)
++
++
+ def require_council_key(provided: str | None) -> None:
+     """The council endpoints' gate: INTERNAL_COUNCIL_KEY in X-Internal-Council-Key. Fails closed (503) if unset."""
+     require_internal_key(provided, COUNCIL_KEY_ENV, COUNCIL_KEY_HEADER)
+diff --git a/backend/app/governance/rate_limit.py b/backend/app/governance/rate_limit.py
+index 4131bbb..91eecb7 100644
+--- a/backend/app/governance/rate_limit.py
++++ b/backend/app/governance/rate_limit.py
+@@ -114,3 +114,10 @@ class RollingWindowLimiter:
+ DR_AQUA_MAX_MESSAGES = 10
+ DR_AQUA_WINDOW_SECONDS = 5 * 3600.0
+ dr_aqua_limiter = RollingWindowLimiter(DR_AQUA_MAX_MESSAGES, DR_AQUA_WINDOW_SECONDS)
++
++
++# The founder console's read endpoints (app/api/founder_console.py): at most 100 requests in any 60 seconds PER KEY (the founder key and the CEO key each have their own budget, shared by
++# every endpoint that key opens). Checked only AFTER the key is verified, so a caller with a wrong key cannot spend the real key's budget.
++CONSOLE_MAX_REQUESTS = 100
++CONSOLE_WINDOW_SECONDS = 60.0
++console_limiter = RollingWindowLimiter(CONSOLE_MAX_REQUESTS, CONSOLE_WINDOW_SECONDS)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 24aa1ea..84b460d 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -44,6 +44,7 @@ from app.api.documents import router as documents_router
+ from app.api.donations import router as donations_router
+ from app.api.dr_aqua import router as dr_aqua_router
+ from app.api.fetch_orchestration import router as fetch_orchestration_router
++from app.api.founder_console import router as founder_console_router
+ from app.api.memory import router as memory_router
+ from app.api.operations import router as operations_router
+ from app.api.orchestrate import router as orchestrate_router
+@@ -101,6 +102,9 @@ app.include_router(donations_router)
+ app.include_router(orchestrate_router)
+ # The Tier 4 consultation (POST /api/orchestrate/consult) has its OWN INTERNAL_CONSULT_KEY; it answers 503 until set.
+ app.include_router(consult_router)
++# The founder console's read-only feed: GET /api/agents/status, /api/system/pulse and /api/audit/recent (INTERNAL_FOUNDER_KEY) and GET /api/boardroom/pending (INTERNAL_CEO_KEY), each answering 503 until its key is set,
++# 100 requests per minute per key. It MUST be registered BEFORE the boardroom router, or GET /api/boardroom/{job_id} would capture "pending" as a job id. A test pins this order.
++app.include_router(founder_console_router)
+ # The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}, POST /api/boardroom/{job_id}/approve): async, consultation tier only, a report is held for the CEO.
+ # INTERNAL_BOARDROOM_KEY opens the first two, INTERNAL_CEO_KEY the approval; each answers 503 until set.
+ app.include_router(boardroom_router)
+diff --git a/backend/tests/test_optimization_engine.py b/backend/tests/test_optimization_engine.py
+index 3207f39..d15d802 100644
+--- a/backend/tests/test_optimization_engine.py
++++ b/backend/tests/test_optimization_engine.py
+@@ -691,7 +691,8 @@ class TheEngineStaysIsolatedTests(unittest.TestCase):
+         importers = sorted(str(p.relative_to(BACKEND_DIR / "app")).replace("\\", "/") for p in (BACKEND_DIR / "app").rglob("*.py")
+                            if p.name != "optimization_engine.py" and "optimization_engine" in p.read_text(encoding="utf-8", errors="ignore"))
+         # memory_controller.py names the engine only for its default ParamStore (a deferred import, because the engine imports the controller): no agent file does.
+-        self.assertEqual(importers, ["main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
++        # api/founder_console.py is a READ-ONLY reader (GET /api/system/pulse reports the optimizer's mode and its stored tunings): it is not an agent and changes nothing.
++        self.assertEqual(importers, ["api/founder_console.py", "main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
+ 
+     def test_every_threshold_only_makes_the_engine_more_reluctant_when_raised(self):
+         self.assertGreaterEqual(oe.MIN_SAMPLES, 30)
+diff --git a/render.yaml b/render.yaml
+index 6cd8f21..f6f560b 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -49,6 +49,8 @@ services:
+         sync: false          # secret; required to enable POST /api/boardroom and GET /api/boardroom/{job_id} (the Tier 4 Boardroom Execution Path). Without it they answer 503 (64-char hex, different from the other keys)
+       - key: INTERNAL_CEO_KEY
+         sync: false          # secret; the CEO's key: the only one that may APPROVE a boardroom report for delivery (POST /api/boardroom/{job_id}/approve). Without it approval answers 503 (64-char hex)
++      - key: INTERNAL_FOUNDER_KEY
++        sync: false          # secret; the founder console's READ-ONLY key: GET /api/agents/status, /api/system/pulse and /api/audit/recent (GET /api/boardroom/pending uses INTERNAL_CEO_KEY). Without it they answer 503 (64-char hex, different from the other keys)
+       - key: INTERNAL_ADMIN_KEY
+         sync: false          # secret; required to enable the kill-switch admin endpoints /api/admin/agents/{agent}/kill and /restore (64-char hex, different from the other keys)
+       - key: INTERNAL_ORCHESTRATION_KEY
+@@ -185,6 +187,8 @@ services:
+         sync: false
+       - key: INTERNAL_CEO_KEY
+         sync: false
++      - key: INTERNAL_FOUNDER_KEY
++        sync: false
+       - key: INTERNAL_ADMIN_KEY
+         sync: false
+       - key: INTERNAL_ORCHESTRATION_KEY

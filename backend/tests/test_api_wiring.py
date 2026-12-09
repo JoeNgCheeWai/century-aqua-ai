@@ -711,11 +711,12 @@ class AuditTrailTests(EndpointCase):
 
 
 class NoOtherAgentIsWiredTests(unittest.TestCase):
-    def test_only_the_gateway_and_the_cto_pilot_import_the_chief_of_staff(self):
+    def test_only_the_gateway_the_cto_pilot_and_the_boardroom_import_the_chief_of_staff(self):
         import re
         pattern = re.compile(r"(?m)^\s*from\s+app\.orchestration\.chief_of_staff\s+import")
         found = sorted(str(p.relative_to(BACKEND_DIR)) for p in (BACKEND_DIR / "app").rglob("*.py") if pattern.search(p.read_text(encoding="utf-8", errors="ignore")))
-        self.assertEqual(found, sorted([os.path.join("app", "api", "cto.py"), os.path.join("app", "api", "cos_gateway.py")]))
+        # app/api/boardroom.py is the Tier 4 Boardroom Execution Path (POST /api/boardroom): it runs orchestrate_request(execute=True) for the consultation tier. The one deliberate addition.
+        self.assertEqual(found, sorted([os.path.join("app", "api", "cto.py"), os.path.join("app", "api", "cos_gateway.py"), os.path.join("app", "api", "boardroom.py")]))
 
     def test_no_agent_file_names_the_chief_of_staff_module_or_reads_its_flags(self):
         for module in (cao_agent, coo_agent, cmo_agent):

@@ -44,6 +44,7 @@ from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
 from app.api.dr_aqua import router as dr_aqua_router
 from app.api.fetch_orchestration import router as fetch_orchestration_router
+from app.api.founder_console import router as founder_console_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
 from app.api.orchestrate import router as orchestrate_router
@@ -101,6 +102,9 @@ app.include_router(donations_router)
 app.include_router(orchestrate_router)
 # The Tier 4 consultation (POST /api/orchestrate/consult) has its OWN INTERNAL_CONSULT_KEY; it answers 503 until set.
 app.include_router(consult_router)
+# The founder console's read-only feed: GET /api/agents/status, /api/system/pulse and /api/audit/recent (INTERNAL_FOUNDER_KEY) and GET /api/boardroom/pending (INTERNAL_CEO_KEY), each answering 503 until its key is set,
+# 100 requests per minute per key. It MUST be registered BEFORE the boardroom router, or GET /api/boardroom/{job_id} would capture "pending" as a job id. A test pins this order.
+app.include_router(founder_console_router)
 # The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}, POST /api/boardroom/{job_id}/approve): async, consultation tier only, a report is held for the CEO.
 # INTERNAL_BOARDROOM_KEY opens the first two, INTERNAL_CEO_KEY the approval; each answers 503 until set.
 app.include_router(boardroom_router)

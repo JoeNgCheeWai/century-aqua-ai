@@ -691,7 +691,8 @@ class TheEngineStaysIsolatedTests(unittest.TestCase):
         importers = sorted(str(p.relative_to(BACKEND_DIR / "app")).replace("\\", "/") for p in (BACKEND_DIR / "app").rglob("*.py")
                            if p.name != "optimization_engine.py" and "optimization_engine" in p.read_text(encoding="utf-8", errors="ignore"))
         # memory_controller.py names the engine only for its default ParamStore (a deferred import, because the engine imports the controller): no agent file does.
-        self.assertEqual(importers, ["main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
+        # api/founder_console.py is a READ-ONLY reader (GET /api/system/pulse reports the optimizer's mode and its stored tunings): it is not an agent and changes nothing.
+        self.assertEqual(importers, ["api/founder_console.py", "main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
 
     def test_every_threshold_only_makes_the_engine_more_reluctant_when_raised(self):
         self.assertGreaterEqual(oe.MIN_SAMPLES, 30)

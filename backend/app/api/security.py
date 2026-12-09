@@ -61,6 +61,9 @@ BOARDROOM_KEY_ENV = "INTERNAL_BOARDROOM_KEY"
 BOARDROOM_KEY_HEADER = "X-Internal-Boardroom-Key"
 CEO_KEY_ENV = "INTERNAL_CEO_KEY"
 CEO_KEY_HEADER = "X-Internal-CEO-Key"
+# The founder console (GET /api/agents/status, /api/system/pulse, /api/audit/recent): its own READ-ONLY key. It opens nothing else, and no other key opens those three.
+FOUNDER_KEY_ENV = "INTERNAL_FOUNDER_KEY"
+FOUNDER_KEY_HEADER = "X-Internal-Founder-Key"
 _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
 
 
@@ -113,6 +116,11 @@ def require_boardroom_key(provided: str | None) -> None:
 def require_ceo_key(provided: str | None) -> None:
     """The CEO's gate (approving a boardroom report): INTERNAL_CEO_KEY in X-Internal-CEO-Key. Fails closed (503) if unset, 401 if missing or wrong."""
     require_internal_key(provided, CEO_KEY_ENV, CEO_KEY_HEADER)
+
+
+def require_founder_key(provided: str | None) -> None:
+    """The founder console's gate: INTERNAL_FOUNDER_KEY in X-Internal-Founder-Key. Fails closed (503) if unset, 401 if missing or wrong."""
+    require_internal_key(provided, FOUNDER_KEY_ENV, FOUNDER_KEY_HEADER)
 
 
 def require_council_key(provided: str | None) -> None:
