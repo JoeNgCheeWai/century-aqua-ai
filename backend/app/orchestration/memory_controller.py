@@ -314,9 +314,11 @@ def downgrade_claim(claim_pct: Any, factor: Any) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------------------------------------------- write gating (pure)
-def should_save_memory(query_type: Any, agent_id: Any = None, content: Any = None) -> bool:
+def should_save_memory(query_type: Any, agent_id: Any = None, content: Any = None, salience_floor: Any = None) -> bool:
     """
     The write gate: may this agent write to EPISODIC memory? PURE (no database, no model); never raises; the module function behind MemoryController.should_save_memory.
+    ``salience_floor`` (optional, the Gaussian Optimizer's tuned salience_threshold): the lowest salience a call-time write may have. It can only RAISE the bar above the policy's own
+    reject_below (0.30), never lower it; None, or a value that is not a number, means the policy floor, exactly as before.
       * routine_code, chitchat, factual: False (a routine edit or small talk is not a lesson: "Routine file edits never reach save_memory"; a factual answer is not a lesson either)
       * analytical: False (an analysis may RECALL but not write, the Phase 1 tool policy)
       * strategic: True, and when ``content`` is given, also only if it is not itself routine (app.memory.controller.salience at or above its reject floor)
@@ -338,7 +340,10 @@ def should_save_memory(query_type: Any, agent_id: Any = None, content: Any = Non
             title, insight, context = "", content, ""
         if not isinstance(insight, str) or not insight.strip():
             return False  # nothing to save
-        return ctl.salience(str(title or ""), insight, str(context or "")).score >= ctl.POLICY["write"]["reject_below"]
+        floor = ctl.POLICY["write"]["reject_below"]
+        if isinstance(salience_floor, (int, float)) and not isinstance(salience_floor, bool) and math.isfinite(salience_floor):
+            floor = max(floor, float(salience_floor))  # tuned values only ever tighten the gate
+        return ctl.salience(str(title or ""), insight, str(context or "")).score >= floor
     except Exception as exc:  # fail OPEN on the gate's own bug for a strategic request, as app/memory/controller.py does: a real lesson is never lost to a gate fault
         logger.error("memory_controller: the write gate failed (%s)", type(exc).__name__)
         return query_type in WRITE_ALLOWED_TYPES
@@ -459,9 +464,10 @@ class MemoryController:
         return entry
 
     # --- step 1a: the write gate
-    def should_save_memory(self, query_type: Any, agent_id: Any = None, content: Any = None) -> bool:
-        """The write gate (see the module function should_save_memory). A False is logged with the exact line the brief asks for."""
-        allowed = should_save_memory(query_type, agent_id, content)
+    def should_save_memory(self, query_type: Any, agent_id: Any = None, content: Any = None, salience_floor: Any = None) -> bool:
+        """The write gate (see the module function should_save_memory, including the optional tuned ``salience_floor``). A False is logged with the exact line the brief asks for."""
+        # The floor goes down ONLY when there is one, so with nothing tuned this is exactly the three-argument call it always was.
+        allowed = should_save_memory(query_type, agent_id, content) if salience_floor is None else should_save_memory(query_type, agent_id, content, salience_floor)
         if not allowed:
             logger.info(GATE_LOG_MESSAGE.format(query_type=query_type))
         return allowed
