@@ -49,6 +49,8 @@ services:
         sync: false          # secret; required to enable POST /api/boardroom and GET /api/boardroom/{job_id} (the Tier 4 Boardroom Execution Path). Without it they answer 503 (64-char hex, different from the other keys)
       - key: INTERNAL_CEO_KEY
         sync: false          # secret; the CEO's key: the only one that may APPROVE a boardroom report for delivery (POST /api/boardroom/{job_id}/approve). Without it approval answers 503 (64-char hex)
+      - key: INTERNAL_FOUNDER_KEY
+        sync: false          # secret; the founder console's READ-ONLY key: GET /api/agents/status, /api/system/pulse and /api/audit/recent (GET /api/boardroom/pending uses INTERNAL_CEO_KEY). Without it they answer 503 (64-char hex, different from the other keys)
       - key: INTERNAL_ADMIN_KEY
         sync: false          # secret; required to enable the kill-switch admin endpoints /api/admin/agents/{agent}/kill and /restore (64-char hex, different from the other keys)
       - key: INTERNAL_ORCHESTRATION_KEY
@@ -184,6 +186,8 @@ services:
       - key: INTERNAL_BOARDROOM_KEY
         sync: false
       - key: INTERNAL_CEO_KEY
+        sync: false
+      - key: INTERNAL_FOUNDER_KEY
         sync: false
       - key: INTERNAL_ADMIN_KEY
         sync: false
