@@ -41,6 +41,18 @@ Rules for your responses:
 
 SYSTEM_PROMPT = persona_block("dr_aqua") + "\n\n" + _CORE_PROMPT
 
+# AIRLOCK MODE (POST /api/dr_aqua, app/api/dr_aqua.py). Opt-in: get_aquaculture_answer(..., airlock=True). The model is HARDCODED here, not read from SPECIALIST_MODEL, HAIKU_MODEL or the
+# request, so the public agent can never be moved to Sonnet or Opus by a setting or a caller. The suffix only ADDS rules (no "I don't know", a closing confidence line) after the
+# unchanged prompt above; with airlock off (every existing caller, including POST /api/chat) the request is exactly what it always was.
+DR_AQUA_MODEL = "claude-haiku-5-5"
+DR_AQUA_MAX_TOKENS = 1500  # above the registry's 1000: a Haiku reply that spends some tokens on hidden reasoning was cut off at 1000 (PROJECT_CONTEXT.md). The 300-word rule still keeps answers short.
+AIRLOCK_SUFFIX = """
+
+PUBLIC AIRLOCK RULES (these add to the rules above and change none of them)
+- You are the first point of contact. Answer a simple question fully and briefly. If it needs a deeper analysis (farm-specific strategy, costings, marketing, a multi-part plan), give your best short answer and say it would benefit from our specialist team.
+- Never reply with "I don't know", "I'm not sure" or anything like it. If something is not in your knowledge, say "That specific data point isn't in my current public knowledge base" and offer to connect the person with the right specialist.
+- End with ONE last line, exactly in this form: Confidence: NN%  (your honest confidence in the answer, from 0 to 100). Write nothing after it."""
+
 _client: AsyncAnthropic | None = None
 
 def _get_client() -> AsyncAnthropic:
@@ -49,8 +61,8 @@ def _get_client() -> AsyncAnthropic:
         _client = AsyncAnthropic()
     return _client
 
-async def get_aquaculture_answer(query: str, history: list[dict] = None) -> str:
-    """Generate an expert aquaculture response using conversation history."""
+async def get_aquaculture_answer(query: str, history: list[dict] = None, *, airlock: bool = False) -> str:
+    """Generate an expert aquaculture response using conversation history. ``airlock=True`` (POST /api/dr_aqua only) runs the public mode: always DR_AQUA_MODEL (Haiku), DR_AQUA_MAX_TOKENS, plus AIRLOCK_SUFFIX."""
     print("DEBUG 4: Inside get_aquaculture_answer function.")
     
     # Build the messages array for the API
@@ -69,11 +81,16 @@ async def get_aquaculture_answer(query: str, history: list[dict] = None) -> str:
     
     print(f"DEBUG 5: Sending request to Anthropic API with {len(messages)} messages.")
     
+    if airlock:
+        model, max_tokens, system = DR_AQUA_MODEL, DR_AQUA_MAX_TOKENS, llm_cache.cacheable(SYSTEM_PROMPT + AIRLOCK_SUFFIX, SYSTEM_PROMPT)  # the prompt stays the cached prefix
+    else:
+        model, max_tokens, system = SPECIALIST_MODEL, 4096, llm_cache.cacheable(SYSTEM_PROMPT)  # exactly as before
+
     response = await llm_cache.create(
         _get_client(),
-        model=SPECIALIST_MODEL,
-        max_tokens=4096,
-        system=llm_cache.cacheable(SYSTEM_PROMPT),
+        model=model,
+        max_tokens=max_tokens,
+        system=system,
         messages=messages,
     )
     

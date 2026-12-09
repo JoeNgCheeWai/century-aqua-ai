@@ -160,10 +160,13 @@ async def _search(query: str, top_k: int) -> list[dict[str, Any]]:
 
 
 async def retrieve_context_with_sources(
-    query: str, top_k: int = DEFAULT_TOP_K
+    query: str, top_k: int = DEFAULT_TOP_K, similarity_threshold: float | None = None
 ) -> RetrievalResult:
     """
     Retrieve knowledge-base excerpts for ``query``.
+
+    ``similarity_threshold`` (optional, the Gaussian Optimizer's tuned value): a match scoring below it is not served. None (the default) means no threshold, exactly as before.
+    A value that is not a number between 0 and 1 is ignored.
 
     Returns an empty ``RetrievalResult`` when the query is blank, RAG is not
     configured, nothing matched, or anything at all went wrong.
@@ -185,6 +188,8 @@ async def retrieve_context_with_sources(
         logger.warning("RAG retrieval failed (%s); continuing without context.", type(exc).__name__)
         return RetrievalResult()
 
+    if isinstance(similarity_threshold, (int, float)) and not isinstance(similarity_threshold, bool) and 0.0 < similarity_threshold <= 1.0:
+        matches = [m for m in matches if float(m.get("score", 0.0)) >= similarity_threshold]
     return _format_matches(matches)
 
 

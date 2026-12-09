@@ -41,6 +41,7 @@ from app.api.cso import router as cso_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
+from app.api.dr_aqua import router as dr_aqua_router
 from app.api.fetch_orchestration import router as fetch_orchestration_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
@@ -58,6 +59,9 @@ app.include_router(cto_router)
 app.include_router(cmo_router)
 # AI_CSO (Chief Science Officer: fish health, vaccines, pathology; internal only, POST /api/cso) has its own INTERNAL_CSO_KEY and refuses callers below the enterprise tier.
 app.include_router(cso_router)
+# Dr. Aqua's PUBLIC airlock endpoint (POST /api/dr_aqua): the tier is resolved by the SERVER (the body has no tier field), free and pro are limited to 10 messages per 5 hours, Haiku only.
+# Its optional INTERNAL_DR_AQUA_KEY marks the platform's own server; with none, a caller is an anonymous free user. POST /api/chat below is unchanged.
+app.include_router(dr_aqua_router)
 # The council sessions LIST (GET /api/council/sessions) MUST be registered BEFORE the council router, or
 # /api/council/{session_id} would capture "sessions" as an id. A test pins this order.
 app.include_router(council_sessions_router)

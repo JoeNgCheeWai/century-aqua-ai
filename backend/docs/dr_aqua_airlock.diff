@@ -1,0 +1,259 @@
+﻿diff --git a/backend/app/agents/dr_aqua.py b/backend/app/agents/dr_aqua.py
+index 6f0e539..3f3b60e 100644
+--- a/backend/app/agents/dr_aqua.py
++++ b/backend/app/agents/dr_aqua.py
+@@ -41,6 +41,18 @@ Rules for your responses:
+ 
+ SYSTEM_PROMPT = persona_block("dr_aqua") + "\n\n" + _CORE_PROMPT
+ 
++# AIRLOCK MODE (POST /api/dr_aqua, app/api/dr_aqua.py). Opt-in: get_aquaculture_answer(..., airlock=True). The model is HARDCODED here, not read from SPECIALIST_MODEL, HAIKU_MODEL or the
++# request, so the public agent can never be moved to Sonnet or Opus by a setting or a caller. The suffix only ADDS rules (no "I don't know", a closing confidence line) after the
++# unchanged prompt above; with airlock off (every existing caller, including POST /api/chat) the request is exactly what it always was.
++DR_AQUA_MODEL = "claude-haiku-5-5"
++DR_AQUA_MAX_TOKENS = 1500  # above the registry's 1000: a Haiku reply that spends some tokens on hidden reasoning was cut off at 1000 (PROJECT_CONTEXT.md). The 300-word rule still keeps answers short.
++AIRLOCK_SUFFIX = """
++
++PUBLIC AIRLOCK RULES (these add to the rules above and change none of them)
++- You are the first point of contact. Answer a simple question fully and briefly. If it needs a deeper analysis (farm-specific strategy, costings, marketing, a multi-part plan), give your best short answer and say it would benefit from our specialist team.
++- Never reply with "I don't know", "I'm not sure" or anything like it. If something is not in your knowledge, say "That specific data point isn't in my current public knowledge base" and offer to connect the person with the right specialist.
++- End with ONE last line, exactly in this form: Confidence: NN%  (your honest confidence in the answer, from 0 to 100). Write nothing after it."""
++
+ _client: AsyncAnthropic | None = None
+ 
+ def _get_client() -> AsyncAnthropic:
+@@ -49,8 +61,8 @@ def _get_client() -> AsyncAnthropic:
+         _client = AsyncAnthropic()
+     return _client
+ 
+-async def get_aquaculture_answer(query: str, history: list[dict] = None) -> str:
+-    """Generate an expert aquaculture response using conversation history."""
++async def get_aquaculture_answer(query: str, history: list[dict] = None, *, airlock: bool = False) -> str:
++    """Generate an expert aquaculture response using conversation history. ``airlock=True`` (POST /api/dr_aqua only) runs the public mode: always DR_AQUA_MODEL (Haiku), DR_AQUA_MAX_TOKENS, plus AIRLOCK_SUFFIX."""
+     print("DEBUG 4: Inside get_aquaculture_answer function.")
+     
+     # Build the messages array for the API
+@@ -69,11 +81,16 @@ async def get_aquaculture_answer(query: str, history: list[dict] = None) -> str:
+     
+     print(f"DEBUG 5: Sending request to Anthropic API with {len(messages)} messages.")
+     
++    if airlock:
++        model, max_tokens, system = DR_AQUA_MODEL, DR_AQUA_MAX_TOKENS, llm_cache.cacheable(SYSTEM_PROMPT + AIRLOCK_SUFFIX, SYSTEM_PROMPT)  # the prompt stays the cached prefix
++    else:
++        model, max_tokens, system = SPECIALIST_MODEL, 4096, llm_cache.cacheable(SYSTEM_PROMPT)  # exactly as before
++
+     response = await llm_cache.create(
+         _get_client(),
+-        model=SPECIALIST_MODEL,
+-        max_tokens=4096,
+-        system=llm_cache.cacheable(SYSTEM_PROMPT),
++        model=model,
++        max_tokens=max_tokens,
++        system=system,
+         messages=messages,
+     )
+     
+diff --git a/backend/.env.example b/backend/.env.example
+index a932453..c4ee5ec 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -33,6 +33,10 @@ INTERNAL_CTO_KEY=
+ # INTERNAL_CMO_KEY gates POST /api/cmo (the AI_CMO), in the X-Internal-CMO-Key header. Same format and
+ # rules as the other executive keys: a random 64-character hex string, secret, and a DIFFERENT value from the others.
+ INTERNAL_CMO_KEY=
++# INTERNAL_DR_AQUA_KEY is OPTIONAL for the public POST /api/dr_aqua, in the X-Internal-Dr-Aqua-Key header. A request WITHOUT it is an anonymous FREE caller, whatever it claims. A request WITH it comes from the platform's own server (the Next.js route), which may name the signed-in user in X-User-Id so the backend can read that user's real plan from the User table. A wrong key is refused (401). Random 64-character hex, secret, DIFFERENT from every other key.
++INTERNAL_DR_AQUA_KEY=
++# DR_AQUA_INTERNAL_USERS (optional): comma-separated user ids (X-User-Id values) that are always treated as the internal tier, for staff whose database role is not set. Only honoured on a request that carries the key above.
++DR_AQUA_INTERNAL_USERS=
+ # Database for the audit log, agent state and kill switch. Use the SAME database as the frontend
+ # (Neon in production, the DIRECT non-pooled URL is fine). Falls back to DATABASE_URL if unset.
+ # Without it the agents still answer, but nothing is audit-logged and the kill switch returns 503.
+@@ -119,6 +123,8 @@ ENABLE_CHIEF_OF_STAFF=false
+ ENABLE_CHIEF_OF_STAFF_CAO=false
+ ENABLE_CHIEF_OF_STAFF_COO=false
+ ENABLE_CHIEF_OF_STAFF_CMO=false
++# The PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua, backend/app/api/dr_aqua.py) asks the Chief of Staff for a PLAN ONLY when BOTH ENABLE_CHIEF_OF_STAFF above AND this flag are on. Off unless exactly on/true/1/yes, read on every request. Off, the endpoint still resolves the tier on the SERVER (it never reads a tier from the request), rate-limits free and pro to 10 messages per 5 hours and uses Haiku only: only the plan is skipped.
++ENABLE_CHIEF_OF_STAFF_DR_AQUA=false
+ # COS_TIMEOUT_SECONDS=10
+ 
+ 
+diff --git a/backend/app/api/cos_gateway.py b/backend/app/api/cos_gateway.py
+index 95a4bba..78d4502 100644
+--- a/backend/app/api/cos_gateway.py
++++ b/backend/app/api/cos_gateway.py
+@@ -33,7 +33,8 @@ from app.orchestration.orchestrator_agent import normalize_tier
+ logger = logging.getLogger(__name__)
+ 
+ MASTER_ENV = "ENABLE_CHIEF_OF_STAFF"  # the same kill switch as the CTO pilot (api/cto.py)
+-ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO"}
++ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO",
++                 "dr_aqua": "ENABLE_CHIEF_OF_STAFF_DR_AQUA"}  # the public agent (POST /api/dr_aqua): same two-switch rule; its tier is resolved by the SERVER (see api/dr_aqua.py)
+ TIMEOUT_ENV = "COS_TIMEOUT_SECONDS"
+ DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by a test (importing it here would be circular)
+ MAX_TIMEOUT_SECONDS = 120.0
+diff --git a/backend/app/api/security.py b/backend/app/api/security.py
+index 0a9c7ea..b9d8153 100644
+--- a/backend/app/api/security.py
++++ b/backend/app/api/security.py
+@@ -51,6 +51,10 @@ ORCHESTRATION_KEY_HEADER = "X-Internal-Orchestration-Key"
+ # And for the kill-switch admin endpoints (POST /api/admin/agents/{agent}/kill and /restore): their own key, their own header. No agent key opens them.
+ ADMIN_KEY_ENV = "INTERNAL_ADMIN_KEY"
+ ADMIN_KEY_HEADER = "X-Internal-Admin-Key"
++# And for the PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua). Unlike the executives' keys it is OPTIONAL on a request: no key means an anonymous FREE caller. Sending it marks the caller as the
++# platform's own trusted server (the Next.js route), which may name the signed-in user (X-User-Id) so the SERVER can look up that user's real plan. A wrong key is refused (401), never ignored.
++DR_AQUA_KEY_ENV = "INTERNAL_DR_AQUA_KEY"
++DR_AQUA_KEY_HEADER = "X-Internal-Dr-Aqua-Key"
+ _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
+ 
+ 
+@@ -90,6 +94,11 @@ def require_cso_key(provided: str | None) -> None:
+     require_internal_key(provided, CSO_KEY_ENV, CSO_KEY_HEADER)
+ 
+ 
++def require_dr_aqua_key(provided: str | None) -> None:
++    """The check for a Dr. Aqua caller that PRESENTS a key: INTERNAL_DR_AQUA_KEY in X-Internal-Dr-Aqua-Key. 503 if the server has none, 401 if it does not match. Call it only when a key was sent."""
++    require_internal_key(provided, DR_AQUA_KEY_ENV, DR_AQUA_KEY_HEADER)
++
++
+ def require_council_key(provided: str | None) -> None:
+     """The council endpoints' gate: INTERNAL_COUNCIL_KEY in X-Internal-Council-Key. Fails closed (503) if unset."""
+     require_internal_key(provided, COUNCIL_KEY_ENV, COUNCIL_KEY_HEADER)
+diff --git a/backend/app/governance/rate_limit.py b/backend/app/governance/rate_limit.py
+index 3e20a67..4131bbb 100644
+--- a/backend/app/governance/rate_limit.py
++++ b/backend/app/governance/rate_limit.py
+@@ -46,3 +46,71 @@ class PairRateLimiter:
+ 
+ 
+ limiter = PairRateLimiter()
++
++
++class RollingWindowLimiter:
++    """
++    A ROLLING window limit per key: at most ``max_calls`` in any ``window`` seconds (not a fixed block that resets all at once: each call frees its own slot ``window`` seconds after it
++    was made). Used by the public Dr. Aqua endpoint (10 messages per 5 hours). Same limits as PairRateLimiter, stated plainly: the state is in memory, per process, so a restart clears
++    it and N instances would allow N times the limit (Render runs one instance). The key table is bounded (MAX_KEYS): when it is full, keys whose window has passed are dropped first.
++    """
++
++    MAX_KEYS = 50_000
++
++    def __init__(self, max_calls: int, window: float, clock=time.monotonic):
++        self.max_calls = max_calls
++        self.window = window
++        self._clock = clock
++        self._calls: dict[str, deque[float]] = {}
++        self._lock = threading.Lock()
++
++    def _trim(self, calls: deque[float], now: float) -> None:
++        while calls and now - calls[0] >= self.window:
++            calls.popleft()
++
++    def _make_room(self, now: float) -> None:
++        if len(self._calls) < self.MAX_KEYS:
++            return
++        for key in [k for k, c in self._calls.items() if not c or now - c[-1] >= self.window]:
++            del self._calls[key]
++        while len(self._calls) >= self.MAX_KEYS:  # still full of live keys: drop the oldest-inserted one (a flood of fake keys cannot grow memory without bound)
++            del self._calls[next(iter(self._calls))]
++
++    def acquire(self, key: str) -> float:
++        """Take one slot. 0.0 if allowed; otherwise the seconds until a slot frees (and nothing is recorded for the refused call)."""
++        now = self._clock()
++        with self._lock:
++            calls = self._calls.get(key)
++            if calls is None:
++                self._make_room(now)
++                calls = self._calls[key] = deque()
++            self._trim(calls, now)
++            if len(calls) >= self.max_calls:
++                return max(0.001, self.window - (now - calls[0]))
++            calls.append(now)
++            return 0.0
++
++    def refund(self, key: str) -> None:
++        """Give back the newest slot of ``key`` (the message got no answer, so it must not be charged)."""
++        with self._lock:
++            calls = self._calls.get(key)
++            if calls:
++                calls.pop()
++
++    def used(self, key: str) -> int:
++        now = self._clock()
++        with self._lock:
++            calls = self._calls.get(key)
++            if not calls:
++                return 0
++            self._trim(calls, now)
++            return len(calls)
++
++    def reset(self) -> None:
++        with self._lock:
++            self._calls.clear()
++
++
++DR_AQUA_MAX_MESSAGES = 10
++DR_AQUA_WINDOW_SECONDS = 5 * 3600.0
++dr_aqua_limiter = RollingWindowLimiter(DR_AQUA_MAX_MESSAGES, DR_AQUA_WINDOW_SECONDS)
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 6b5b6b3..5eb5d8e 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -41,6 +41,7 @@ from app.api.cso import router as cso_router
+ from app.api.cto import router as cto_router
+ from app.api.documents import router as documents_router
+ from app.api.donations import router as donations_router
++from app.api.dr_aqua import router as dr_aqua_router
+ from app.api.fetch_orchestration import router as fetch_orchestration_router
+ from app.api.memory import router as memory_router
+ from app.api.operations import router as operations_router
+@@ -58,6 +59,9 @@ app.include_router(cto_router)
+ app.include_router(cmo_router)
+ # AI_CSO (Chief Science Officer: fish health, vaccines, pathology; internal only, POST /api/cso) has its own INTERNAL_CSO_KEY and refuses callers below the enterprise tier.
+ app.include_router(cso_router)
++# Dr. Aqua's PUBLIC airlock endpoint (POST /api/dr_aqua): the tier is resolved by the SERVER (the body has no tier field), free and pro are limited to 10 messages per 5 hours, Haiku only.
++# Its optional INTERNAL_DR_AQUA_KEY marks the platform's own server; with none, a caller is an anonymous free user. POST /api/chat below is unchanged.
++app.include_router(dr_aqua_router)
+ # The council sessions LIST (GET /api/council/sessions) MUST be registered BEFORE the council router, or
+ # /api/council/{session_id} would capture "sessions" as an id. A test pins this order.
+ app.include_router(council_sessions_router)
+diff --git a/render.yaml b/render.yaml
+index 2d0528b..b376cae 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -43,6 +43,8 @@ services:
+         sync: false          # secret; required to enable the internal-only /api/cmo endpoint (64-char hex)
+       - key: INTERNAL_CSO_KEY
+         sync: false          # secret; required to enable the internal-only /api/cso endpoint (64-char hex, different from the other keys)
++      - key: INTERNAL_DR_AQUA_KEY
++        sync: false          # secret; OPTIONAL for POST /api/dr_aqua: with it the platform's own server may name the signed-in user so the backend can look up their real plan (64-char hex)
+       - key: INTERNAL_ADMIN_KEY
+         sync: false          # secret; required to enable the kill-switch admin endpoints /api/admin/agents/{agent}/kill and /restore (64-char hex, different from the other keys)
+       - key: INTERNAL_ORCHESTRATION_KEY
+@@ -85,6 +87,10 @@ services:
+         value: "false"
+       - key: ENABLE_CHIEF_OF_STAFF_CMO
+         value: "false"
++      # The PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua) calls the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND this flag are on. Off by default, read on every request.
++      # Without the flag the endpoint still resolves the tier on the SERVER, rate-limits (10 messages per 5 hours for free and pro) and enforces Haiku: only the Chief of Staff plan is skipped.
++      - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
++        value: "false"
+       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
+       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
+       - key: GITHUB_PAT
+@@ -169,6 +175,8 @@ services:
+         sync: false
+       - key: INTERNAL_CSO_KEY
+         sync: false
++      - key: INTERNAL_DR_AQUA_KEY
++        sync: false
+       - key: INTERNAL_ADMIN_KEY
+         sync: false
+       - key: INTERNAL_ORCHESTRATION_KEY
+@@ -197,6 +205,8 @@ services:
+         value: "false"
+       - key: ENABLE_CHIEF_OF_STAFF_CMO
+         value: "false"
++      - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
++        value: "false"
+       - key: GITHUB_PAT
+         sync: false
+       - key: ADMIN_PIN

@@ -529,7 +529,54 @@ def _optimize(query_type: str, tier: str, agents: list[str], constraints: dict[s
     return constraints, score, record
 
 
-def _gate_memory(query_type: str, tier: str, agents: list[str], constraints: dict[str, Any], refused: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+GAUSSIAN_LOG = "Gaussian Optimizer applied: top_k={top_k}, threshold={threshold}"
+
+
+def _gaussian_config(query_type: str, tier: str, agents: list[str], refused: bool) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """
+    The Gaussian Optimizer's tuned parameters for this request: (rag_config, memory_config, record). They are READ from the params store (a small JSON file: no database, no model) BEFORE
+    the plan is built, and travel on the plan so the agent can pass them to retrieval (top_k, similarity_threshold) and to the memory write gate (salience_threshold).
+    Applied only when the optimizer is ``on``, the tier is Pro, Enterprise or Consultation, the request was not refused, and an ACTIVE, fresh entry exists. At use time the values are re-normalised
+    for the tier (top_k never above the tier's cap) and a value that is not a number is dropped, so a hand-edited file cannot widen anything. ``shadow`` computes and logs but applies nothing.
+    ``chunk_size`` and ``decay_rate`` are tuned and stored, but a request cannot use them (they act at ingestion and in consolidation), so they are not put on the plan. NEVER RAISES.
+    """
+    record: dict[str, Any] = {"decision": "skipped", "reason": "", "mode": None, "confidence": None}
+    rag: dict[str, Any] = {}
+    mem: dict[str, Any] = {}
+    try:
+        record["mode"] = optimizer.mode()
+        if record["mode"] == "off":
+            record["reason"] = "the optimizer is switched off"
+        elif tier not in optimizer.gauss.OPTIMIZED_TIERS:
+            record["reason"] = f"the Gaussian Optimizer does not tune the {tier} tier"
+        elif refused or not agents:
+            record["reason"] = "the request was refused, so there is nothing to tune"
+        else:
+            tuned = optimizer.get_engine().gaussian_for(tier, query_type)
+            if tuned is None:
+                record.update(decision="withheld", reason="no tuned parameters yet for this tier and query type (or they have expired)")
+            else:
+                clean = optimizer.gauss.normalize_params({**tuned["rag"], **tuned["memory"]}, tier)
+                new_rag = {k: clean[k] for k in ("top_k", "similarity_threshold") if k in tuned["rag"]}
+                new_mem = {k: clean[k] for k in ("salience_threshold",) if k in tuned["memory"]}
+                record["confidence"] = tuned.get("confidence")
+                if not new_rag and not new_mem:
+                    record.update(decision="withheld", reason="the stored entry holds nothing a request can use")
+                elif record["mode"] == "shadow":
+                    record.update(decision="shadow", reason="shadow mode: the tuned parameters were read and logged, not applied", rag=new_rag, memory=new_mem)
+                else:
+                    rag, mem = new_rag, new_mem
+                    record.update(decision="applied", reason="tuned from past runs for this tier and query type", rag=new_rag, memory=new_mem)
+                if record["decision"] in ("applied", "shadow"):
+                    logger.info(GAUSSIAN_LOG.format(top_k=new_rag.get("top_k"), threshold=new_rag.get("similarity_threshold")) + ("" if record["decision"] == "applied" else " (shadow: not applied)"))
+    except Exception as exc:
+        logger.error("chief_of_staff: the Gaussian step failed (%s); the baseline parameters stand", type(exc).__name__)
+        rag, mem = {}, {}
+        record.update(decision="skipped", reason=f"the Gaussian step failed ({type(exc).__name__})")
+    return rag, mem, record
+
+
+def _gate_memory(query_type: str, tier: str, agents: list[str], constraints: dict[str, Any], refused: bool, salience_floor: Any = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     Memory Controller integration, Step 3: ask MemoryController.should_save_memory(query_type, agent) for EVERY selected agent BEFORE any of them runs, and take ``save_memory`` away from
     each agent the controller says may not write. Returns (constraints, record). The record always says what happened (``decision``: "gated", "shadow", "allowed", "already_off" or
@@ -550,7 +597,10 @@ def _gate_memory(query_type: str, tier: str, agents: list[str], constraints: dic
         else:
             controller = memory.get_controller()
             asks = controller.should_save_memory if record["mode"] == "on" else memory.should_save_memory  # shadow asks the pure gate: it must not log "gated"
-            blocked = [agent for agent in agents if not asks(query_type, agent)]
+            # The tuned floor is passed ONLY when there is one, so with nothing tuned the call is exactly the three-argument call it always was. At plan time there is no content,
+            # so the floor is carried to the gate but only bites at call time (the gate raises, never lowers, its own reject_below).
+            extra = {} if salience_floor is None else {"salience_floor": salience_floor}
+            blocked = [agent for agent in agents if not asks(query_type, agent, **extra)]
             offered = {agent for agent, tools in (constraints.get("tools_by_agent") or {}).items() if memory.SAVE_TOOL in tools}
             to_remove = [agent for agent in blocked if agent in offered]
             if not blocked:
@@ -648,9 +698,13 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     sub_tasks, reason, decompose_calls = _decompose(query, tier)
     found = classify(query, history)
     agents, notes, refused = _route(found.query_type, user_tier)
+    # THE GAUSSIAN OPTIMIZER: the tuned RAG and memory parameters are read from the params store BEFORE the plan is built, then handed to retrieval (via the plan) and to the write gate.
+    rag_config, memory_config, gaussian = _gaussian_config(found.query_type, tier, agents, refused)
     constraints = generate_execution_constraints(found.query_type, agents)
     constraints, confidence_score, optimization = _optimize(found.query_type, tier, agents, constraints, refused, found.high_risk)  # Phase 4: tighten from what was learned
-    constraints, memory_gate = _gate_memory(found.query_type, tier, agents, constraints, refused)  # Memory Controller: write-gate BEFORE any agent runs
+    constraints, memory_gate = _gate_memory(found.query_type, tier, agents, constraints, refused, memory_config.get("salience_threshold"))  # Memory Controller: write-gate BEFORE any agent runs
+    if gaussian["decision"] == "applied":
+        notes.append(GAUSSIAN_LOG.format(top_k=rag_config.get("top_k"), threshold=rag_config.get("similarity_threshold")) + ".")
     if memory_gate["decision"] == "gated":
         notes.append(f"Memory write gated by the controller for query type {found.query_type}: {memory_gate['reason']}.")
     if optimization["decision"] == "applied":
@@ -691,6 +745,9 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         "constraints": constraints,
         "confidence_score": confidence_score,
         "optimization": optimization,
+        "rag_config": rag_config,
+        "memory_config": memory_config,
+        "gaussian": gaussian,
         "memory_gate": memory_gate,
         "estimated_cost_weight": sum(registry.get_agent(a).cost_weight for a in agents),
         "high_risk": found.high_risk,

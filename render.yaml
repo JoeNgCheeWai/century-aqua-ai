@@ -43,6 +43,8 @@ services:
         sync: false          # secret; required to enable the internal-only /api/cmo endpoint (64-char hex)
       - key: INTERNAL_CSO_KEY
         sync: false          # secret; required to enable the internal-only /api/cso endpoint (64-char hex, different from the other keys)
+      - key: INTERNAL_DR_AQUA_KEY
+        sync: false          # secret; OPTIONAL for POST /api/dr_aqua: with it the platform's own server may name the signed-in user so the backend can look up their real plan (64-char hex)
       - key: INTERNAL_ADMIN_KEY
         sync: false          # secret; required to enable the kill-switch admin endpoints /api/admin/agents/{agent}/kill and /restore (64-char hex, different from the other keys)
       - key: INTERNAL_ORCHESTRATION_KEY
@@ -84,6 +86,10 @@ services:
       - key: ENABLE_CHIEF_OF_STAFF_COO
         value: "false"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
+        value: "false"
+      # The PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua) calls the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND this flag are on. Off by default, read on every request.
+      # Without the flag the endpoint still resolves the tier on the SERVER, rate-limits (10 messages per 5 hours for free and pro) and enforces Haiku: only the Chief of Staff plan is skipped.
+      - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
@@ -169,6 +175,8 @@ services:
         sync: false
       - key: INTERNAL_CSO_KEY
         sync: false
+      - key: INTERNAL_DR_AQUA_KEY
+        sync: false
       - key: INTERNAL_ADMIN_KEY
         sync: false
       - key: INTERNAL_ORCHESTRATION_KEY
@@ -196,6 +204,8 @@ services:
       - key: ENABLE_CHIEF_OF_STAFF_COO
         value: "false"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
+        value: "false"
+      - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
       - key: GITHUB_PAT
         sync: false

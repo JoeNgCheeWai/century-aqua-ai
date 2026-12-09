@@ -33,7 +33,8 @@ from app.orchestration.orchestrator_agent import normalize_tier
 logger = logging.getLogger(__name__)
 
 MASTER_ENV = "ENABLE_CHIEF_OF_STAFF"  # the same kill switch as the CTO pilot (api/cto.py)
-ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO"}
+ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO",
+                 "dr_aqua": "ENABLE_CHIEF_OF_STAFF_DR_AQUA"}  # the public agent (POST /api/dr_aqua): same two-switch rule; its tier is resolved by the SERVER (see api/dr_aqua.py)
 TIMEOUT_ENV = "COS_TIMEOUT_SECONDS"
 DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by a test (importing it here would be circular)
 MAX_TIMEOUT_SECONDS = 120.0
