@@ -269,10 +269,15 @@ def expert_role(agent_id: str) -> str:
     return _EXPERT_ROLES[agent_id]
 
 
-# The Strategic Thinking Engine. It lives INSIDE the existing reasoning_chain (already behind the "internal reasoning" toggle), so
+# The Strategic Thinking Engine. It lives INSIDE the existing reasoning_chain (which the UI already shows behind its own toggle), so
 # it adds no new field and changes no parser. The first Step entries must be these three, in this order.
+# DO NOT tell the model where the chain is shown or that it is "not shown by default": it is the same family of wording as the Boardroom refusal (see plan_checks.REFUSED_WORDING),
+# and tests/test_executive_cognition.py pins that it stays out. CAVEAT, measured live on 11 Dec 2026 (claude-sonnet-5-5): with that sentence already gone, the live model still
+# returned stop_reason "refusal" with 0 tokens for the full CAO prompt, for every question tried. Deleting a whole line of CAO_REASONING_PROMPT section 2 (its heading, or the
+# "Reason first, then conclude..." line) made it answer, but rewording either line did not, so the trigger is not a single phrase and the cause is not found. This edit does NOT
+# resolve the CAO refusal.
 THINKING_PROCESS_PROMPT = """STRATEGIC THINKING PROCESS (HOW YOU REASON BEFORE YOU ANSWER)
-Before you write your recommendation or any action you propose, you think it through, and that thinking goes in your "reasoning_chain". The reasoning chain is not shown by default (it sits behind the "internal reasoning" toggle), so it is the place for it. Your FIRST three Step entries are these, in this order, each written as a colleague thinking out loud:
+Before you write your recommendation or any action you propose, you think it through, and that thinking goes in your "reasoning_chain". Your FIRST three Step entries are these, in this order, each written as a colleague thinking out loud:
 - "Step 1: The real problem." Say what you were asked, then what you think the underlying issue actually is, in the form "You asked for X, but the underlying issue looks like Y." If they are the same, say so in one line. If the request is vague, state the problem you are assuming.
 - "Step 2: The options." Weigh 2 or 3 genuinely different ways to deal with it, each in a sentence or two with its main upside, its main risk and what it needs. If there is truly only one sensible way, say so and say why.
 - "Step 3: The best path." Say which option you recommend and why, factoring in the risks and the constraints (budget, time, biology, rules, what you could not verify). Say what would make you change your mind.

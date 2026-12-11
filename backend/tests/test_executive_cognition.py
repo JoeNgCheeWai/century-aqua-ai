@@ -94,8 +94,11 @@ class ThinkingProcessTests(unittest.TestCase):
     def test_the_thinking_goes_in_the_existing_reasoning_chain_the_ui_already_hides(self):
         text = persona.THINKING_PROCESS_PROMPT
         self.assertIn('"reasoning_chain"', text)
-        self.assertIn("internal reasoning", text)  # the toggle's name
         self.assertIn("do not copy the three steps into the response", text)  # so the main chat is not cluttered
+        # The prompt must NOT say where the chain is shown or that it is "not shown by default": with that sentence the live model refused the CAO prompt outright (10 Dec 2026).
+        for hidden in ("not shown by default", "internal reasoning", "toggle", "sits behind"):
+            self.assertNotIn(hidden, text, hidden)
+        self.assertNotIn("not shown by default", persona.thinking_process("cao"))
 
     def test_it_happens_before_the_recommendation_and_before_any_proposed_action(self):
         self.assertIn("Before you write your recommendation or any action you propose", persona.THINKING_PROCESS_PROMPT)
