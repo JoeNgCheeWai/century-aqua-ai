@@ -10,27 +10,29 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - **Episodic Memory:** Postgres `ExecutiveMemory` table + Pinecone `executive_memory` namespace, shadow-governed by the Memory Controller, **role-scoped (by `role`: cao/coo/cmo/cto/cso/ceo), not user-scoped** — the table has no `userId`/tenant column.
 - **Epistemic Memory (partial):** Confidence scoring with source-reliability weighting is active, in `app/memory/controller.confidence()` (`source_weight × recency × verification × usage`, capped at 0.99). Cross-agent conflict detection is **not** part of this (see "Not Built" below).
 - **Predictive Memory (partial):** Forecasting/tracking is built in `app/agents/prediction_tools.py` (`record_prediction`), but the records are stored in an **ephemeral local JSON file**, not Postgres — a critical issue, see below.
-- **CoS Routing:** `agents_for_query()` in `app/rag/knowledge_retriever.py` is **keyword-based** (a hardcoded `DOMAIN_KEYWORDS` dict per agent), **not** semantic/Haiku-based. It decides which agents' knowledge libraries to cross-search, not which model routes the request.
+- **CoS Routing (RAG cross-search, distinct from the Chief of Staff below):** `agents_for_query()` in `app/rag/knowledge_retriever.py` is **keyword-based** (a hardcoded `DOMAIN_KEYWORDS` dict per agent), **not** semantic/Haiku-based. It decides which agents' knowledge libraries to cross-search, not which model routes the request.
 - **Scheduled Fetcher:** COO-prioritized, twice-weekly (Tuesday/Friday, 02:00 UTC), writes to the Postgres `IngestionAudit` table for audit logging. Commit `94d0a59`.
-- **Simple Orchestrator:** `app/orchestration/orchestrator_agent.py`, a keyword-regex classifier (`classify_query`), live via `POST /api/orchestrate/execute` and `POST /api/council`.
+- **Simple Orchestrator:** `app/orchestration/orchestrator_agent.py`, a keyword-regex classifier (`classify_query`), live via `POST /api/orchestrate/execute` and `POST /api/council`. Still live and unchanged; it is a separate, older path from the Chief of Staff below.
 - **Memory Controller:** Active in **shadow mode** (`MEMORY_CONTROLLER_MODE=shadow` in `render.yaml` for both services) — judges and logs every memory read/write, never blocks one.
+- **Chief of Staff** (`app/orchestration/chief_of_staff.py`): the real Haiku-based semantic router, task decomposition, shared context and synthesis. **Enabled in production Dec 11, 2026** (commit `df3805d`): `ENABLE_CHIEF_OF_STAFF=true` plus the per-endpoint flags `_CAO`, `_COO`, `_CMO`, `_CSO` are all `"true"` on both the production and staging Render services, so every request to `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `/api/cto` now asks the Chief of Staff for a plan first.
+- **Agent Registry** (`app/orchestration/agent_registry.py`): agent capabilities/costs/tiers table used by the now-live Chief of Staff on every request.
+- **Parallel Executor** (`app/orchestration/parallel_executor.py`): async task execution for decomposed plans, now active — live-fire verified: a decomposed strategic query ran 4 sub-tasks (CAO/CSO/CMO/COO) in a single parallel wave.
+- **Shared Context Store** (`app/orchestration/shared_context.py`): cross-agent working memory for one request, now active — the whiteboard the parallel executor and synthesizer share for each run.
+- **Synthesizer** (`app/orchestration/synthesizer.py`): multi-agent output synthesis, now active — live-fire verified: one Sonnet call combined 4 agents' findings into a single labelled bottom-line recommendation.
+- **Optimization Engine** (`app/orchestration/optimization_engine.py`): self-tuning feedback loop, now active — its 24-hour background learning cycle runs unconditionally at startup, and its output (tuned constraints) is now read by the live Chief of Staff on every request.
+- **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): now active — chained all the way to retrieval (`rag_config`) and the memory write gate (`salience_floor`) through the live Chief of Staff. Currently in a **"withheld"** state in production (no tuned entry exists yet, because no real traffic has fed the 24-hour learning job): it live-fire-tested correctly with a seeded entry (`gaussian.decision` flips to `"applied"` and the tuned `top_k`/`similarity_threshold`/`salience_threshold` propagate into `rag_config`/`memory_config`), and will transition to `"applied"` automatically once real traffic accumulates.
+- **CSO routing fully integrated** (commit `df3805d`): a new `"scientific"` query type was added to the Chief of Staff's `_ROUTES` table (`chief_of_staff.py`), and `/api/cso.py` is now wired through `cos_gateway.py` exactly like `/api/cao`, `/api/coo` and `/api/cmo`. Since the CSO has no tools, a plan can only be recorded in its audit telemetry, never enforced. Live-fire verified: the decomposer independently assigned a biosecurity sub-task to the CSO, which ran in parallel and contributed to the synthesis.
+- **Graceful degradation with an `AdminAuditLog` audit trail** (commit `df3805d`): every Chief of Staff failure or timeout was already logged and already fell back to the pre-CoS behaviour (this was true before Dec 11 too); as of this commit it ALSO writes one `AdminAuditLog` row (action `cos_degraded`: agent, error type, whether it timed out), via `app/api/cos_gateway._record_degradation`, wired into both the CAO/COO/CMO/CSO gateway and the CTO pilot.
 
 ### 🔌 Built but Gated Off (feature flags are `false` in `render.yaml`)
-All of the following are fully coded and covered by passing tests, but their only entry point (`chief_of_staff.orchestrate_request`) is unreachable in production because `ENABLE_CHIEF_OF_STAFF` and every per-endpoint flag (`_CAO`, `_COO`, `_CMO`, `_DR_AQUA`) are set to `"false"` on both the production and staging Render services:
-- **Chief of Staff** (`app/orchestration/chief_of_staff.py`): the real Haiku-based semantic router, task decomposition, shared context and synthesis.
-- **Agent Registry** (`app/orchestration/agent_registry.py`): agent capabilities/costs/tiers table — imported only by the CoS pilot.
-- **Parallel Executor** (`app/orchestration/parallel_executor.py`): async task execution for decomposed plans — imported only by the CoS pilot.
-- **Shared Context Store** (`app/orchestration/shared_context.py`): cross-agent working memory for one request — imported only by the CoS pilot.
-- **Synthesizer** (`app/orchestration/synthesizer.py`): multi-agent output synthesis — imported only by the CoS pilot.
-- **Optimization Engine** (`app/orchestration/optimization_engine.py`): self-tuning feedback loop; its 24-hour background learning cycle DOES run unconditionally at startup, but its output (tuned constraints) is only ever read by the gated Chief of Staff.
-- **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): fully implemented and chained all the way to a real retrieval call (`cto_agent.tuned_retrieval`) and the memory write gate (`salience_floor`), but its only caller is the gated Chief of Staff.
+- **Dr. Aqua public endpoint:** `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` on both services. Public traffic through `/api/dr_aqua` still runs the old keyword-based path; the tier is still resolved on the server, the rate limit and Haiku-only model are unaffected either way. Left off deliberately: the internal, key-gated executive endpoints go live first, and the public endpoint follows once their telemetry is observed to be stable.
 
 ### ❌ Not Built
 - **Epistemic cross-agent conflict detection:** explicitly deferred, per `backend/docs/epistemic_memory_design.md` §10 ("Out of scope for v1"). No automated function that finds contradicting memories exists anywhere in the codebase; `disputed` is set by a person only.
 - **Predictive scenario modeling:** only a `scenarios` JSON field exists in some agents' own prompt-level output format. There is no dedicated scenario-modeling engine.
 
 ### ⚠️ Critical Issues
-- **Predictive memory storage:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. Needs migration to Postgres before it can be relied on.
+- **Predictive memory storage — now URGENT:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. This was a known gap while the orchestration layer was gated off; now that it is **live in production** (commit `df3805d`) and actively generating predictions on real traffic, every one of them is at risk on the next redeploy. Needs migration to Postgres before it can be relied on.
 - **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system.
 
 ### Git Commits (orchestration-layer build sequence)
@@ -45,17 +47,18 @@ All of the following are fully coded and covered by passing tests, but their onl
 - `367f7b8` — CTO Expert Upgrade (junior → senior/expert software engineer)
 - `aa05280` (Dec 11) — 10-Day Scheduled Fetcher with `IngestionAudit`
 - `94d0a59` (Dec 11) — Wire COO prioritizer into the sustainable fetcher
+- `df3805d` (Dec 11) — Enable Chief of Staff orchestration layer in production (CAO/COO/CMO/CSO/CTO), fix CSO routing gap, add graceful degradation audit trail
 
 ### Roadmap / Planned, Not Yet Built or Reflected in Code
 These appear in `BUILD_LOG.md` (dated Dec 1, 2026) as intentions, not as implemented architecture. Nothing in `backend/app` currently calls a non-Claude model or runs outside the Vercel/Render cloud deployment:
 - **Dual-zone deployment (planned):** a Zone B cloud deployment (the current Vercel/Render setup, built and live) plus a planned Zone A local deployment (Lenovo PGX hardware) for a possible future Tier 4 consultation path and an internal knowledge base, linked by Cloudflare Tunnels. This is a roadmap idea, not present in the codebase today.
 - **A non-Claude model tier (planned):** `app/agents/model_tiers.py` maps every tier (`haiku`, `sonnet`, `opus`) exclusively to Claude model ids; no other model provider is called anywhere in the backend today. ("Qwen" currently appears only as the name of the CTO's prompt communication *style* in `app/prompts/role_protocols.py`, not as a model actually invoked.) A hybrid-model strategy (e.g. a cheaper model for Tier 1-2) is a roadmap idea, not a built capability.
 
-### What's Next (Strategic Decision Required)
-The orchestration layer is fully built but gated off. Three options, not yet decided:
-1. **Enable Chief of Staff now:** flip `ENABLE_CHIEF_OF_STAFF=true` (and the per-endpoint flags) to activate Haiku semantic routing, task decomposition, shared context and the Gaussian Optimizer.
-2. **Fix critical issues first:** migrate predictive memory from the ephemeral JSON file to Postgres, build cross-agent conflict detection, then enable.
-3. **Gradual enablement:** turn the Chief of Staff on in a shadow-only mode first (log what it would route/tune without acting on it), compare against the live keyword router, then flip to active.
+### What's Next
+The strategic decision is made: the Chief of Staff is enabled in production for the internal, key-gated executive endpoints (commit `df3805d`, Dec 11, 2026).
+- **Immediate:** fix predictive memory's ephemeral JSON storage → Postgres. This is now urgent, not just a known gap: the live orchestration layer is actively generating predictions on real traffic that are lost on every Render redeploy.
+- **Short-term:** enable Dr. Aqua (`ENABLE_CHIEF_OF_STAFF_DR_AQUA=true`) after observing the internal endpoints' telemetry for 1-2 days.
+- **Monitor:** the Gaussian Optimizer will transition from `"withheld"` to `"applied"` once the 24-hour learning job accumulates enough real traffic data to tune a tier and query type with confidence.
 
 ---
 
