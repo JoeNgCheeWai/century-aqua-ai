@@ -316,7 +316,7 @@ class TheFeatureFlagIsAnInstantKillSwitchTests(EndpointCase):
     def test_it_defaults_to_off_in_render_yaml_for_every_service_and_in_env_example(self):
         import yaml
 
-        services = yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"]
+        services = [s for s in yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"] if s.get("type") == "web"]
         self.assertGreaterEqual(len(services), 2)
         for service in services:
             flags = [e for e in service["envVars"] if e["key"] == "ENABLE_CHIEF_OF_STAFF"]

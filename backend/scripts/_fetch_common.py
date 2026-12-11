@@ -35,6 +35,17 @@ NEVER RAISES ACROSS A WHOLE DOMAIN: ``run_fetch_domain`` catches every per-paper
 recording it as a failure and moving on, so one bad abstract, one rate-limit bounce or one malformed record
 cannot stop the rest of a 1-hour run. A missing OPENAI_API_KEY / PINECONE_API_KEY / PINECONE_INDEX is the one
 thing that stops a domain outright (nothing could be stored anyway), reported clearly.
+
+AUDIT TRAIL: after each paper's Pinecone upsert succeeds, one row is written to the ``IngestionAudit`` table
+(app/governance/ingestion_audit_store.record), a PostgreSQL record separate from the vectors themselves, used
+by GET /api/admin/ingestion-stats. Writing it never raises and never touches the Pinecone upsert's own result:
+a database outage can cost this run its audit rows, never its ingested papers.
+
+COO PRIORITIZATION: ``run_fetch_domain`` takes an optional ``keywords`` override (a subset/reordering of a
+domain's own queries) and a ``coo_prioritized`` flag, both set by scripts/sustainable_fetcher.py from
+scripts/coo_prioritizer.py's ranking. Neither changes the pipeline itself: a prioritized run is the SAME
+search -> dedupe -> chunk -> embed -> upsert -> audit sequence, just over a different (shorter, ranked) set of
+queries, with the audit rows it writes labelled accordingly.
 """
 
 from __future__ import annotations
@@ -65,10 +76,13 @@ from dotenv import load_dotenv  # noqa: E402
 
 load_dotenv(BACKEND_DIR / ".env")
 
+from app.governance import ingestion_audit_store  # noqa: E402
+from app.models.ingestion_audit import IngestionAudit  # noqa: E402
 from app.rag import embeddings, vector_db  # noqa: E402
-from app.rag.document_processor import MIN_CHUNK_CHARS, chunk_text  # noqa: E402
+from app.rag.document_processor import MIN_CHUNK_CHARS, chunk_text, estimate_tokens  # noqa: E402
 
 KNOWLEDGE_NAMESPACE = "knowledge_base"  # the SAME namespace scripts/ingest_documents.py writes and knowledge_retriever.py reads; no retrieval code changes needed
+SOURCE_NAME = "PubMed"  # app/models/ingestion_audit.IngestionAudit.source: every paper this module fetches comes from PubMed E-utilities
 EUTILS_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 USER_AGENT = "CenturyAquaAI-domain-fetcher/1.0"
 MAX_METADATA_BYTES = 38_000  # Pinecone's 40 KB/vector ceiling, with headroom (matches scripts/ingest_documents.py)
@@ -349,15 +363,26 @@ class DomainRunResult:
     finished: str = ""
 
 
-async def run_fetch_domain(spec: DomainSpec, *, limit: int = 10, log: Callable[[str], None] = print, deadline: float | None = None) -> DomainRunResult:
+async def run_fetch_domain(spec: DomainSpec, *, limit: int = 10, log: Callable[[str], None] = print, deadline: float | None = None,
+                            coo_prioritized: bool = False, keywords: tuple[str, ...] | None = None) -> DomainRunResult:
     """
-    Search every keyword in ``spec.keywords``, dedupe against Pinecone, then chunk + embed + upsert up to
-    ``limit`` NEW papers. NEVER RAISES: a search or a single paper's failure is recorded in the result and the
-    run continues with the next keyword or paper. ``deadline`` (monotonic seconds, as from time.monotonic()) is
-    an optional time budget: once passed, no new paper is started (an in-flight one still finishes).
+    Search every keyword in ``keywords`` (or, when not given, ``spec.keywords``), dedupe against Pinecone, then
+    chunk + embed + upsert up to ``limit`` NEW papers. NEVER RAISES: a search or a single paper's failure is
+    recorded in the result and the run continues with the next keyword or paper. ``deadline`` (monotonic
+    seconds, as from time.monotonic()) is an optional time budget: once passed, no new paper is started (an
+    in-flight one still finishes).
+
+    ``keywords`` lets a caller (scripts/sustainable_fetcher.py, via scripts/coo_prioritizer.py) run a SUBSET or
+    a reordering of this domain's own queries instead of the full default list, without touching the pipeline
+    below. ``None`` or empty means "use spec.keywords", exactly as before this parameter existed: every existing
+    caller (fetch_microbiology.py and friends via standalone_main, scheduled_10day_fetch.py) is unaffected.
+
+    ``coo_prioritized`` is written, unchanged, onto EVERY IngestionAudit row this call writes (app/governance/ingestion_audit_store.record):
+    True only when the caller's queries came from coo_prioritizer.py. It does not change what is fetched or how; it only labels the audit trail.
     """
     result = DomainRunResult(domain=spec.name, started=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     agent_list = list(spec.agent_access_list)
+    search_keywords = tuple(keywords) if keywords else spec.keywords
     log(f"=== {spec.name} (agents={list(spec.agent_access_list)}, content_type={spec.content_type}) ===")
 
     if not embeddings.is_configured() or not vector_db.is_configured():
@@ -367,7 +392,7 @@ async def run_fetch_domain(spec: DomainSpec, *, limit: int = 10, log: Callable[[
         return result
 
     candidates: dict[str, Paper] = {}  # pmid -> Paper, deduped within this run
-    for keyword in spec.keywords:
+    for keyword in search_keywords:
         if deadline is not None and time.monotonic() >= deadline:
             log(f"  time budget reached before searching '{keyword}'; stopping the search phase")
             break
@@ -388,7 +413,7 @@ async def run_fetch_domain(spec: DomainSpec, *, limit: int = 10, log: Callable[[
             log(f"  ! unexpected error for '{keyword}': {type(exc).__name__}: {exc}")
 
     result.papers_found = len(candidates)
-    log(f"  {result.papers_found} distinct candidate paper(s) across {len(spec.keywords)} keyword(s)")
+    log(f"  {result.papers_found} distinct candidate paper(s) across {len(search_keywords)} keyword(s)")
     if not candidates:
         result.finished = datetime.now(timezone.utc).isoformat(timespec="seconds")
         return result
@@ -424,6 +449,13 @@ async def run_fetch_domain(spec: DomainSpec, *, limit: int = 10, log: Callable[[
             result.chunks_created += len(chunks)
             result.chunks_upserted += upserted
             log(f"  [{result.papers_ingested}] {label}: {len(chunks)} chunk(s), {upserted} upserted")
+            # The audit row is written AFTER the Pinecone upsert succeeds, and never changes it: ingestion_audit_store.record never raises, so a
+            # database hiccup here can only cost this one audit row, never the paper's place in the knowledge base.
+            token_estimate = sum(estimate_tokens(c["metadata"]["text"]) for c in chunks)
+            await ingestion_audit_store.record_async(IngestionAudit(
+                paper_id=paper_id_prefix(paper), title=paper.title[:500], source=SOURCE_NAME, content_type=spec.content_type, domain=spec.domain,
+                chunk_count=upserted, token_cost_estimate=token_estimate, coo_prioritized=coo_prioritized, agent_access=agent_list,
+            ))
         except Exception as exc:  # one bad paper (embedding error, Pinecone hiccup) must never stop the rest
             result.papers_failed += 1
             result.failures.append(f"{label}: {type(exc).__name__}: {exc}")

@@ -247,3 +247,37 @@ services:
         sync: false
       - key: ALLOWED_ORIGIN_REGEX
         sync: false
+
+  # ---------------------------------------------------------------------------------------------------------------------------------------------
+  # SUSTAINABLE FETCHER: the twice-weekly, production-ready knowledge-base ingestion job (backend/scripts/sustainable_fetcher.py), replacing the
+  # one-off 10-Day Scheduled Fetcher (backend/scripts/scheduled_10day_fetch.py, kept for historical reference and manual backfilling only -- it is
+  # NOT scheduled here or anywhere else). Builds from the SAME Dockerfile as caip-backend (so it needs no separate image to keep in sync) but runs
+  # as a Render Cron Job, not a web service: Render starts a fresh container for each run, runs dockerCommand, and stops it when the command exits.
+  # Render Cron Jobs do not support the free plan; this is on starter, like the smallest paid web-service plan. "0 2 * * 2,5" is Tuesday and Friday
+  # at 02:00 UTC = 10:00 SGT (Render Cron Jobs schedule in UTC only, with no per-service time zone setting; SGT is UTC+8, so 02:00 UTC is the
+  # Tuesday/Friday mid-morning window in Singapore, not 2 AM local time -- change the hour here, in UTC, if an earlier/later SGT time is wanted).
+  - type: cron
+    name: caip-sustainable-fetcher
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: starter
+    schedule: "0 2 * * 2,5"
+    dockerCommand: python scripts/sustainable_fetcher.py --once
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: HAIKU_MODEL
+        value: claude-haiku-5-5
+      - key: GOVERNANCE_DATABASE_URL
+        sync: false          # secret; the SAME Neon URL as caip-backend. Enables the IngestionAudit trail; the fetch itself still runs without it (see _fetch_common.py)
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: NCBI_API_KEY
+        sync: false          # optional; raises the PubMed rate limit from 3 to 10 requests/second (see _fetch_common._rate)
+      - key: CONTACT_EMAIL
+        sync: false          # optional; NCBI's etiquette guidance asks for a contact address on automated E-utilities traffic

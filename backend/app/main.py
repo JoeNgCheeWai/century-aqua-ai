@@ -25,6 +25,7 @@ from app.api.admin.agents.reset import router as reset_router
 from app.api.admin.agents.status import router as admin_status_router
 from app.api.admin.audit import router as admin_audit_router
 from app.api.admin.escalations import router as admin_escalations_router
+from app.api.admin.ingestion import router as admin_ingestion_router
 from app.api.admin.token_ledger import router as admin_token_ledger_router
 from app.api.audit_logs import router as audit_logs_router
 from app.api.authorization import router as authorization_router
@@ -91,6 +92,8 @@ app.include_router(admin_status_router, prefix="/api/admin")
 app.include_router(admin_audit_router, prefix="/api/admin")
 app.include_router(admin_token_ledger_router, prefix="/api/admin")
 app.include_router(admin_escalations_router, prefix="/api/admin")
+# The Sustainable Fetcher's trigger and stats (POST /api/admin/trigger-sustainable-fetch, GET /api/admin/ingestion-stats): the same INTERNAL_ADMIN_KEY; 503 until it is set.
+app.include_router(admin_ingestion_router, prefix="/api/admin")
 # The memory review queue (GET /api/memory/held: what the memory controller holds on probation): the same INTERNAL_ADMIN_KEY as the kill switch; 503 until it is set.
 app.include_router(memory_router)
 # The fetcher orchestration (POST /api/fetch-orchestration/run starts a daily cycle, GET /api/fetch-orchestration/coverage reads the per-domain document counts): the same

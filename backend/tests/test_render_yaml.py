@@ -1,11 +1,13 @@
 """
-render.yaml: the production service and the STAGING service (caip-backend-staging) that watches the memory controller in shadow mode.
+render.yaml: the production service, the STAGING service (caip-backend-staging) that watches the memory controller in shadow mode, and the
+caip-sustainable-fetcher Cron Job (backend/scripts/sustainable_fetcher.py).
 
     cd backend; python -m unittest tests.test_render_yaml
 
-What this proves: the file parses; the two services are what the design doc (section K) says; staging's environment variables are an exact copy of production's (so none can
-be forgotten or drift), with MEMORY_CONTROLLER_MODE=shadow and COO_AUTO_APPROVAL off on BOTH; no secret has a literal value; production's definition was not pointed at the
-feature branch.
+What this proves: the file parses; the three services are what the design doc (section K) and the Sustainable Fetcher docs say; staging's
+environment variables are an exact copy of production's (so none can be forgotten or drift), with MEMORY_CONTROLLER_MODE=shadow and
+COO_AUTO_APPROVAL off on BOTH; no secret has a literal value; production's definition was not pointed at the feature branch; the cron job is a
+real Cron Job (not a web service a schedule could not run on) with a valid cron expression and no literal secret value.
 
 What it does NOT prove, and cannot: that Render accepts the file (the official Blueprint schema was checked by hand, see the design doc: the file is valid and deliberately
 broken copies are rejected; that check needs the jsonschema package and the network, so it is not part of this suite), that any service exists, or what database a deployed
@@ -43,15 +45,20 @@ class RenderYamlTests(unittest.TestCase):
         cls.services = {s["name"]: s for s in cls.doc["services"]}
         cls.main = cls.services["caip-backend"]
         cls.staging = cls.services["caip-backend-staging"]
+        cls.cron = cls.services["caip-sustainable-fetcher"]
 
     @staticmethod
     def env(service):
         return {v["key"]: v for v in service["envVars"]}
 
-    def test_there_are_exactly_two_web_services_with_unique_names(self):
+    def test_there_are_exactly_three_services_with_unique_names(self):
         names = [s["name"] for s in self.doc["services"]]
-        self.assertEqual(sorted(names), ["caip-backend", "caip-backend-staging"])
-        self.assertEqual({s["type"] for s in self.doc["services"]}, {"web"})
+        self.assertEqual(sorted(names), ["caip-backend", "caip-backend-staging", "caip-sustainable-fetcher"])
+        self.assertEqual({s["type"] for s in self.doc["services"]}, {"web", "cron"})
+
+    def test_there_are_exactly_two_web_services(self):
+        web_names = sorted(s["name"] for s in self.doc["services"] if s["type"] == "web")
+        self.assertEqual(web_names, ["caip-backend", "caip-backend-staging"])
 
     def test_staging_follows_the_memory_controller_branch(self):
         self.assertEqual(self.staging["branch"], STAGING_BRANCH)
@@ -141,6 +148,35 @@ class RenderYamlTests(unittest.TestCase):
     def test_the_file_still_uses_windows_line_endings_throughout(self):
         raw = (REPO_DIR / "render.yaml").read_bytes()
         self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"))
+
+    def test_the_cron_job_is_a_real_cron_service_not_a_web_service(self):
+        self.assertEqual(self.cron["type"], "cron")
+        for forbidden in ("healthCheckPath", "startCommand", "autoDeploy", "autoDeployTrigger"):
+            self.assertNotIn(forbidden, self.cron, forbidden)  # a cron job is a one-shot run, never a long-lived web process
+
+    def test_the_cron_job_builds_from_the_same_dockerfile_as_the_backend(self):
+        for field in ("dockerfilePath", "dockerContext"):
+            self.assertEqual(self.cron[field], self.main[field], field)
+        self.assertIn("dockerCommand", self.cron)
+        self.assertNotIn("buildCommand", self.cron)  # docker builds never use buildCommand
+
+    def test_the_cron_job_runs_the_sustainable_fetcher_script_once(self):
+        self.assertIn("scripts/sustainable_fetcher.py", self.cron["dockerCommand"])
+        self.assertIn("--once", self.cron["dockerCommand"])
+
+    def test_the_cron_schedule_is_twice_weekly_tuesday_and_friday(self):
+        minute, hour, day_of_month, month, day_of_week = self.cron["schedule"].split()
+        self.assertEqual((minute, hour, day_of_month, month), ("0", "2", "*", "*"))
+        self.assertEqual(set(day_of_week.split(",")), {"2", "5"})  # cron day-of-week: 2=Tuesday, 5=Friday
+
+    def test_the_cron_job_has_its_own_env_vars_with_no_literal_secret(self):
+        env = self.env(self.cron)
+        for needed in ("ANTHROPIC_API_KEY", "HAIKU_MODEL", "GOVERNANCE_DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "OPENAI_API_KEY"):
+            self.assertIn(needed, env, needed)
+        for key, var in env.items():
+            if SECRETISH.search(key):
+                self.assertIs(var.get("sync"), False, key)
+                self.assertNotIn("value", var, key)
 
     def test_the_design_doc_documents_the_staging_service(self):
         doc = (REPO_DIR / "backend" / "docs" / "memory_controller_design.md").read_text(encoding="utf-8")

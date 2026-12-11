@@ -408,6 +408,35 @@ model IngestedSource {
   @@index([domain])
 }
 
+// INGESTION AUDIT (the Sustainable Fetcher, backend/scripts/sustainable_fetcher.py): one row per paper the domain fetchers (_fetch_common.py) successfully
+// chunked, embedded and upserted to Pinecone. This is a RECORD of what was ingested, not the vector itself (that lives in Pinecone, under the id derived
+// from paperId the same way _fetch_common.paper_id_prefix does). Written by CODE only, after a successful Pinecone upsert, never on a failed or skipped paper.
+model IngestionAudit {
+  id                 String   @id @default(uuid())
+  // The paper's stable identity: sha256(DOI) if it has one, else sha256(PMID) -- the same string _fetch_common.paper_id_prefix derives the Pinecone id from.
+  paperId            String
+  title              String
+  // Where the paper came from, e.g. "PubMed". Free text so a future fetcher (FAO, World Bank) needs no migration to add a new value.
+  source             String
+  fetchDate          DateTime @default(now())
+  // The agents allowed to read this paper's chunks (agent_access_list in the Pinecone metadata), e.g. ["cso"] or ["cos","cao"].
+  agentAccess        String[] @default([])
+  contentType        String
+  chunkCount         Int      @default(0)
+  // A rough token cost for the embedding call (estimate_tokens on the chunked text), for the sustainable fetcher's own cost accounting. Not a billed amount.
+  tokenCostEstimate  Int      @default(0)
+  // True when this paper was fetched for a query the COO prioritizer chose (coo_prioritizer.py). False for every paper from a run that did not consult it
+  // (including every paper the 10-Day Scheduled Fetcher ingested before this column existed).
+  cooPrioritized     Boolean  @default(false)
+  // The domain metadata tag, e.g. "fish_microbiology" (see _fetch_common.DomainSpec.domain). NOT the same vocabulary as IngestedSource.domain (the four/seven
+  // fetcher-orchestration domains): this is the Sustainable Fetcher's own domain label.
+  domain             String
+
+  @@index([paperId])
+  @@index([domain])
+  @@index([fetchDate])
+}
+
 // EXECUTIVE EPISODIC MEMORY: a lesson, operational rule or critical insight the executives chose to keep, found again by meaning in later chats.
 // The row is the record; the vector that finds it lives in Pinecone under vectorId (a hash of role + title + insight, so the same lesson is
 // stored once). role is CAO, CTO, COO, CMO or CEO, a plain string checked in code like the other agent fields above.

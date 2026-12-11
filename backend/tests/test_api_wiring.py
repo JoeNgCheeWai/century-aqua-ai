@@ -133,7 +133,10 @@ class FlagTests(unittest.TestCase):
 
     def test_the_flags_default_to_false_in_render_yaml_and_env_example(self):
         import yaml
+        # Only the web services run the FastAPI app these flags gate; a Cron Job (e.g. caip-sustainable-fetcher) runs a standalone script and carries none of them.
         for service in yaml.safe_load((BACKEND_DIR.parent / "render.yaml").read_text(encoding="utf-8"))["services"]:
+            if service.get("type") != "web":
+                continue
             for name in FLAGS[:4]:
                 values = [str(e.get("value")).lower() for e in service["envVars"] if e["key"] == name]
                 self.assertEqual(values, ["false"], (service["name"], name))
