@@ -187,13 +187,16 @@ class RegistryTests(unittest.TestCase):
 
 class PromptTests(unittest.TestCase):
     def test_constitution_comes_first_then_the_cmo_role_then_the_format(self):
+        # CMO_REASONING_PROMPT was REMOVED on 11 Dec 2026 (see cao_prompt.py for the investigation notes): its wording made
+        # the real model refuse the whole prompt outright. The CMO now answers in plain text (parse_cao_output's fallback).
         system = cmo_agent.BASE_SYSTEM_PROMPT
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
         self.assertIn(bc.EXECUTIVE_CONSTITUTION.strip(), system)
         self.assertEqual(bc.clause_numbers(), list(range(16)))  # the constitution is untouched
         self.assertLess(system.index("CLAUSE 0:"), system.index(cmo_prompt.CMO_SYSTEM_PROMPT[:80]))
         self.assertLess(system.index("THE FOUR PILLARS"), system.index("AUTHORIZATION WORKFLOW"))
-        self.assertLess(system.index("AUTHORIZATION WORKFLOW"), system.index("ADVANCED REASONING AND PREDICTION"))
+        self.assertNotIn("ADVANCED REASONING AND PREDICTION", system)
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
     def test_the_cmo_is_not_given_the_other_executives_role_prompts_and_they_do_not_get_the_cmos(self):
         self.assertNotIn(cao_prompt.CAO_SYSTEM_PROMPT[:200], cmo_agent.BASE_SYSTEM_PROMPT)
@@ -265,16 +268,11 @@ class PromptTests(unittest.TestCase):
                        "PUBLISHING content", "LAUNCHING a campaign", "CHANGING public-facing material"):
             self.assertIn(needle, text, needle)
 
-    def test_engagement_metrics_in_scenarios_are_labelled_illustrative(self):
-        text = cmo_prompt.CMO_REASONING_PROMPT
-        for needle in ("PROJECTED ENGAGEMENT METRICS", "EVERY metric is an illustrative assumption",
-                       "Never present a projection as a forecast, a promise or a result"):
-            self.assertIn(needle, text, needle)
-
-    def test_the_cmo_has_a_token_budget_and_a_length_budget_in_its_prompt(self):
+    def test_the_cmo_has_a_token_budget(self):
+        # CMO_REASONING_PROMPT (which carried the PROJECTED ENGAGEMENT METRICS rule and the LENGTH BUDGET section) was REMOVED
+        # on 11 Dec 2026 (see cao_prompt.py). The token budget itself is unaffected: it bounds the model call, not the prompt.
         self.assertGreaterEqual(cmo_agent.DEFAULT_CMO_MAX_TOKENS, 16384)
-        self.assertIn("LENGTH BUDGET", cmo_prompt.CMO_REASONING_PROMPT)
-        self.assertIn("COMPLETE", cmo_prompt.CMO_REASONING_PROMPT)
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
 
 
@@ -285,15 +283,15 @@ class SharedOutputContractTests(unittest.TestCase):
     def _example(prompt):
         return json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
 
-    def test_the_cmo_example_is_the_cao_example_plus_exactly_authorization_request(self):
-        cmo_example = self._example(cmo_prompt.CMO_REASONING_PROMPT)
-        cao_example = self._example(cao_prompt.CAO_REASONING_PROMPT)
+    def test_cao_and_cmo_reasoning_prompts_are_gone_and_the_cto_is_untouched(self):
+        # CAO_REASONING_PROMPT and CMO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py): their
+        # wording made the real model refuse the whole prompt outright. The CTO's own reasoning prompt was NOT touched
+        # (the live model never refused it), so it still carries a valid JSON example.
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
         cto_example = self._example(cto_prompt.CTO_REASONING_PROMPT)
-        self.assertEqual(set(cmo_example), SHARED_FIELDS | {"authorization_request"})
-        self.assertIsNone(cmo_example["authorization_request"])
-        for field in SHARED_FIELDS:
-            self.assertEqual(cmo_example[field], cao_example[field], field)
-        self.assertEqual(cmo_example, cto_example)  # the whole object matches the CTO's: same keys, same nulls
+        self.assertIn("response", cto_example)
+        self.assertIn("authorization_request", cto_example)
 
     def test_the_cmo_response_model_is_the_cao_response_model_plus_one_field(self):
         from app.api.cao import CAOResponse

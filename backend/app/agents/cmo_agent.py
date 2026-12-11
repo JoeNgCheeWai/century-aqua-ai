@@ -43,7 +43,7 @@ from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CMO_CHAT_REPLY_PROMPT, CMO_UI_PROMPT
-from app.prompts.cmo_prompt import CMO_REASONING_PROMPT, CMO_SYSTEM_PROMPT
+from app.prompts.cmo_prompt import CMO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CMO_TOOLS_PROMPT
 from app.prompts.persona import expert_role, persona_block, thinking_process
 from app.prompts.role_protocols import role_protocol
@@ -53,11 +53,13 @@ logger = logging.getLogger(__name__)
 
 AGENT_ID = "cmo"
 
-# The CMO's role prompt (four pillars, claims discipline, authorization workflow) plus the structured output format.
-# The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution). The
-# authorization workflow, the generate_image tool text and the JSON format below are unchanged.
+# The CMO's role prompt (four pillars, claims discipline, authorization workflow). CMO_REASONING_PROMPT (the mandatory structured-JSON
+# output format) was removed from cmo_prompt.py on 11 Dec 2026: its wording made the real model refuse the whole prompt outright. See
+# cao_prompt.py for the full investigation notes. cao_reasoning.parse_cao_output() still accepts a model that answers in plain text
+# (its fallback). The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution). The
+# authorization workflow and the generate_image tool text are unchanged.
 CMO_ROLE_PROMPT = (
-    persona_block("cmo") + "\n\n" + expert_role("cmo") + "\n\n" + role_protocol("cmo") + "\n\n" + thinking_process("cmo") + "\n\n" + CMO_SYSTEM_PROMPT + "\n\n" + CMO_REASONING_PROMPT + "\n\n" + CMO_CHAT_REPLY_PROMPT + "\n\n" + AUTHORIZATION_SUMMARY_PROMPT
+    persona_block("cmo") + "\n\n" + expert_role("cmo") + "\n\n" + role_protocol("cmo") + "\n\n" + thinking_process("cmo") + "\n\n" + CMO_SYSTEM_PROMPT + "\n\n" + CMO_CHAT_REPLY_PROMPT + "\n\n" + AUTHORIZATION_SUMMARY_PROMPT
     + "\n\n" + CMO_UI_PROMPT + "\n\n" + CMO_TOOLS_PROMPT
 )
 

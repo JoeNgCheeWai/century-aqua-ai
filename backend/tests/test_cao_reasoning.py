@@ -181,35 +181,17 @@ class ParserTests(unittest.TestCase):
 
 
 class PromptTests(unittest.TestCase):
-    def test_reasoning_format_is_in_the_system_prompt_after_the_constitution(self):
+    def test_constitution_comes_first_then_the_cao_system_prompt(self):
+        # CAO_REASONING_PROMPT (the mandatory structured-JSON "ADVANCED REASONING AND PREDICTION" format) was REMOVED on 11 Dec
+        # 2026: its wording made the real model refuse the whole prompt outright (stop_reason "refusal", 0 output tokens). See
+        # cao_prompt.py for the investigation notes. The CAO now answers in plain text (cao_reasoning.parse_cao_output's fallback).
         system = cao_agent.BASE_SYSTEM_PROMPT
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
         self.assertIn(cao_prompt.CAO_SYSTEM_PROMPT, system)
-        self.assertLess(system.index("CLAUSE 0:"), system.index("ADVANCED REASONING AND PREDICTION"))
+        self.assertLess(system.index("CLAUSE 0:"), system.index("You are AI_CAO"))
+        self.assertNotIn("ADVANCED REASONING AND PREDICTION", system)
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
         self.assertEqual(bc.clause_numbers(), list(range(16)))  # the constitution itself is untouched
-
-    def test_prompt_names_every_required_field(self):
-        text = cao_prompt.CAO_REASONING_PROMPT
-        for needle in (
-            "reasoning_chain", "scenarios", "pre_consultation_requests", "coo_query", "cto_query",
-            "optimistic", "baseline", "pessimistic", "description", "timeline", "resource_requirements",
-            "confidence_percentage", "key_assumptions", "risks",
-            "Data and sources:", "Assumptions:", "Limitations:", "Forecast watch-list",
-            "Recommendation for human review:",
-        ):
-            self.assertIn(needle, text)
-
-    def test_prompt_says_never_to_invent_data_or_pretend_a_consultation_happened(self):
-        text = cao_prompt.CAO_REASONING_PROMPT
-        self.assertIn("Never invent", text)
-        self.assertIn("never state or imply that you did", text)
-
-    def test_the_json_example_in_the_prompt_is_itself_valid_json(self):
-        text = cao_prompt.CAO_REASONING_PROMPT
-        example = text[text.index('{\n  "response"'): text.index("\n}\n") + 2]
-        data = json.loads(example)
-        self.assertEqual(set(data), {"response", "reasoning_chain", "scenarios", "pre_consultation_requests"})
-        self.assertEqual(set(data["scenarios"]), {"optimistic", "baseline", "pessimistic"})
 
 
 

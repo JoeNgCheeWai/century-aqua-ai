@@ -109,12 +109,17 @@ class EveryPromptCarriesTheStyleTests(unittest.TestCase):
 
 
 class WhatMustNotChangeTests(unittest.TestCase):
-    def test_the_json_output_formats_are_untouched_and_the_style_comes_after_the_role_text(self):
-        for name, role in (("CAO", cao_prompt), ("COO", coo_prompt), ("CMO", cmo_prompt), ("CTO", cto_prompt)):
-            reasoning = getattr(role, f"{name}_REASONING_PROMPT")
-            self.assertIn("MANDATORY OUTPUT FORMAT", reasoning, name)
-            self.assertNotIn(HEADING, reasoning, name)  # the format prompts are separate strings and were not edited
-            self.assertIn("pre_consultation_requests", reasoning, name)
+    def test_the_ctos_json_output_format_is_untouched_and_the_others_reasoning_prompts_are_gone(self):
+        # CAO_REASONING_PROMPT, COO_REASONING_PROMPT and CMO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see
+        # cao_prompt.py): their wording made the real model refuse the whole prompt outright. Only the CTO's reasoning
+        # prompt was never touched (the live model never refused it).
+        reasoning = cto_prompt.CTO_REASONING_PROMPT
+        self.assertIn("MANDATORY OUTPUT FORMAT", reasoning)
+        self.assertNotIn(HEADING, reasoning)  # the format prompt is a separate string and was not edited
+        self.assertIn("pre_consultation_requests", reasoning)
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
     def test_the_cso_keeps_its_five_sections_in_order_and_the_style_adds_no_competing_heading(self):
         self.assertEqual(cso_prompt.SECTIONS, ("Diagnosis / Assessment", "Scientific Evidence", "Recommended Actions / R&D Pathways", "Confidence Level", "Required Human Review"))
@@ -144,11 +149,13 @@ class WhatMustNotChangeTests(unittest.TestCase):
         for needle in ("No document library", "no tools", "Never invent"):
             self.assertIn(needle, text)
 
-    def test_the_coo_and_cao_keep_their_required_sections(self):
-        self.assertIn("Stress test of the CAO plan", coo_prompt.COO_REASONING_PROMPT)
+    def test_the_coo_and_cao_keep_their_required_sections_in_the_style_block(self):
+        # COO_REASONING_PROMPT and CAO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py); the
+        # style block (response_style.py), which was never touched, still names both required sections.
         self.assertIn("Stress test of the CAO plan", style_block("coo"))
-        self.assertIn("Forecast watch-list", cao_prompt.CAO_REASONING_PROMPT)
         self.assertIn("Forecast watch-list", style_block("cao"))
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
 
     def test_none_of_the_style_text_leaks_into_the_council_role_cards(self):
         from app.prompts import council_prompts

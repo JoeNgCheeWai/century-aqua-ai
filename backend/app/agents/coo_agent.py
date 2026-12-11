@@ -38,7 +38,7 @@ from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.prompts.chat_style import COO_CHAT_REPLY_PROMPT
 from app.prompts.exec_tools_prompt import COO_TOOLS_PROMPT
-from app.prompts.coo_prompt import COO_REASONING_PROMPT, COO_SYSTEM_PROMPT
+from app.prompts.coo_prompt import COO_SYSTEM_PROMPT
 from app.prompts.persona import expert_role, persona_block, thinking_process
 from app.prompts.role_protocols import role_protocol
 from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
@@ -47,12 +47,14 @@ logger = logging.getLogger(__name__)
 
 AGENT_ID = "coo"
 
-# The COO's role prompt (ten pillars) plus the structured output format (same shape as the CAO's).
+# The COO's role prompt (ten pillars). COO_REASONING_PROMPT (the mandatory structured-JSON output format, same shape as the CAO's) was
+# removed from coo_prompt.py on 11 Dec 2026: its wording made the real model refuse the whole prompt outright. See cao_prompt.py for
+# the full investigation notes. cao_reasoning.parse_cao_output() still accepts a model that answers in plain text (its fallback).
 # The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution).
 # Then the top-operations-expert role and the Strategic Thinking Process (its three steps go inside the existing reasoning_chain).
 COO_ROLE_PROMPT = (
     persona_block("coo") + "\n\n" + expert_role("coo") + "\n\n" + role_protocol("coo") + "\n\n" + thinking_process("coo") + "\n\n"
-    + COO_SYSTEM_PROMPT + "\n\n" + COO_REASONING_PROMPT + "\n\n" + COO_CHAT_REPLY_PROMPT + "\n\n" + COO_TOOLS_PROMPT
+    + COO_SYSTEM_PROMPT + "\n\n" + COO_CHAT_REPLY_PROMPT + "\n\n" + COO_TOOLS_PROMPT
 )
 
 # The constitution comes FIRST, then the COO's own role prompt (Executive Constitution, Clause 0).

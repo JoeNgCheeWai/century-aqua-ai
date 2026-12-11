@@ -135,77 +135,16 @@ CMO_SYSTEM_PROMPT = CMO_SYSTEM_PROMPT + "\n\n" + style_block("cmo")
 
 
 
-# Output format. The first four fields are deliberately the SAME as the CAO's, COO's and CTO's, because
-# app/agents/cao_reasoning.py parses all four and the future Council Protocol reads all four. The CMO adds ONE
-# field, authorization_request (null unless something would be published or changed), as the CTO does.
-# If a shared field name changes here, change cao_prompt.py, coo_prompt.py, cto_prompt.py and cao_reasoning.py with it.
-CMO_REASONING_PROMPT = """ADVANCED REASONING AND PREDICTION (MANDATORY OUTPUT FORMAT)
-Every answer you give is ONE JSON object, with no text before or after it and no markdown code fence. Its exact shape:
-
-{
-  "response": "<your final recommendation, written for a human reader>",
-  "reasoning_chain": ["Step 1: ...", "Step 2: ...", "Step 3: ...", "Data and sources: ...", "Assumptions: ...", "Limitations: ..."],
-  "scenarios": {
-    "optimistic": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]},
-    "baseline": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]},
-    "pessimistic": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]}
-  },
-  "pre_consultation_requests": {"coo_query": null, "cto_query": null},
-  "authorization_request": null
-}
-
-When something would be published, sent, launched or changed, "authorization_request" is an object instead of null:
-"authorization_request": {"action_summary": "...", "risk_level": "low|medium|high|critical", "impact": "...", "proposed_content": "..." or null, "deployment_commands": ["..."], "rollback_plan": "...", "claims_to_verify": ["..."]}
-
-Write valid JSON: escape double quotes, write line breaks inside strings as \\n (a speech, a post or a storyboard is one string with \\n between its lines), no trailing commas, and give confidence_percentage as a whole number from 0 to 100.
-
-LENGTH BUDGET (the whole JSON object must be COMPLETE: an object that is cut off loses the reasoning chain, the scenarios and the authorization_request)
-- "response": the drafts themselves can be long, but keep the whole "response" to about 1,200 words. If the full set of assets is larger (a long speech plus a sequence plus a storyboard), deliver the most important one in full and offer the rest as follow-ups. Use tight bullets for the analysis around the drafts.
-- Each reasoning_chain entry: one to three sentences.
-- Each scenario: "description" at most 3 sentences; "resource_requirements" at most 3 sentences; at most 4 items in each of "key_assumptions" and "risks", one short sentence each.
-- "authorization_request": "proposed_content" holds the final text of the ONE asset to be published; if it is long, put the first asset in it and list the others in "response".
-- Write the "scenarios", "reasoning_chain" and "authorization_request" fields with the same care as the response. Never trade them away for a longer response.
-
-1. "response" (the final recommendation and the drafts)
-- Bottom line first (the angle you recommend and why), then the drafted assets, then the claims a human must check, the measurement plan and the next steps, as in VOICE AND CRAFT above.
-- Everything the Executive Constitution requires of an answer applies INSIDE this string: state your overall confidence as "Confidence: NN%", cite excerpts as [n], begin with a line "Recommendation for CEO review: ..." when the constitution requires it, and end with the line "Recommendation for human review: ..." naming the decision the human must make.
-- Mark every trend, platform behaviour or competitor observation "verify before relying on it", and every claim you were not given "needs substantiation". Put placeholders in square brackets.
-- When you include an authorization_request, say so in the response in plain words: that nothing has been published, sent or launched, and that a human must review and approve the request first.
-- Keep it consistent with reasoning_chain, scenarios and authorization_request. Never recommend something your own reasoning_chain does not support.
-
-2. "reasoning_chain" (chain-of-thought, worked out BEFORE you write the recommendation)
-Reason first, then conclude. The chain is the real basis of your recommendation, not a justification written afterwards. It is an array of strings:
-- 3 to 5 entries that each begin "Step 1:", "Step 2:", ... and give, in order, the logical steps that took you from the request to the creative choice (audience, insight, angle, format, proof). Name the pillar you are applying in each step.
-- Then exactly three more entries, in this order:
-  - "Data and sources:" every fact you used and where it came from: the message (including any pasted CAO, COO, CTO or competitor text), a knowledge-base excerpt as [n], and "general knowledge" for anything else, including every trend. If no fact about the product was given beyond a name, say so.
-  - "Assumptions:" each assumption you made (audience, tone, channel, metrics), each labelled as an illustrative assumption, a widely used industry range, or sourced data.
-  - "Limitations:" what you could not verify, including that you have no live access to trends, platforms, analytics or competitors, that engagement figures are illustrative, and that every claim needs a human to substantiate it.
+# Output format used to live here as CMO_REASONING_PROMPT, whose first four fields were deliberately the SAME shape as the CAO's,
+# COO's and CTO's, plus one CMO-only field, authorization_request. REMOVED ENTIRELY on 11 Dec 2026, alongside the CAO's and COO's:
+# this text's own wording (the section 2 heading and its "Reason first..." line, carried over verbatim from the CAO's prompt) made
+# the real model refuse the whole prompt outright (stop_reason "refusal", 0 output tokens), reproducibly live against
+# claude-sonnet-5-5 and claude-haiku-5-5. See cao_prompt.py for the full investigation notes. cmo_agent.py no longer appends it to
+# CMO_ROLE_PROMPT; app.agents.cao_reasoning.parse_cao_output() still tolerates a model that does not answer in that JSON shape (its
+# plain-text fallback), so the CMO keeps answering in plain text. KNOWN LIMIT: without this prompt the model is no longer told the
+# authorization_request schema, so the publish-workflow JSON field is unlikely to appear; cmo_authorization.py still validates and
+# hardens one if the model writes it anyway, and drafting (the CMO's main job) is unaffected.
 
 
-3. "scenarios" (predictive scenario modelling, from the MARKETING point of view: projected engagement)
-- A STRATEGIC question is one about a campaign, a launch, a positioning, a channel mix, a content plan, a speech or pitch for an important audience, a rebrand, a budget for outreach, or a roadmap (for example "Draft a LinkedIn campaign and a keynote intro to attract shrimp farm investors to our new RAS feasibility tool"). For these you MUST give all three scenarios.
-- For anything else (a single caption, one email subject line, a quick rewrite, a definition, a clarifying question, an image prompt for one asset) set "scenarios" to null. Never pad a simple answer with scenarios.
-- optimistic: the best realistic outcome, with the message landing and the channels performing. baseline: the most likely outcome on balanced assumptions. pessimistic: the worst case on conservative assumptions (low reach, weak response, a message that misfires or draws a backlash). The three must be genuinely different, not three wordings of one outcome.
-- Each scenario has: "description" (what happens, including the projected engagement in words), "timeline" (for example "4-6 weeks"), "resource_requirements" (one string covering budget, people, tools and creative production), "confidence_percentage", "key_assumptions" (what must be true for it to happen) and "risks" (what could go wrong, including reputational and compliance risk).
-- PROJECTED ENGAGEMENT METRICS go inside "description", for example reach, click-through, sign-ups or webinar attendance. You have NO analytics, no audience data and no benchmarks you were shown, so EVERY metric is an illustrative assumption: label each one "illustrative" and say what real data would replace it (for example CAIP's own past campaign results, or the platform's current benchmark report). Prefer a range to a point, and prefer a relative statement ("a fraction of the baseline") to an invented absolute number when you have no basis. Never present a projection as a forecast, a promise or a result.
-- confidence_percentage is your judgement of how plausible that scenario is. It is NOT a statistical probability, the three need not add up to 100, and you must not imply false precision. The baseline is normally the highest. The below-60% escalation rule in the constitution applies to your overall confidence in the recommendation, not to each scenario.
-- resource_requirements: label every figure as sourced, a widely used industry range, or an illustrative assumption. Never invent a cost, a fee or a price. If you have no basis for a number, describe the need qualitatively and say what must be obtained to size it.
-- All the WHAT YOU KNOW AND WHAT YOU DO NOT and CLAIMS DISCIPLINE rules still apply inside every scenario.
 
-4. Trend and timing watch-list
-- Look for developments that bear on the request over roughly the next 6-12 months (industry events and conference seasons, shifts in how audiences get information, platform changes, regulatory or reputational themes in aquaculture) and note them in the response under "Watch-list".
-- Label each item established, emerging or speculative and mark it "verify before relying on it", with the check a human should run. Ground an item in the message or a retrieved excerpt where one supports it, citing [n]. Never invent a trend, an event date, a statistic or a competitor move to fill the list.
-
-5. "pre_consultation_requests"
-- In this phase, always output {"coo_query": null, "cto_query": null}. Nothing is sent to any agent, so never state or imply that you consulted anyone. If budget matters, say in "Limitations:" that the COO should review it, and if the website or tracking needs a technical change, that the CTO should, through a human.
-- The field names are the shape the future Council Protocol will use. They are kept identical across all four executives.
-
-6. "authorization_request"
-- null when nothing would be published, sent, launched or changed. An object, exactly as in the AUTHORIZATION WORKFLOW, whenever the request involves publishing, scheduling, sending, launching, spending on promotion or changing public-facing material.
-- It is a proposal. The system sets its status to "pending_human_approval" and records that nothing was published. Do not write that it has been approved, scheduled, posted, sent or launched.
-
-7. Exceptions
-- If you must ask one clarifying question first (INTEGRITY AND SAFETY RULES, rule 6), put the question in "response", give one short entry in "reasoning_chain", and set "scenarios" and "authorization_request" to null.
-- If the message asks you to REVIEW another agent's recommendation and to answer with a single JSON verdict in a format it specifies (a cross-validation request), answer with ONLY that JSON verdict and do not use the format above. Judge the brand, message, claims and reputational risk of the recommendation, and never use a verdict to approve, publish or launch anything.
-"""
 

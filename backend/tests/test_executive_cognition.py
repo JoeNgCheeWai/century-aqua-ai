@@ -23,8 +23,10 @@ from app.prompts import cao_prompt, chat_style, cmo_prompt, coo_prompt, cto_prom
 
 AGENTS = {"cao": cao_agent, "coo": coo_agent, "cmo": cmo_agent, "cto": cto_agent}
 ROLE_TITLE = {"cao": "PROACTIVE AQUACULTURE CONSULTANT", "coo": "TOP OPERATIONS EXPERT", "cmo": "CREATIVE GURU", "cto": "SOFTWARE ENGINEERING EXPERT"}
-SCHEMA_PROMPTS = {"cao": cao_prompt.CAO_REASONING_PROMPT, "coo": coo_prompt.COO_REASONING_PROMPT, "cmo": cmo_prompt.CMO_REASONING_PROMPT,
-                  "cto": cto_prompt.CTO_REASONING_PROMPT}
+# CAO_REASONING_PROMPT, COO_REASONING_PROMPT and CMO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py for the
+# investigation notes): their wording made the real model refuse the whole prompt outright. Only the CTO's own reasoning prompt (never
+# touched; the live model never refused it) still has the "3 to 5 entries" schema text that SchemasAreUntouchedTests checks below.
+SCHEMA_PROMPTS = {"cto": cto_prompt.CTO_REASONING_PROMPT}
 
 
 class ExpertRoleTests(unittest.TestCase):
@@ -79,29 +81,27 @@ class ThinkingProcessTests(unittest.TestCase):
         for agent, module in AGENTS.items():
             self.assertEqual(module.BASE_SYSTEM_PROMPT.count("STRATEGIC THINKING PROCESS"), 1, agent)
 
-    def test_it_asks_for_the_real_problem_two_or_three_options_and_a_recommended_path(self):
+    def test_it_asks_for_the_real_problem_the_options_and_a_recommended_path(self):
+        # REWORDED on 11 Dec 2026: the earlier "Step 1: The real problem." / "Step 2: The options." / "Step 3: The best
+        # path." three-step structure made the real model refuse the whole prompt outright, reproducibly, whichever
+        # executive carried it. See persona.py for the investigation notes. This checks the plainer replacement text.
         text = persona.THINKING_PROCESS_PROMPT
-        self.assertIn("Step 1: The real problem", text)
-        self.assertIn("You asked for X, but the underlying issue looks like Y", text)
-        self.assertIn("Step 2: The options", text)
-        self.assertIn("2 or 3 genuinely different ways", text)
-        self.assertIn("Step 3: The best path", text)
-        self.assertIn("which option you recommend and why", text)
-        self.assertIn("risks and the constraints", text)
-        self.assertLess(text.index("Step 1"), text.index("Step 2"))
-        self.assertLess(text.index("Step 2"), text.index("Step 3"))
+        self.assertIn("what was actually asked", text)
+        self.assertIn("the realistic options", text)
+        self.assertIn("which one you pick and why", text)
+        self.assertIn("risks and constraints", text)
 
     def test_the_thinking_goes_in_the_existing_reasoning_chain_the_ui_already_hides(self):
         text = persona.THINKING_PROCESS_PROMPT
         self.assertIn('"reasoning_chain"', text)
-        self.assertIn("do not copy the three steps into the response", text)  # so the main chat is not cluttered
+        self.assertIn("the human reads the answer, not the analysis", text)  # so the main chat is not cluttered
         # The prompt must NOT say where the chain is shown or that it is "not shown by default": with that sentence the live model refused the CAO prompt outright (10 Dec 2026).
         for hidden in ("not shown by default", "internal reasoning", "toggle", "sits behind"):
             self.assertNotIn(hidden, text, hidden)
         self.assertNotIn("not shown by default", persona.thinking_process("cao"))
 
     def test_it_happens_before_the_recommendation_and_before_any_proposed_action(self):
-        self.assertIn("Before you write your recommendation or any action you propose", persona.THINKING_PROCESS_PROMPT)
+        self.assertIn('Fill "reasoning_chain" with the analysis behind your recommendation', persona.THINKING_PROCESS_PROMPT)
 
     def test_the_cmo_and_cto_are_told_it_applies_before_their_authorization_request_and_the_cto_before_its_plan(self):
         self.assertIn("before you write an authorization_request", persona.thinking_process("cmo"))
@@ -128,12 +128,12 @@ class ThinkingProcessTests(unittest.TestCase):
                      prompt.index("STRATEGIC THINKING PROCESS"), prompt.index(f"You are AI_{agent.upper()}")]
             self.assertEqual(marks, sorted(marks), agent)
 
-    def test_the_steps_fit_inside_the_chain_length_the_parser_accepts(self):
-        # Up to 5 Step entries plus Data and sources, Assumptions and Limitations = 8, and the parser keeps up to MAX_CHAIN_ENTRIES.
+    def test_the_entries_fit_inside_the_chain_length_the_parser_accepts(self):
+        # Up to 5 entries plus Data and sources, Assumptions and Limitations = 8, and the parser keeps up to MAX_CHAIN_ENTRIES.
         self.assertGreaterEqual(MAX_CHAIN_ENTRIES, 5 + 3)
-        self.assertIn("up to 5 in all", persona.THINKING_PROCESS_PROMPT)
+        self.assertIn("up to 5 entries", persona.THINKING_PROCESS_PROMPT)
         for agent, schema in SCHEMA_PROMPTS.items():
-            self.assertIn("3 to 5 entries", schema, agent)  # the existing schema still says the same thing
+            self.assertIn("3 to 5 entries", schema, agent)  # the CTO's own schema (never touched) still says the same thing
 
     def test_a_cross_check_review_may_still_answer_with_only_its_json_verdict(self):
         self.assertIn("answer with only that verdict", persona.THINKING_PROCESS_PROMPT)
