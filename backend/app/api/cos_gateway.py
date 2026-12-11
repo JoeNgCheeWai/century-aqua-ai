@@ -1,5 +1,5 @@
 """
-The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/cmo) to the Chief of Staff (app/orchestration/chief_of_staff.py): the "Great Wiring".
+The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/cmo, /api/cso) to the Chief of Staff (app/orchestration/chief_of_staff.py): the "Great Wiring".
 
     prepared = await cos_gateway.prepare("cao", request.message, request.user_tier, history, user_id)
     result = await get_cao_result(prepared.message, history, ..., user_tier=prepared.tier, **prepared.plan_kwargs)
@@ -12,8 +12,10 @@ The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/c
   3. PLAN-ONLY. ``orchestrate_request(..., execute=False)``: classification, routing, limits, optimisation, memory gating and (Enterprise and Consultation) decomposition, but NO specialist
      is run, no whiteboard is created and nothing is synthesized: the endpoint answers with its own agent, so running the specialists too would double the cost for nothing.
   4. ASYNC AND TIME. The call is synchronous, so it runs in ``asyncio.to_thread`` inside ``asyncio.wait_for`` (COS_TIMEOUT_SECONDS, default 10 as in the CTO pilot). On a timeout or ANY
-     error the endpoint carries on as if the Chief of Staff were off, and logs it. LIMIT: a timed-out thread cannot be stopped; it finishes in the background and its result is dropped.
-     The decomposer is a Sonnet call that is often slower than 10 s, so a decomposing tier may time out often until COS_TIMEOUT_SECONDS is raised.
+     error the endpoint carries on as if the Chief of Staff were off, and logs it, AND writes ONE AdminAuditLog row (action ``cos_degraded``: which agent, the error's type, whether it
+     was a timeout) so the degradation is itself audited, not just a log line. The audit write has its own short timeout and never raises: a slow or unavailable database can
+     only mean the row is missing, never that the fallback itself is slowed down or broken. LIMIT: a timed-out thread cannot be stopped; it finishes in the background and its result
+     is dropped. The decomposer is a Sonnet call that is often slower than 10 s, so a decomposing tier may time out often until COS_TIMEOUT_SECONDS is raised.
   5. THE SLICE. When the plan is a decomposition and exactly ONE independent sub-task is assigned to THIS endpoint's agent, its description REPLACES the message the agent is asked.
      Otherwise the agent gets the user's own message. LIMIT: the other sub-tasks are NOT run, so an endpoint that took a slice answers only its part.
   6. THE PLAN reaches the agent as ``execution_plan``: it removes the tools the plan and the memory gate switched off, refuses a call to one, and the audit row records plan and effect.
@@ -26,14 +28,20 @@ import logging
 import math
 import os
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
+from app.governance import db
 from app.orchestration.orchestrator_agent import normalize_tier
 
 logger = logging.getLogger(__name__)
 
+AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "chief_of_staff", "cos_degraded", "Agent"  # the audit trail row a failed or timed-out CoS call leaves behind
+AUDIT_TIMEOUT_SECONDS = 3.0  # the same bound boardroom.py uses for its own audit write: a slow database must never make the FALLBACK itself slow
+
 MASTER_ENV = "ENABLE_CHIEF_OF_STAFF"  # the same kill switch as the CTO pilot (api/cto.py)
 ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO",
+                 "cso": "ENABLE_CHIEF_OF_STAFF_CSO",  # the Chief Science Officer (POST /api/cso): the plan is plan-only and ONLY its telemetry is recorded (the CSO has no tools to remove)
                  "dr_aqua": "ENABLE_CHIEF_OF_STAFF_DR_AQUA"}  # the public agent (POST /api/dr_aqua): same two-switch rule; its tier is resolved by the SERVER (see api/dr_aqua.py)
 TIMEOUT_ENV = "COS_TIMEOUT_SECONDS"
 DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by a test (importing it here would be circular)
@@ -105,6 +113,27 @@ class Prepared:
     plan_kwargs: dict[str, Any] = field(default_factory=dict)  # {"execution_plan": plan} only when there IS a plan, so with the switch off the agent call is what it always was
 
 
+def _write_degradation_sync(agent_id: str, error_type: str, timed_out: bool, now: datetime) -> None:
+    with db.transaction() as conn:
+        details = {"agent": agent_id, "error_type": error_type, "timed_out": timed_out, "fallback": "answered without a plan, exactly as with the switch off"}
+        conn.cursor().execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s)',
+                              (AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET, agent_id, db.json_param(details), db.naive_utc(now)))
+
+
+async def _record_degradation(agent_id: str, error_type: str, timed_out: bool) -> None:
+    """
+    ONE AdminAuditLog row for a Chief of Staff failure or timeout: action ``cos_degraded``, so the fallback to the pre-CoS behaviour is itself audited, not just logged to
+    stdout. NEVER RAISES and never waits more than AUDIT_TIMEOUT_SECONDS: an unavailable or slow database must never add latency or an error to the degraded path it is
+    recording. A no-op when the database is not configured (the request still degrades gracefully; there is simply no row to write).
+    """
+    if not db.is_configured():
+        return
+    try:
+        await asyncio.wait_for(db.run(_write_degradation_sync, agent_id, error_type, timed_out, datetime.now(timezone.utc)), timeout=AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.error("cos_gateway: the degradation row for %s could not be written (%s)", agent_id, type(exc).__name__)
+
+
 async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: list[dict[str, Any]], user_id: str) -> dict[str, Any] | None:
     """The plan-only plan, or None. NEVER RAISES. The Chief of Staff is imported only here, so with the switches off it is never imported."""
     try:
@@ -115,8 +144,10 @@ async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: lis
             raise TypeError("the Chief of Staff returned something that is not a plan")
         return plan
     except Exception as exc:  # includes asyncio.TimeoutError. The message is not logged: it can carry request text.
+        timed_out = isinstance(exc, (asyncio.TimeoutError, TimeoutError))
         logger.warning("CoS failed for %s (%s); it answers without a plan", agent_id.upper(), type(exc).__name__)
         print(f"CoS failed for {agent_id.upper()} ({type(exc).__name__}); it answers without a plan", flush=True)
+        await _record_degradation(agent_id, type(exc).__name__, timed_out)  # the audit trail, in addition to the log line above: never raises, never slows the fallback
         return None
 
 

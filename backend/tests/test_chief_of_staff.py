@@ -191,6 +191,12 @@ class SelectAgentsReturnsTheMinimalReachableListTests(unittest.TestCase):
         for tier in ("free", "pro"):
             self.assertEqual(cos.select_agents("strategic", tier), [], tier)  # refused, not answered by a lesser agent
 
+    def test_scientific_goes_to_the_cso_or_is_downgraded_to_dr_aqua(self):
+        for tier in ("enterprise", "consultation", "internal"):
+            self.assertEqual(cos.select_agents("scientific", tier), ["cso"], tier)
+        for tier in ("free", "pro"):
+            self.assertEqual(cos.select_agents("scientific", tier), ["dr_aqua"], tier)  # downgraded, like analytical, not refused
+
     def test_no_tier_is_ever_given_an_agent_it_cannot_use(self):
         for query_type in cos.QUERY_TYPES:
             for tier in ALL_TIERS:
@@ -303,6 +309,11 @@ class OtherTypesGetTheirOwnLimitsTests(unittest.TestCase):
         c = cos.generate_execution_constraints("analytical", ["cso"])
         self.assertEqual((c["allowed_tools"], c["max_tool_rounds"]), ([], 0))
 
+    def test_a_scientific_task_has_no_rounds_the_full_token_cap_and_sonnet(self):
+        c = cos.generate_execution_constraints("scientific", ["cso"])
+        self.assertEqual((c["max_tool_rounds"], c["max_output_tokens"], c["model_override"]), (0, 4000, "sonnet"))  # the CSO has no tools: nothing to loop on
+        self.assertEqual((c["allowed_tools"], c["disabled_tools"]), ([], []))  # the CSO's own tool tuple is empty, so there is nothing to allow or disable either
+
     def test_no_selected_agent_means_zero_everything(self):
         c = cos.generate_execution_constraints("strategic", [])
         self.assertEqual((c["max_tool_rounds"], c["max_output_tokens"], c["allowed_tools"], c["model_override"]), (0, 0, [], None))
@@ -320,6 +331,26 @@ class OtherTypesGetTheirOwnLimitsTests(unittest.TestCase):
         self.assertIsInstance(c["max_tool_rounds"], int)
         self.assertIsInstance(c["max_output_tokens"], int)
         json.dumps(c)  # plain data, so the wiring phase can store or send it
+
+
+class TheCsoIsReachableThroughTheWholePipelineTests(unittest.TestCase):
+    """CSO integration: a 'scientific' label from the router (or the keyword fallback) reaches the plan exactly as the other labels do."""
+
+    def test_a_scientific_label_from_the_router_selects_the_cso_at_enterprise(self):
+        p, router = plan("What are the emerging pathogen risks in intensive RAS systems?", "enterprise", label="scientific")
+        self.assertEqual((p["status"], p["query_type"], p["selected_agents"], p["classification_source"]), ("ready", "scientific", ["cso"], "llm"))
+        self.assertEqual((p["constraints"]["max_tool_rounds"], p["constraints"]["max_output_tokens"], p["constraints"]["model_override"]), (0, 4000, "sonnet"))
+        self.assertEqual(len(router.calls), 1)  # routing cost one cheap call, and the specialist was never called from here
+
+    def test_a_scientific_label_below_enterprise_is_downgraded_to_dr_aqua_not_refused(self):
+        p, _ = plan("What vaccine should I use for TiLV in tilapia?", "pro", label="scientific")
+        self.assertEqual((p["status"], p["selected_agents"]), ("ready", ["dr_aqua"]))
+        self.assertTrue(any("CSO" in note or "cso" in note.lower() for note in p["notes"]), p["notes"])
+
+    def test_a_health_question_the_router_cannot_be_reached_for_still_lands_on_scientific_via_the_fallback(self):
+        with self.assertLogs("app.orchestration.chief_of_staff", level="WARNING"):
+            p, _ = plan("Explain fish biosecurity protocols for a new hatchery", "enterprise", error=TimeoutError("slow"))
+        self.assertEqual((p["status"], p["query_type"], p["selected_agents"], p["classification_source"]), ("ready", "scientific", ["cso"], "fallback_rules"))
 
 
 class TheRoutingCallIsOneCheapHaikuCallTests(unittest.TestCase):
@@ -427,6 +458,20 @@ class EveryFailureFallsBackAndNeverRaisesTests(unittest.TestCase):
         self.assertEqual(rules("what is biofloc?"), "factual")
         self.assertEqual(rules("leave a comment on how my farm is doing"), "factual")  # a routine word with no code context is not a code edit
         self.assertEqual(rules("hello, please refactor the whole billing module"), "analytical")  # a greeting plus a real task is not chitchat
+
+    def test_the_keyword_fallback_recognises_fish_health_as_scientific(self):
+        rules = cos._rule_based_label
+        self.assertEqual(rules("What are the emerging pathogen risks in intensive RAS systems?"), "scientific")
+        self.assertEqual(rules("What vaccine should I use for TiLV in tilapia?"), "scientific")
+        self.assertEqual(rules("Explain fish biosecurity protocols for a new hatchery"), "scientific")
+        self.assertEqual(rules("diagnose high mortality in my pond"), "scientific")  # a diagnostic word next to an aquatic context word
+        self.assertEqual(rules("run diagnostics on the API server"), "factual")  # the SAME diagnostic word, with no aquatic/lab context, is not health
+
+    def test_a_strategic_question_about_fish_disease_still_goes_to_strategic_not_scientific(self):
+        # _STRATEGIC is checked BEFORE is_health_query, so a strategic business question that happens to mention disease still reaches the boardroom path,
+        # exactly as orchestrator_agent.py's own classifier orders it (health is checked after strategic there too).
+        label = cos._rule_based_label("5-year viability of investing in a new TiLV vaccine production line")
+        self.assertEqual(label, "strategic")
 
     def test_orchestrate_request_never_raises_for_odd_input(self):
         for tier in (None, "", "platinum", 3, "FREE", " pro "):

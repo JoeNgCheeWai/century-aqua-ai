@@ -85,18 +85,24 @@ services:
       # Chief of Staff for an execution plan and the CTO enforces its tool-round cap and its disabled/allowed tools; the plan is recorded in AgentAuditLog.executionMeta
       # (chief_of_staff). The model recommendation and the token cap are only LOGGED in this phase. Read on every request: set it to "false" in the Render dashboard
       # to switch the pilot off at once, no redeploy or restart. If the Chief of Staff fails, the CTO answers exactly as it does with this off.
+      # ENABLED (2026-12-11): the strategic decision to bring the orchestration layer live. See PROJECT_CONTEXT.md, "What's Next", for the rationale and the fallback story.
       - key: ENABLE_CHIEF_OF_STAFF
-        value: "false"
-      # The Great Wiring: POST /api/cao, /api/coo and /api/cmo call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.
+        value: "true"
+      # The Great Wiring: POST /api/cao, /api/coo, /api/cmo and /api/cso call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.
       # Each is OFF unless exactly on/true/1/yes and is read on every request. COS_TIMEOUT_SECONDS bounds the call (default 10); past it the endpoint answers without a plan.
       - key: ENABLE_CHIEF_OF_STAFF_CAO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_COO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
-        value: "false"
+        value: "true"
+      # The Chief Science Officer (POST /api/cso): plan-only, like the CAO/COO/CMO above. The CSO has no tools, so the plan's only visible effect is that it is RECORDED
+      # in the audit row's telemetry (executionMeta's own key for it); nothing is ever removed from its (empty) tool list.
+      - key: ENABLE_CHIEF_OF_STAFF_CSO
+        value: "true"
       # The PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua) calls the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND this flag are on. Off by default, read on every request.
       # Without the flag the endpoint still resolves the tier on the SERVER, rate-limits (10 messages per 5 hours for free and pro) and enforces Haiku: only the Chief of Staff plan is skipped.
+      # Left OFF deliberately (2026-12-11): the internal, key-gated executive endpoints go live first; the public endpoint follows once they are observed to be stable.
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
@@ -214,13 +220,15 @@ services:
       - key: MEMORY_CONTROLLER_MODE
         value: "shadow"
       - key: ENABLE_CHIEF_OF_STAFF
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CAO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_COO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
-        value: "false"
+        value: "true"
+      - key: ENABLE_CHIEF_OF_STAFF_CSO
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
       - key: GITHUB_PAT

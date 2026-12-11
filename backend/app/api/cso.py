@@ -19,6 +19,10 @@ which is the same limit every internal endpoint has (see app/api/security.py).
 WHAT IT CALLS. ``get_cso_result`` (the function ``get_cso_answer`` returns the text of), with use_rag=True, tools=False and audit on, so every answer is recorded in AgentAuditLog
 as agent 'cso'. It uses the result form, like the COO's endpoint, so the audit id, the constitutional score and the sources reach the caller.
 
+THE GREAT WIRING (app/api/cos_gateway.py): like /api/cao, /api/coo and /api/cmo, this endpoint asks the Chief of Staff for a PLAN ONLY when BOTH ENABLE_CHIEF_OF_STAFF and
+ENABLE_CHIEF_OF_STAFF_CSO are on (off by default; a failure or a timeout is logged and the CSO answers exactly as before). The CSO has no tools, so the plan cannot remove
+anything from it: its only visible effect is that the plan is recorded in the audit row's telemetry (executionMeta's own key for it), as the CAO's and COO's rows already are.
+
 CONTEXT. ``context`` is optional background the caller wants the CSO to take into account (a farm's recent lab results, say). It is added to the question inside a delimited block
 that is labelled as data, and it is part of what is audited. It is NOT verified. ``history`` is the earlier conversation, as for the CAO. The KILL SWITCH applies: a switched-off
 CSO answers nothing (503).
@@ -35,6 +39,7 @@ from pydantic import BaseModel, Field
 from app.agents import registry
 from app.agents.cso_agent import AGENT_ID, get_cso_result
 from app.agents.model_tiers import ModelTier
+from app.api import cos_gateway
 from app.api.security import require_actor, require_agent_active, require_cso_key
 from app.governance.rate_limit import cso_limiter
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
@@ -115,8 +120,12 @@ async def cso(
 
     try:
         history = [{"role": m.role, "content": m.content} for m in request.history]
+        asked = question_with_context(request.query, request.context)
+        # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CSO on, else nothing is called). A failure or timeout is
+        # logged and the CSO answers as before. The CSO has no tools, so the plan's only effect is that it is recorded in the audit row's telemetry (see cso_agent.get_cso_result).
+        prepared = await cos_gateway.prepare("cso", asked, request.user_tier, history, user_id)
         result = await get_cso_result(
-            question_with_context(request.query, request.context), history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False,
+            prepared.message, history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False, **prepared.plan_kwargs,
         )
         return CSOResponse(
             response=result.reply,

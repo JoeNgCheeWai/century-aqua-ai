@@ -43,7 +43,10 @@ class CmoEndpointToolTests(GuardedTestCase):
 
     def setUp(self):
         super().setUp()
-        env = {k: v for k, v in os.environ.items() if k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")}
+        # Posts through the REAL /api/cmo endpoint, so ENABLE_CHIEF_OF_STAFF* must be stripped too: without it, a developer's real .env ("true") would ask the real
+        # Chief of Staff for a plan here, which this file's tests (about which tools are offered, with no plan) do not expect.
+        env = {k: v for k, v in os.environ.items() if k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "ENABLE_CHIEF_OF_STAFF",
+                                                                  "ENABLE_CHIEF_OF_STAFF_CAO", "ENABLE_CHIEF_OF_STAFF_COO", "ENABLE_CHIEF_OF_STAFF_CMO", "ENABLE_CHIEF_OF_STAFF_CSO")}
         env["INTERNAL_CMO_KEY"] = CMO_KEY
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()

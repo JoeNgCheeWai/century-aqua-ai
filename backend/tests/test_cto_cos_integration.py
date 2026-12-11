@@ -313,15 +313,18 @@ class EndpointCase(GuardedTestCase):
 
 
 class TheFeatureFlagIsAnInstantKillSwitchTests(EndpointCase):
-    def test_it_defaults_to_off_in_render_yaml_for_every_service_and_in_env_example(self):
+    def test_it_is_true_in_render_yaml_for_every_service_2026_12_11_and_the_env_example_template_stays_false(self):
         import yaml
 
+        # Enabled 2026-12-11 (see PROJECT_CONTEXT.md, "What's Next"): the master switch is now "true" on both the production and staging web services.
+        # The flag is still an INSTANT kill switch either way: setting it back to "false" in the Render dashboard needs no redeploy or restart (see the module docstring).
         services = [s for s in yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"] if s.get("type") == "web"]
         self.assertGreaterEqual(len(services), 2)
         for service in services:
             flags = [e for e in service["envVars"] if e["key"] == "ENABLE_CHIEF_OF_STAFF"]
             self.assertEqual(len(flags), 1, service["name"])
-            self.assertEqual(str(flags[0]["value"]).lower(), "false", service["name"])
+            self.assertEqual(str(flags[0]["value"]).lower(), "true", service["name"])
+        # .env.example is the project's safe-default TEMPLATE for a fresh checkout, not a record of any one deployment's live state: it is deliberately left at "false".
         self.assertIn("ENABLE_CHIEF_OF_STAFF=false", (BACKEND_DIR / ".env.example").read_text(encoding="utf-8"))
 
     def test_unset_or_off_the_cos_is_never_called_and_the_cto_is_called_exactly_as_before(self):
@@ -428,6 +431,27 @@ class WhenTheCosFailsTheCtoStillAnswersAsBeforeTests(EndpointCase):
     def test_the_cos_is_not_imported_at_module_level_only_behind_the_flag(self):
         top_level = [line for line in inspect.getsource(cto_api).splitlines() if line.startswith(("import ", "from "))]
         self.assertFalse(any("chief_of_staff" in line for line in top_level), top_level)
+
+    def test_a_cos_failure_writes_one_degradation_row_in_addition_to_the_log_line(self):
+        from app.api import cos_gateway as gw
+
+        recorded = mock.AsyncMock()
+        with mock.patch.object(gw, "_record_degradation", recorded), self.assertLogs("app.api.cto", level="WARNING"):
+            response, *_ = self.post(endless(), flag="on", cos_side_effect=RuntimeError("boom"))
+        self.assertEqual(response.status_code, 200)
+        recorded.assert_awaited_once_with("cto", "RuntimeError", False)
+
+    def test_a_cos_timeout_is_recorded_as_timed_out_true(self):
+        from app.api import cos_gateway as gw
+
+        def hang(*args):
+            time.sleep(1.5)
+            return make_plan()
+        recorded = mock.AsyncMock()
+        with mock.patch.object(cto_api, "COS_TIMEOUT_SECONDS", 0.2), mock.patch.object(gw, "_record_degradation", recorded), self.assertLogs("app.api.cto", level="WARNING"):
+            response, *_ = self.post([text_reply(plain_answer())], flag="on", cos_side_effect=hang)
+        self.assertEqual(response.status_code, 200)
+        recorded.assert_awaited_once_with("cto", "TimeoutError", True)
 
     def names(self, client, call=0):
         return [t["name"] for t in client.calls[call].get("tools", [])]

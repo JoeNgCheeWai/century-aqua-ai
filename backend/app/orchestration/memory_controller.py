@@ -59,7 +59,7 @@ from app.orchestration.orchestrator_agent import normalize_tier
 
 logger = logging.getLogger(__name__)
 
-QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat")  # the Chief of Staff's labels (a test pins that these are the same five)
+QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat", "scientific")  # the Chief of Staff's labels (a test pins that these are the same)
 WRITE_ALLOWED_TYPES = frozenset({"strategic"})  # the only type that may leave a durable lesson (Phase 1: an analysis may recall, never write)
 FULL_MEMORY_TIERS = frozenset({"enterprise", "consultation"})  # consolidation, calibration and rule serving are for these tiers only
 SAVE_TOOL = "save_memory"

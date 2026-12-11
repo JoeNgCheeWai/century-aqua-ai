@@ -46,7 +46,8 @@ from tests.test_chief_of_staff import COMPLEX_QUERY, SPLIT_PLAN, FakeAgents, Fak
 from tests.test_prediction_tools import Scripted, final_answer, text_reply, tool_reply  # noqa: E402
 
 NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "OPENAI_API_KEY")
-FLAGS = ("ENABLE_CHIEF_OF_STAFF", "ENABLE_CHIEF_OF_STAFF_CAO", "ENABLE_CHIEF_OF_STAFF_COO", "ENABLE_CHIEF_OF_STAFF_CMO", "COS_TIMEOUT_SECONDS")
+FLAGS = ("ENABLE_CHIEF_OF_STAFF", "ENABLE_CHIEF_OF_STAFF_CAO", "ENABLE_CHIEF_OF_STAFF_COO", "ENABLE_CHIEF_OF_STAFF_CMO", "ENABLE_CHIEF_OF_STAFF_CSO", "COS_TIMEOUT_SECONDS")
+LIVE_FLAGS = FLAGS[:5]  # the five that are now "true" in render.yaml (2026-12-11); ENABLE_CHIEF_OF_STAFF_DR_AQUA (not in this tuple) stays "false"
 KEYS = {"cao": ("/api/cao", "INTERNAL_CAO_KEY", "X-Internal-CAO-Key"), "coo": ("/api/coo", "INTERNAL_COO_KEY", "X-Internal-COO-Key"),
         "cmo": ("/api/cmo", "INTERNAL_CMO_KEY", "X-Internal-CMO-Key")}
 KEY = "test-wiring-key"
@@ -131,18 +132,22 @@ class FlagTests(unittest.TestCase):
         for agent in ("cto", "cso", "dr_aqua", "", None):
             self.assertFalse(self.check({"ENABLE_CHIEF_OF_STAFF": "on"}, agent))
 
-    def test_the_flags_default_to_false_in_render_yaml_and_env_example(self):
+    def test_the_live_flags_are_true_in_render_yaml_and_dr_aqua_stays_false(self):
         import yaml
+        # Enabled 2026-12-11 (see PROJECT_CONTEXT.md, "What's Next"): CAO, COO, CMO and CSO go live on both services; the PUBLIC Dr. Aqua endpoint stays off.
         # Only the web services run the FastAPI app these flags gate; a Cron Job (e.g. caip-sustainable-fetcher) runs a standalone script and carries none of them.
         for service in yaml.safe_load((BACKEND_DIR.parent / "render.yaml").read_text(encoding="utf-8"))["services"]:
             if service.get("type") != "web":
                 continue
-            for name in FLAGS[:4]:
+            for name in LIVE_FLAGS:
                 values = [str(e.get("value")).lower() for e in service["envVars"] if e["key"] == name]
-                self.assertEqual(values, ["false"], (service["name"], name))
+                self.assertEqual(values, ["true"], (service["name"], name))
+            dr_aqua = [str(e.get("value")).lower() for e in service["envVars"] if e["key"] == "ENABLE_CHIEF_OF_STAFF_DR_AQUA"]
+            self.assertEqual(dr_aqua, ["false"], service["name"])
+        # .env.example is the project's safe-default TEMPLATE for a fresh checkout, not a record of any one deployment's live state: it is deliberately left at "false".
         example = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
-        for name in FLAGS[1:4]:
-            self.assertIn(f"{name}=false", example)
+        for name in (*FLAGS[1:5], "ENABLE_CHIEF_OF_STAFF"):
+            self.assertIn(f"{name}=false", example, name)
 
 
 class TimeoutTests(unittest.TestCase):
@@ -187,6 +192,56 @@ class SliceTests(unittest.TestCase):
         for bad in (None, "plan", 5, [], {}, {"execution_mode": "plan_only", "status": "ready"}, {"execution_mode": "plan_only", "status": "ready", "decomposition": {"sub_tasks": "x"}},
                     {"execution_mode": "plan_only", "status": "ready", "decomposition": {"sub_tasks": [None, 5, {"assigned_agent": "cao", "description": "  "}]}}):
             self.assertIsNone(gw.select_slice(bad, "cao")[0], repr(bad))
+
+
+class DegradationIsAuditedTests(unittest.TestCase):
+    """A Chief of Staff failure or timeout does not just log to stdout: it writes ONE AdminAuditLog row (action cos_degraded), so the fallback is itself auditable."""
+
+    def no_db(self):
+        return mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL")}, clear=True)
+
+    def test_no_database_configured_is_a_quiet_no_op(self):
+        with self.no_db():
+            run(gw._record_degradation("cao", "RuntimeError", False))  # never raises, nothing to write to
+
+    def test_a_write_failure_never_raises_and_is_only_logged(self):
+        with mock.patch.dict(os.environ, {"GOVERNANCE_DATABASE_URL": "postgres://u:p@localhost:1/db"}), \
+                mock.patch.object(gw, "_write_degradation_sync", side_effect=RuntimeError("db is down")), self.assertLogs("app.api.cos_gateway", level="ERROR"):
+            run(gw._record_degradation("coo", "TimeoutError", True))
+
+    def test_the_row_carries_the_agent_the_error_type_and_whether_it_timed_out(self):
+        calls = []
+
+        def fake_write(agent_id, error_type, timed_out, now):
+            calls.append((agent_id, error_type, timed_out))
+        with mock.patch.dict(os.environ, {"GOVERNANCE_DATABASE_URL": "postgres://u:p@localhost:1/db"}), mock.patch.object(gw, "_write_degradation_sync", fake_write):
+            run(gw._record_degradation("cmo", "ConnectionError", False))
+        self.assertEqual(calls, [("cmo", "ConnectionError", False)])
+
+    def test_ask_chief_of_staff_records_the_degradation_on_any_failure(self):
+        recorded = mock.AsyncMock()
+        with mock.patch.object(cos, "orchestrate_request", side_effect=RuntimeError("boom")), mock.patch.object(gw, "_record_degradation", recorded), \
+                self.assertLogs("app.api.cos_gateway", level="WARNING"):
+            plan = run(gw._ask_chief_of_staff("cao", "hi", "pro", [], "u1"))
+        self.assertIsNone(plan)
+        recorded.assert_awaited_once_with("cao", "RuntimeError", False)
+
+    def test_a_timeout_is_recorded_as_timed_out_true(self):
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(10)
+        recorded = mock.AsyncMock()
+        with mock.patch.object(gw, "timeout_seconds", return_value=0.01), mock.patch("asyncio.to_thread", slow), mock.patch.object(gw, "_record_degradation", recorded), \
+                self.assertLogs("app.api.cos_gateway", level="WARNING"):
+            plan = run(gw._ask_chief_of_staff("cao", "hi", "pro", [], "u1"))
+        self.assertIsNone(plan)
+        recorded.assert_awaited_once_with("cao", "TimeoutError", True)
+
+    def test_a_successful_plan_records_nothing(self):
+        recorded = mock.AsyncMock()
+        with mock.patch.object(cos, "orchestrate_request", return_value={"status": "ready"}), mock.patch.object(gw, "_record_degradation", recorded):
+            plan = run(gw._ask_chief_of_staff("cao", "hi", "pro", [], "u1"))
+        self.assertEqual(plan, {"status": "ready"})
+        recorded.assert_not_called()
 
 
 # ================================================================================================ 2. PLAN-ONLY: no specialist, no whiteboard, no synthesis

@@ -162,6 +162,56 @@ class SignatureTests(CsoCase):
 
 
 
+class ExecutionPlanTests(CsoCase):
+    """``execution_plan`` (the Chief of Staff pilot, POST /api/cso via app/api/cos_gateway.py): the CSO has no tools, so the plan is RECORDED, never enforced."""
+
+    READY_PLAN = {
+        "status": "ready", "query_type": "scientific", "classification_source": "llm", "user_tier": "enterprise", "selected_agents": ["cso"],
+        "execution_mode": "single", "high_risk": False, "estimated_cost_weight": 7, "confidence_score": 1.0, "router": {"model": "haiku", "llm_calls": 1}, "notes": [],
+        "constraints": {"max_tool_rounds": 0, "max_output_tokens": 4000, "allowed_tools": [], "disabled_tools": [], "tools_by_agent": {}, "model_override": "sonnet"},
+        "memory_gate": {"decision": "allowed", "mode": "on", "gated_agents": [], "reason": "test", "rules": []},
+        "decomposition": {"decomposed": False, "sub_task_count": 1, "sub_tasks": [], "reason": "test", "llm_calls": 0},
+        "parallel_execution": None,
+    }
+
+    def test_no_plan_records_the_audit_row_exactly_as_before(self):
+        recorded = mock.AsyncMock(return_value=(1, None))
+        with mock.patch.object(cso_agent.audit_module, "record_response", recorded):
+            self.ask()
+        self.assertNotIn("execution_meta", recorded.await_args.kwargs)
+
+    def test_a_ready_plan_is_recorded_in_the_audit_rows_telemetry(self):
+        recorded = mock.AsyncMock(return_value=(1, None))
+        with mock.patch.object(cso_agent.audit_module, "record_response", recorded):
+            self.ask(execution_plan=self.READY_PLAN)
+        meta = recorded.await_args.kwargs["execution_meta"]
+        self.assertEqual(meta["chief_of_staff"]["plan"]["query_type"], "scientific")
+        self.assertEqual(meta["chief_of_staff"]["plan"]["selected_agents"], ["cso"])
+        self.assertTrue(meta["chief_of_staff"]["enforced"])
+
+    def test_the_plan_never_offers_or_removes_a_tool_because_the_cso_has_none(self):
+        # Confirms the CSO's own claim (its docstring, and cso_agent.get_cso_result's): a plan that disables, say, save_memory has nothing to act on here.
+        disabling_plan = {**self.READY_PLAN, "constraints": {**self.READY_PLAN["constraints"], "disabled_tools": ["save_memory", "search_memory"]}}
+        result, calls = self.ask(execution_plan=disabling_plan)
+        self.assertNotIn("tools", calls[0])  # the model is offered no tool whether or not a plan tried to disable one
+        self.assertFalse(result.redirected)
+
+    def test_a_non_ready_plan_is_recorded_as_not_enforced(self):
+        refused = {**self.READY_PLAN, "status": "refused", "selected_agents": []}
+        recorded = mock.AsyncMock(return_value=(1, None))
+        with mock.patch.object(cso_agent.audit_module, "record_response", recorded):
+            self.ask(execution_plan=refused)
+        self.assertFalse(recorded.await_args.kwargs["execution_meta"]["chief_of_staff"]["enforced"])
+
+    def test_a_malformed_plan_never_breaks_the_answer_or_the_audit_row(self):
+        for bad in (None, "not a plan", 5, {}, {"status": "ready"}):
+            recorded = mock.AsyncMock(return_value=(1, None))
+            with mock.patch.object(cso_agent.audit_module, "record_response", recorded):
+                result, _ = self.ask(execution_plan=bad)
+            self.assertFalse(result.redirected, repr(bad))
+            recorded.assert_awaited_once()
+
+
 class VaccineQuestionTests(CsoCase):
     def test_an_oral_tilv_vaccine_question_is_answered_by_the_model_in_the_five_sections(self):
         result, calls = self.ask()
