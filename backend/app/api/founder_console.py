@@ -21,7 +21,7 @@ HONEST LIMITS (what each number really is)
   * Agent ``processing``: only an agent seated in a council session that is RUNNING now. The backend keeps no registry of in-flight direct calls (/api/cao and the like), so one of those shows idle.
     ``waiting_approval``: the agent has an authorization request nobody has decided yet. ``last_activity``: its newest AgentAuditLog row (Dr. Aqua writes audit rows only when the Chief of Staff
     integration is on). The kill switch is not shown: the three statuses have no "killed".
-  * CSO and Chief of Staff are listed with ``live: false`` as the brief asks, although the backend has /api/cso: flip ``live`` in ROSTER when the console should show them as live.
+  * Every agent in ROSTER is now ``live: true`` (the CSO and the Chief of Staff were flipped when their chat was wired into the console). ``live`` is what the console's composer obeys: set it to false to show an agent as planned again.
   * ``active_queries``: boardroom jobs queued or running plus council sessions running, in this process.
   * Tokens: input + output tokens from AgentAuditLog.executionMeta (executor, council and consultation rows), UTC day and calendar month. Direct /api/cao-style answers record no token counts, so
     they are not in it. A boardroom session's own token count is an estimate that overlaps those rows, so it is not added.
@@ -73,8 +73,8 @@ ROSTER: tuple[dict[str, Any], ...] = (
     {"name": "CTO", "agent_id": "cto", "live": True},
     {"name": "CMO", "agent_id": "cmo", "live": True},
     {"name": "Dr. Aqua", "agent_id": "dr_aqua", "live": True, "role": "Customer-facing aquaculture assistant"},
-    {"name": "CSO", "agent_id": "cso", "live": False},
-    {"name": "Chief of Staff", "agent_id": None, "live": False, "role": "Orchestration and planning"},
+    {"name": "CSO", "agent_id": "cso", "live": True},  # POST /api/cso (key INTERNAL_CSO_KEY); the role is the registry's "Chief Science Officer"
+    {"name": "Chief of Staff", "agent_id": "cos", "live": True, "role": "Chief of Staff & Strategic Advisor"},  # Phase 1: POST /api/cos (a conversation; the orchestration side is unchanged)
 )
 
 

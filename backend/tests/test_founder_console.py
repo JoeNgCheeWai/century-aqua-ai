@@ -222,15 +222,16 @@ class AgentsStatusTests(ConsoleCase):
         for agent in self.get("/api/agents/status").json()["agents"]:
             self.assertEqual(set(agent), {"name", "role", "status", "current_query", "last_activity", "live"}, agent["name"])
 
-    def test_cso_and_chief_of_staff_are_not_live_and_the_five_backend_agents_are(self):
+    def test_every_agent_in_the_roster_is_live_including_the_cso_and_the_chief_of_staff(self):
         live = {name: a["live"] for name, a in self.agents().items()}
-        self.assertEqual(live, {"CAO": True, "COO": True, "CTO": True, "CMO": True, "Dr. Aqua": True, "CSO": False, "Chief of Staff": False})
+        self.assertEqual(live, {"CAO": True, "COO": True, "CTO": True, "CMO": True, "Dr. Aqua": True, "CSO": True, "Chief of Staff": True})
 
     def test_the_roles_come_from_the_registry(self):
         agents = self.agents()
         self.assertEqual((agents["CAO"]["role"], agents["COO"]["role"], agents["CTO"]["role"]), ("Chief Aquaculture Officer", "Chief Operating Officer", "Chief Technology Officer"))
         self.assertEqual(agents["CMO"]["role"], "Chief Marketing & Media Officer")
         self.assertEqual((agents["CSO"]["role"], agents["Dr. Aqua"]["role"]), ("Chief Science Officer", "Customer-facing aquaculture assistant"))
+        self.assertEqual(agents["Chief of Staff"]["role"], "Chief of Staff & Strategic Advisor")
 
     def test_an_agent_with_no_activity_is_idle_with_no_query_and_no_last_activity(self):
         agent = self.agents()["CAO"]
@@ -263,11 +264,15 @@ class AgentsStatusTests(ConsoleCase):
         self.assertEqual(self.agents()["CAO"]["current_query"], "newer question")
 
     def test_agents_that_are_not_live_are_never_looked_up_and_never_busy(self):
-        self.store.running = [{"participatingAgents": ["cso", "cao"], "query": "q", "startedAt": NOW_}]
-        self.store.activity = {"cso": {"last_activity": NOW_, "pending_authorizations": 5}}
-        agents = self.agents()
-        self.assertEqual((agents["CSO"]["status"], agents["CSO"]["current_query"], agents["CSO"]["last_activity"]), ("idle", None, None))
-        self.assertEqual(self.store.calls[0], ("agent_snapshot", ["cao", "coo", "cto", "cmo", "dr_aqua"]))
+        # Every real agent is live now, so a planned stand-in is added to the roster to keep this rule pinned.
+        planned = fc.ROSTER + ({"name": "Planned Agent", "agent_id": "planned", "live": False},)
+        self.store.running = [{"participatingAgents": ["planned", "cao"], "query": "q", "startedAt": NOW_}]
+        self.store.activity = {"planned": {"last_activity": NOW_, "pending_authorizations": 5}}
+        with mock.patch.object(fc, "ROSTER", planned):
+            agents = self.agents()
+        self.assertEqual((agents["Planned Agent"]["status"], agents["Planned Agent"]["current_query"], agents["Planned Agent"]["last_activity"]), ("idle", None, None))
+        self.assertFalse(agents["Planned Agent"]["live"])
+        self.assertEqual(self.store.calls[0], ("agent_snapshot", ["cao", "coo", "cto", "cmo", "dr_aqua", "cso", "cos"]))
 
     def test_the_question_preview_is_cut_and_masked(self):
         long_query = f"Contact jane.doe@example.com about {FAKE_SECRET} " + "x" * 400
