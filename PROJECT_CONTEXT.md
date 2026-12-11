@@ -1,5 +1,64 @@
 # Century Aqua AI (CAIP) - Architect's Blueprint
 
+## Build Status (Updated: 2026-12-11)
+
+This section is the ground truth, verified by direct file reads, import/usage searches and git history (not inferred from other docs). It supersedes anything below that conflicts with it. The rest of this file was last substantively updated **Nov 17, 2026**, which is **before all orchestration-layer work began** (first orchestration commit `d4dc514`, Dec 7) — treat Sections 1-17 below as historical/Phase 1-2 context, not current architecture, wherever they touch routing, memory or self-tuning.
+
+### ✅ Built and Live in Production
+- **Agents:** CAO, COO, CMO, CTO (Expert/Senior level), CSO, CoS, Dr. Aqua — all have direct, working internal endpoints (`/api/cao`, `/api/coo`, `/api/cmo`, `/api/cto`, `/api/cso`, `/api/cos`, `/api/dr_aqua`), each gated by its own `INTERNAL_*_KEY`.
+- **Semantic RAG:** Pinecone `knowledge_base` namespace, 176+ vectors as of the last ingestion run, cross-domain retrieval (`app/rag/knowledge_retriever.py`), live-tested end to end with real PMIDs from PubMed.
+- **Episodic Memory:** Postgres `ExecutiveMemory` table + Pinecone `executive_memory` namespace, shadow-governed by the Memory Controller, **role-scoped (by `role`: cao/coo/cmo/cto/cso/ceo), not user-scoped** — the table has no `userId`/tenant column.
+- **Epistemic Memory (partial):** Confidence scoring with source-reliability weighting is active, in `app/memory/controller.confidence()` (`source_weight × recency × verification × usage`, capped at 0.99). Cross-agent conflict detection is **not** part of this (see "Not Built" below).
+- **Predictive Memory (partial):** Forecasting/tracking is built in `app/agents/prediction_tools.py` (`record_prediction`), but the records are stored in an **ephemeral local JSON file**, not Postgres — a critical issue, see below.
+- **CoS Routing:** `agents_for_query()` in `app/rag/knowledge_retriever.py` is **keyword-based** (a hardcoded `DOMAIN_KEYWORDS` dict per agent), **not** semantic/Haiku-based. It decides which agents' knowledge libraries to cross-search, not which model routes the request.
+- **Scheduled Fetcher:** COO-prioritized, twice-weekly (Tuesday/Friday, 02:00 UTC), writes to the Postgres `IngestionAudit` table for audit logging. Commit `94d0a59`.
+- **Simple Orchestrator:** `app/orchestration/orchestrator_agent.py`, a keyword-regex classifier (`classify_query`), live via `POST /api/orchestrate/execute` and `POST /api/council`.
+- **Memory Controller:** Active in **shadow mode** (`MEMORY_CONTROLLER_MODE=shadow` in `render.yaml` for both services) — judges and logs every memory read/write, never blocks one.
+
+### 🔌 Built but Gated Off (feature flags are `false` in `render.yaml`)
+All of the following are fully coded and covered by passing tests, but their only entry point (`chief_of_staff.orchestrate_request`) is unreachable in production because `ENABLE_CHIEF_OF_STAFF` and every per-endpoint flag (`_CAO`, `_COO`, `_CMO`, `_DR_AQUA`) are set to `"false"` on both the production and staging Render services:
+- **Chief of Staff** (`app/orchestration/chief_of_staff.py`): the real Haiku-based semantic router, task decomposition, shared context and synthesis.
+- **Agent Registry** (`app/orchestration/agent_registry.py`): agent capabilities/costs/tiers table — imported only by the CoS pilot.
+- **Parallel Executor** (`app/orchestration/parallel_executor.py`): async task execution for decomposed plans — imported only by the CoS pilot.
+- **Shared Context Store** (`app/orchestration/shared_context.py`): cross-agent working memory for one request — imported only by the CoS pilot.
+- **Synthesizer** (`app/orchestration/synthesizer.py`): multi-agent output synthesis — imported only by the CoS pilot.
+- **Optimization Engine** (`app/orchestration/optimization_engine.py`): self-tuning feedback loop; its 24-hour background learning cycle DOES run unconditionally at startup, but its output (tuned constraints) is only ever read by the gated Chief of Staff.
+- **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): fully implemented and chained all the way to a real retrieval call (`cto_agent.tuned_retrieval`) and the memory write gate (`salience_floor`), but its only caller is the gated Chief of Staff.
+
+### ❌ Not Built
+- **Epistemic cross-agent conflict detection:** explicitly deferred, per `backend/docs/epistemic_memory_design.md` §10 ("Out of scope for v1"). No automated function that finds contradicting memories exists anywhere in the codebase; `disputed` is set by a person only.
+- **Predictive scenario modeling:** only a `scenarios` JSON field exists in some agents' own prompt-level output format. There is no dedicated scenario-modeling engine.
+
+### ⚠️ Critical Issues
+- **Predictive memory storage:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. Needs migration to Postgres before it can be relied on.
+- **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system.
+
+### Git Commits (orchestration-layer build sequence)
+- `d4dc514` (Dec 7) — Phase 1: Chief of Staff routing layer, Haiku-based query classification
+- `9c0273b` (Dec 7) — Phase 2: Task Decomposition and Parallel Execution Engine
+- `ba4f9d9` (Dec 7) — Phase 3: Shared Context Store & Synthesis Engine
+- `41ba4ed` — Memory Controller integration for epistemic calibration
+- `d02b5ae` — Predictive Memory Input Layer
+- `25bf968` — The Great Wiring: integrate CoS, Memory Controller and Predictive Input
+- `19ae15e` (Dec 8) — Gaussian Optimizer (Optimizer Control Plane) for self-tuning RAG and memory parameters
+- `7618584` (Dec 9) — Gaussian-tuned retrieval threshold and memory salience floor
+- `367f7b8` — CTO Expert Upgrade (junior → senior/expert software engineer)
+- `aa05280` (Dec 11) — 10-Day Scheduled Fetcher with `IngestionAudit`
+- `94d0a59` (Dec 11) — Wire COO prioritizer into the sustainable fetcher
+
+### Roadmap / Planned, Not Yet Built or Reflected in Code
+These appear in `BUILD_LOG.md` (dated Dec 1, 2026) as intentions, not as implemented architecture. Nothing in `backend/app` currently calls a non-Claude model or runs outside the Vercel/Render cloud deployment:
+- **Dual-zone deployment (planned):** a Zone B cloud deployment (the current Vercel/Render setup, built and live) plus a planned Zone A local deployment (Lenovo PGX hardware) for a possible future Tier 4 consultation path and an internal knowledge base, linked by Cloudflare Tunnels. This is a roadmap idea, not present in the codebase today.
+- **A non-Claude model tier (planned):** `app/agents/model_tiers.py` maps every tier (`haiku`, `sonnet`, `opus`) exclusively to Claude model ids; no other model provider is called anywhere in the backend today. ("Qwen" currently appears only as the name of the CTO's prompt communication *style* in `app/prompts/role_protocols.py`, not as a model actually invoked.) A hybrid-model strategy (e.g. a cheaper model for Tier 1-2) is a roadmap idea, not a built capability.
+
+### What's Next (Strategic Decision Required)
+The orchestration layer is fully built but gated off. Three options, not yet decided:
+1. **Enable Chief of Staff now:** flip `ENABLE_CHIEF_OF_STAFF=true` (and the per-endpoint flags) to activate Haiku semantic routing, task decomposition, shared context and the Gaussian Optimizer.
+2. **Fix critical issues first:** migrate predictive memory from the ephemeral JSON file to Postgres, build cross-agent conflict detection, then enable.
+3. **Gradual enablement:** turn the Chief of Staff on in a shadow-only mode first (log what it would route/tune without acting on it), compare against the live keyword router, then flip to active.
+
+---
+
 ## 1. Project Overview
 Century Aqua AI is a multi-agent AI platform for the aquaculture industry. It features a "Gatekeeper" agent for routing and a "Specialist" agent (Dr. Aqua) for expert, neutral aquaculture advice. The platform includes a Next.js frontend with a dark "bio-tech" UI and a FastAPI backend.
 
