@@ -76,7 +76,8 @@ class PredictionCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def stored(self):
-        return self.h.store.load()["predictions"]
+        """{prediction_id: entry} from the fake Postgres prediction store (predictions moved out of the JSON file on Dec 11, 2026)."""
+        return {pid: row.context for pid, row in self.h.predictions.rows.items()}
 
     def outcome(self, role="cao", tier="enterprise", sources=("Doc A (2024)", "Doc B")):
         return exec_tools.ExecOutcome(role, user_tier=tier, user_id="u1", rag_sources=list(sources))
@@ -252,7 +253,8 @@ class StorageTests(PredictionCase):
         self.call()
         data = json.loads(self.h.store.path.read_text(encoding="utf-8"))
         self.assertEqual(data["sources"]["Doc A (2024)"]["factor"], 0.9)
-        self.assertEqual(len(data["predictions"]), 1)
+        self.assertEqual(data["predictions"], {})  # the JSON section still exists (ParamStore's fixed schema) but is never written to any more
+        self.assertEqual(len(self.stored()), 1)  # the prediction itself is in Postgres (the fake store)
 
     def test_the_decision_is_audited_without_the_forecast_text(self):
         self.call()
@@ -465,7 +467,11 @@ class EpistemicTagTests(PredictionCase):
         self.assertTrue(self.h.controller.tag_confidence(pid, 70))
         self.assertFalse(self.h.controller.tag_confidence(pid, 10))
         self.assertEqual(self.stored()[pid]["confidence_pct"], 70)
-        self.h.store.update(lambda d: d["predictions"][pid].update(status="resolved", confidence_pct=None))
+        import dataclasses
+
+        row = self.h.predictions.rows[pid]
+        row.context.update(status="resolved", confidence_pct=None)
+        self.h.predictions.rows[pid] = dataclasses.replace(row, status="resolved_correct")
         self.assertFalse(self.h.controller.tag_confidence(pid, 99))
         for bad in (-1, 101, None, True, "x", 5.5):
             self.assertFalse(self.h.controller.tag_confidence(pid, bad), repr(bad))
@@ -535,7 +541,8 @@ class ThresholdResolutionTests(PredictionCase):
     def test_the_daily_cycle_resolves_a_stored_threshold_from_farm_data_and_moves_the_weight(self):
         pid, due = self.make(source="Cycle Doc", confidence=90)
         outcomes = {pid: 2.5}  # the farm data: ammonia was 2.5 mg/L, so "Ammonia < 1.0 mg/L" did not hold
-        controller = mc.MemoryController(store=self.h.store, outcome=lambda p: outcomes.get(p["id"]), audit=self.h.audit.append, episodes=lambda owner: [])
+        controller = mc.MemoryController(store=self.h.store, outcome=lambda p: outcomes.get(p["id"]), audit=self.h.audit.append, episodes=lambda owner: [],
+                                         predictions=self.h.predictions)  # the SAME fake prediction store, or this would reach the real database
         engine = oe.OptimizationEngine(store=self.h.store, history=lambda: [], audit=self.h.audit.append, claims=lambda: {}, memory=controller)
         with mock.patch.dict(os.environ, {oe.MODE_ENV: "on", mc.MODE_ENV: "on"}):
             early = engine.learn(now=due - timedelta(hours=2))

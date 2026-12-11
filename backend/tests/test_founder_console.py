@@ -305,7 +305,18 @@ class AgentsStatusTests(ConsoleCase):
 
 
 # ================================================================================================ 1d. GET /api/system/pulse
+EMPTY_PREDICTION_STATS = {"total": 0, "open": 0, "resolved_correct": 0, "resolved_incorrect": 0, "expired": 0, "accuracy_rate": None, "by_agent": {}}
+
+
 class SystemPulseTests(ConsoleCase):
+    def setUp(self):
+        super().setUp()
+        # Predictions moved out of the parameter file into Postgres on Dec 11, 2026 (app/governance/prediction_store.py): a zero baseline here,
+        # so these tests never depend on what real rows happen to be in the shared database, like every other prediction-free pulse test.
+        patcher = mock.patch("app.governance.prediction_store.get_prediction_stats", return_value=dict(EMPTY_PREDICTION_STATS))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def pulse(self):
         response = self.get("/api/system/pulse")
         self.assertEqual(response.status_code, 200, response.text)
@@ -368,14 +379,21 @@ class SystemPulseTests(ConsoleCase):
                 self.assertEqual(self.pulse()["gaussian_optimizer"]["status"], shown, mode)
 
     def test_predictions_are_counted_by_status(self):
-        self.write_params(predictions={"p1": {"status": "open"}, "p2": {"status": "open"}, "p3": {"status": "resolved"}, "p4": {"status": "expired"}, "p5": "junk"})
-        memory = self.pulse()["memory_controller"]
+        # Dec 11, 2026: predictions moved out of the parameter file into Postgres (app/governance/prediction_store.py).
+        stats = {"total": 5, "open": 2, "resolved_correct": 1, "resolved_incorrect": 0, "expired": 1, "accuracy_rate": 1.0, "by_agent": {"cao": 5}}
+        with mock.patch("app.governance.prediction_store.get_prediction_stats", return_value=stats):
+            memory = self.pulse()["memory_controller"]
         self.assertEqual((memory["predictions_pending"], memory["predictions_resolved"]), (2, 1))
 
     def test_an_unreadable_parameter_file_reads_as_nothing_learned_not_an_error(self):
         self.params.path.write_text("{not json", encoding="utf-8")
         body = self.pulse()
         self.assertEqual((body["gaussian_optimizer"]["parameters_adjusted"], body["memory_controller"]["predictions_pending"]), (0, 0))
+
+    def test_a_prediction_database_problem_reads_as_zero_never_a_503(self):
+        with mock.patch("app.governance.prediction_store.get_prediction_stats", side_effect=RuntimeError("boom")):
+            memory = self.pulse()["memory_controller"]
+        self.assertEqual((memory["predictions_pending"], memory["predictions_resolved"]), (0, 0))
 
     def test_a_database_problem_is_a_503_never_zero_tokens(self):
         self.store.fail = RuntimeError("boom password=hunter2")

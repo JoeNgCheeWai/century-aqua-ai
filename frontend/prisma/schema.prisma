@@ -437,6 +437,43 @@ model IngestionAudit {
   @@index([fetchDate])
 }
 
+// PREDICTIVE MEMORY (the orchestration layer's forecast tracking, app/governance/prediction_store.py): one row per forecast an executive logged through
+// record_prediction (app/agents/prediction_tools.py), formally tracked so it can be checked against real farm data after its resolution date and used to
+// calibrate how far the source behind it is trusted. Replaces the PRE-Dec-11-2026 storage in backend/var/orchestration_params.json's "predictions" section,
+// which did not survive a Render redeploy. Source reliability factors ("sources") and distilled rules ("rules") are UNCHANGED: they stay in that JSON file
+// (see app/orchestration/memory_controller.py) -- only the predictions themselves, the durable forecasts, move to Postgres.
+model Prediction {
+  id             String    @id @default(uuid())
+  // Who made the forecast: cao, coo, cmo, cso or cto (the orchestration layer's agent ids, never a tool argument -- set by code).
+  agentRole      String
+  // "threshold" (an inequality: "Ammonia < 1.0 mg/L", no tolerance) or "target" (an "=" outcome with a required tolerance). See prediction_tools.parse_outcome.
+  predictionType String
+  // The metric's slug (e.g. "ammonia", "harvest_weight"), the same snake_case parameter prediction_tools._slug derives from the outcome's wording.
+  metric         String
+  // The threshold/target number from the measurable outcome ("Ammonia < 1.0 mg/L" -> 1.0). Never a label or boolean outcome: those are not stored here.
+  predictedValue Float
+  unit           String?
+  // Only for a "threshold" prediction: a duplicate of predictedValue under the name the admin stats and the operator comparison read by.
+  threshold      Float?
+  // When the forecast can be checked. At least an hour ahead of when it was logged, and within the controller's horizon (MAX_RESOLUTION_DAYS).
+  targetDate     DateTime
+  status         String    @default("open") // open | resolved_correct | resolved_incorrect | expired
+  // The measured value the prediction was checked against, once resolved (from a FarmRecord, or a person's own input).
+  actualValue    Float?
+  resolvedAt     DateTime?
+  // The finished answer's OWN stated confidence (0-100), tagged in by prediction_tools.finalize after the answer is parsed. Never set by the tool call itself.
+  confidence     Float?
+  // Everything else prediction_tools and the memory controller attach: the claim text, the tolerance, the condition, the sources used, farm records read,
+  // the query id, the user tier, the owning user id, and (once resolved) the accuracy score and whether the source's weight update has run.
+  context        Json?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([agentRole])
+  @@index([status])
+  @@index([targetDate])
+}
+
 // EXECUTIVE EPISODIC MEMORY: a lesson, operational rule or critical insight the executives chose to keep, found again by meaning in later chats.
 // The row is the record; the vector that finds it lives in Pinecone under vectorId (a hash of role + title + insight, so the same lesson is
 // stored once). role is CAO, CTO, COO, CMO or CEO, a plain string checked in code like the other agent fields above.

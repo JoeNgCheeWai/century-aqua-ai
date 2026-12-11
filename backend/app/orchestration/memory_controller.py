@@ -25,8 +25,12 @@ SAFETY.
     open (and expires after EXPIRE_AFTER_DAYS) and moves nothing: "Calibration needs outcome data".
   * The write gate FAILS OPEN on its own error (a lesson is never lost to the gate's bug, as in app/memory/controller.py) and CLOSED on an unknown query type or agent.
 
-PERSISTENCE. No new table and no migration. Predictions, distilled rules and source factors live in the Phase 4 parameters file (optimization_engine.ParamStore: sections
-``predictions``, ``rules`` and ``sources``). There is no separate epistemic_weights.json: a second file would hold a second, conflicting weight for the same source.
+PERSISTENCE. Distilled rules and source factors live in the Phase 4 parameters file (optimization_engine.ParamStore: sections ``rules`` and ``sources``). There is no
+separate epistemic_weights.json: a second file would hold a second, conflicting weight for the same source. PREDICTIONS THEMSELVES (Dec 11, 2026) live in Postgres
+(table ``Prediction``, app/governance/prediction_store.py), not in that file: a local JSON file on Render's free plan does not survive a redeploy, and a lost
+forecast is exactly the failure predictive memory must not have. This class still owns every RULE about a prediction (validation, tier gating, scoring, the
+shadow/off/on modes); it now PERSISTS one through ``self.predictions`` (a prediction_store module, injectable like every other data source) instead of
+``self.store``. The business-layer ENTRY shape (claim, tolerance, condition, sources, confidence...) is unchanged and travels as the stored row's ``context``.
 
 TENANTS. ExecutiveMemory has no user or tenant column (the design doc's decision 3: single-tenant, executive pool only). So rules are filed under an OWNER: a tenant user's rules come only from
 episodes handed in for that user, and the shared executive pool is consolidated under POOL_USER_ID. A tenant id with no episode source distils nothing: it is never given the pool's raw rows.
@@ -54,7 +58,9 @@ from typing import Any, Callable
 
 from app.agents import registry as live_registry
 from app.governance import db
+from app.governance import prediction_store as default_predictions
 from app.memory import controller as ctl
+from app.models.prediction import Prediction as PredictionRow
 from app.orchestration.orchestrator_agent import normalize_tier
 
 logger = logging.getLogger(__name__)
@@ -418,6 +424,26 @@ def _valid_metric(metric: Any) -> dict[str, str] | None:
     return None if not kind or not parameter else {"kind": kind, "parameter": parameter, **({"site": site} if site else {})}
 
 
+def _entry_to_row(prediction_id: str, entry: dict[str, Any], checked_condition: dict[str, Any] | None, checked_metric: dict[str, str] | None, stored: Any,
+                   pct: int | None, due: datetime) -> PredictionRow:
+    """
+    The TYPED Postgres columns for one prediction ENTRY (the business-layer dict record_prediction already builds): a thin, advisory view for
+    GET /api/admin/prediction-stats and simple filtering. ``entry`` itself -- the real source of truth for every rule this module enforces --
+    travels unchanged as ``context``. PURE.
+    """
+    tagged_unit = _text((entry.get("metadata") or {}).get("unit"), 20) if isinstance(entry.get("metadata"), dict) else None
+    if checked_condition is not None:
+        kind, predicted_value, unit, threshold = "threshold", checked_condition["threshold"], checked_condition.get("unit") or tagged_unit, checked_condition["threshold"]
+    elif _number(stored) is not None:
+        kind, predicted_value, unit, threshold = "target", float(stored), tagged_unit, None
+    else:  # a plain bool or a short label: not reachable through prediction_tools.py today, but the lower-level API still accepts it
+        kind, predicted_value, unit, threshold = "trend", (1.0 if stored is True else 0.0), None, None
+    metric = (checked_metric or {}).get("parameter") or "unspecified"
+    return PredictionRow(id=prediction_id, agent_role=entry.get("agent_id") or "unknown", prediction_type=kind, metric=metric,
+                         predicted_value=predicted_value, unit=unit, threshold=threshold, target_date=due, status="open",
+                         confidence=float(pct) if pct is not None else None, context=entry)
+
+
 def _default_audit(entry: dict[str, Any]) -> None:
     """Log the decision and, when a database is configured, write it to AdminAuditLog (action orchestration_memory; never memory text). Blocking. NEVER raises."""
     _log_only(entry)
@@ -435,7 +461,10 @@ def _default_audit(entry: dict[str, Any]) -> None:
 class MemoryController:
     """
     The orchestration memory controller (see the module note). Every data source is injectable so it is tested with no database and no model:
-      store       a ParamStore (optimization_engine): the JSON file that holds ``predictions``, ``rules`` and ``sources``
+      store       a ParamStore (optimization_engine): the JSON file that holds ``rules`` and ``sources`` (NOT predictions: see ``predictions`` below)
+      predictions a prediction_store module (or a fake with the same five functions) PERSISTING one Prediction row in Postgres: record_prediction,
+                  get_prediction, get_open_predictions, get_predictions_due, resolve_prediction, update_context, expire_prediction, count_open_predictions,
+                  get_prediction_stats (default: app.governance.prediction_store, the real table)
       episodes    callable(owner) -> raw episode rows                     (default: the executive pool in ExecutiveMemory)
       outcome     callable(prediction) -> the actual value, or None       (default: the first matching FarmRecord on or after the resolution date)
       archiver    callable(vector_id, actor, reason) -> bool              (default: app.memory.controller.archive: a SOFT archive)
@@ -443,12 +472,14 @@ class MemoryController:
     """
 
     def __init__(self, store: Any = None, episodes: Callable[[str], list[dict[str, Any]]] | None = None, outcome: Callable[[dict[str, Any]], Any] | None = None,
-                 archiver: Callable[[str, str, str], bool] | None = None, audit: Callable[[dict[str, Any]], None] | None = None) -> None:
+                 archiver: Callable[[str, str, str], bool] | None = None, audit: Callable[[dict[str, Any]], None] | None = None,
+                 predictions: Any = None) -> None:
         if store is None:
             from app.orchestration.optimization_engine import ParamStore  # imported here: that module imports this one
 
             store = ParamStore()
         self.store = store
+        self.predictions = predictions or default_predictions
         self._episodes = episodes or fetch_pool_episodes
         self._outcome = outcome or fetch_farm_outcome
         self._archiver = archiver or _archive_default
@@ -533,12 +564,15 @@ class MemoryController:
         if current == "shadow":
             self.record("shadow_prediction", prediction_id=prediction_id, source=source, resolution_date=due.isoformat())
             return prediction_id
-
-        def add(data: dict[str, Any]) -> None:
-            if sum(1 for p in data["predictions"].values() if isinstance(p, dict) and p.get("status") == "open") >= MAX_OPEN_PREDICTIONS:
+        try:
+            if self.predictions.count_open_predictions() >= MAX_OPEN_PREDICTIONS:
                 raise MemoryControlError(f"{MAX_OPEN_PREDICTIONS} predictions are already waiting to be resolved")
-            data["predictions"][prediction_id] = entry
-        self.store.update(add)
+            row = _entry_to_row(prediction_id, entry, checked_condition, checked, stored, pct, due)
+            self.predictions.record_prediction(row)
+        except MemoryControlError:
+            raise
+        except Exception as exc:
+            raise MemoryControlError(f"the prediction could not be stored ({type(exc).__name__})") from exc
         self.record("prediction_recorded", prediction_id=prediction_id, source=source, resolution_date=due.isoformat(), numeric=_number(stored) is not None)
         return prediction_id
 
@@ -551,16 +585,14 @@ class MemoryController:
         pct = confidence_pct if isinstance(confidence_pct, int) and not isinstance(confidence_pct, bool) and 0 <= confidence_pct <= 100 else None
         if pct is None or not isinstance(prediction_id, str) or prediction_id.startswith("shadow-") or mode() != "on":
             return False
-        done: list[bool] = []
-
-        def tag(data: dict[str, Any]) -> None:
-            entry = data["predictions"].get(prediction_id)
-            if isinstance(entry, dict) and entry.get("status") == "open" and entry.get("confidence_pct") is None:
-                entry["confidence_pct"] = pct
-                entry["metadata"] = {**(entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}), "confidence_tagged": True}
-                done.append(True)
         try:
-            self.store.update(tag)
+            row = self.predictions.get_prediction(prediction_id)
+            entry = row.context if row is not None else None
+            if row is None or row.status != "open" or not isinstance(entry, dict) or entry.get("confidence_pct") is not None:
+                return False
+            entry["confidence_pct"] = pct
+            entry["metadata"] = {**(entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}), "confidence_tagged": True}
+            done = self.predictions.update_context(prediction_id, entry, confidence=float(pct))
         except Exception as exc:
             logger.error("memory_controller: a confidence could not be tagged (%s)", type(exc).__name__)
             return False
@@ -569,19 +601,22 @@ class MemoryController:
         return bool(done)
 
     def get_prediction(self, prediction_id: Any) -> dict[str, Any] | None:
-        entry = self.store.load()["predictions"].get(prediction_id) if isinstance(prediction_id, str) else None
-        return copy.deepcopy(entry) if isinstance(entry, dict) else None
+        if not isinstance(prediction_id, str):
+            return None
+        try:
+            row = self.predictions.get_prediction(prediction_id)
+        except Exception as exc:
+            logger.error("memory_controller: a prediction could not be read (%s)", type(exc).__name__)
+            return None
+        return copy.deepcopy(row.context) if row is not None and isinstance(row.context, dict) else None
 
     def due_predictions(self, now: Any = None, limit: int = MAX_PER_CYCLE) -> list[dict[str, Any]]:
         """Predictions whose RESOLUTION DATE HAS PASSED and that still need work: OPEN ones, plus RESOLVED ones whose weight update never ran (a crash between the two steps).
         Oldest first, at most ``limit``. A prediction before its date is never returned."""
-        moment, found = _now(now), []
-        for entry in self.store.load()["predictions"].values():
-            due = _naive_utc(entry.get("resolution_date")) if isinstance(entry, dict) else None
-            if due is None or due > moment:
-                continue
-            if entry.get("status") == "open" or (entry.get("status") == "resolved" and not entry.get("weight_applied")):
-                found.append(copy.deepcopy(entry))
+        moment = _now(now)
+        rows = self.predictions.get_predictions_due(moment, ("open", "resolved_correct", "resolved_incorrect"))
+        found = [copy.deepcopy(row.context) for row in rows if isinstance(row.context, dict) and
+                 (row.context.get("status") == "open" or (row.context.get("status") == "resolved" and not row.context.get("weight_applied")))]
         return sorted(found, key=lambda e: (e["resolution_date"], e["id"]))[:limit]
 
     def outcome_for(self, prediction: dict[str, Any]) -> Any:
@@ -622,12 +657,13 @@ class MemoryController:
             self.record("shadow_resolution", prediction_id=prediction_id, accuracy=accuracy, source=entry["source_id"])
             return accuracy
         shown = actual_outcome if isinstance(actual_outcome, (bool, int, float)) else str(actual_outcome)[:100]
-
-        def mark(data: dict[str, Any]) -> None:
-            stored = data["predictions"].get(prediction_id)
-            if isinstance(stored, dict) and stored.get("status") == "open":
-                stored.update(status="resolved", accuracy=accuracy, actual=shown, resolved_at=moment.isoformat(), weight_applied=False)
-        self.store.update(mark)
+        entry.update(status="resolved", accuracy=accuracy, actual=shown, resolved_at=moment.isoformat(), weight_applied=False)
+        try:
+            ok = self.predictions.resolve_prediction(prediction_id, _number(shown), "resolved_correct" if accuracy >= CONFIRMED_AT else "resolved_incorrect", context=entry)
+        except Exception as exc:
+            raise MemoryControlError(f"the prediction could not be resolved ({type(exc).__name__})") from exc
+        if not ok:  # resolved by a concurrent call between our read and this write: that call's result stands
+            logger.warning("memory_controller: prediction %s was already resolved by another caller", prediction_id)
         self.record("prediction_resolved", prediction_id=prediction_id, source=entry["source_id"], accuracy=accuracy, claimed_confidence=entry.get("confidence_pct"))
         return accuracy
 
@@ -676,31 +712,36 @@ class MemoryController:
         return result
 
     def mark_weight_applied(self, prediction_id: Any) -> None:
-        """Record that a RESOLVED prediction's weight update has run (so it is never applied twice), and prune old finished predictions beyond KEEP_RESOLVED."""
-        def change(data: dict[str, Any]) -> None:
-            entry = data["predictions"].get(prediction_id)
-            if isinstance(entry, dict) and entry.get("status") == "resolved":
-                entry["weight_applied"] = True
-            finished = sorted((p for p in data["predictions"].values() if isinstance(p, dict) and p.get("status") in ("resolved", "expired") and
-                               (p.get("weight_applied") or p.get("status") == "expired")), key=lambda p: str(p.get("resolution_date")))
-            for old in finished[: max(0, len(finished) - KEEP_RESOLVED)]:
-                data["predictions"].pop(old.get("id"), None)
-        self.store.update(change)
+        """Record that a RESOLVED prediction's weight update has run, so it is never applied twice. Postgres holds every resolved row (unlike the old
+        JSON file, nothing needs pruning to stay small): KEEP_RESOLVED no longer bounds anything here."""
+        try:
+            row = self.predictions.get_prediction(prediction_id)
+            entry = row.context if row is not None else None
+            if row is None or row.status not in ("resolved_correct", "resolved_incorrect") or not isinstance(entry, dict) or entry.get("status") != "resolved":
+                return
+            entry["weight_applied"] = True
+            self.predictions.update_context(prediction_id, entry)
+        except Exception as exc:
+            logger.error("memory_controller: the weight-applied flag could not be set (%s)", type(exc).__name__)
 
     def expire_stale(self, now: Any = None) -> list[str]:
         """Mark OPEN predictions whose resolution date passed more than EXPIRE_AFTER_DAYS ago with no outcome as expired (they move no weight: no data is not a miss). Returns their ids."""
         moment, expired = _now(now), []
-
-        def change(data: dict[str, Any]) -> None:
-            for pid, entry in data["predictions"].items():
-                due = _naive_utc(entry.get("resolution_date")) if isinstance(entry, dict) else None
-                if isinstance(entry, dict) and entry.get("status") == "open" and due is not None and moment - due > timedelta(days=EXPIRE_AFTER_DAYS):
-                    entry.update(status="expired", expired_at=moment.isoformat())
-                    expired.append(pid)
-        if mode() == "on":
-            self.store.update(change)
-            for pid in expired:
-                self.record("prediction_expired", prediction_id=pid, reason=f"no outcome arrived within {EXPIRE_AFTER_DAYS} days of the resolution date")
+        if mode() != "on":
+            return expired
+        try:
+            for row in self.predictions.get_predictions_due(moment, ("open",)):
+                if moment - row.target_date <= timedelta(days=EXPIRE_AFTER_DAYS):  # the exact same strict bound the JSON version used
+                    continue
+                entry = row.context if isinstance(row.context, dict) else {}
+                entry.update(status="expired", expired_at=moment.isoformat())
+                if self.predictions.expire_prediction(row.id, entry):
+                    expired.append(row.id)
+        except Exception as exc:
+            logger.error("memory_controller: expiring stale predictions failed (%s)", type(exc).__name__)
+            return expired
+        for pid in expired:
+            self.record("prediction_expired", prediction_id=pid, reason=f"no outcome arrived within {EXPIRE_AFTER_DAYS} days of the resolution date")
         return expired
 
     def source_factor(self, source_id: Any) -> float:
