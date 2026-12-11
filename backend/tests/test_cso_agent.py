@@ -102,12 +102,12 @@ class RegistryTests(CsoCase):
     def test_it_is_an_executive_not_a_public_agent_and_the_others_are_untouched(self):
         self.assertIn("cso", registry.AGENTS)
         self.assertNotIn("cso", registry.PUBLIC_AGENTS)
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})  # the Chief of Staff joined so the kill switch can reach it
         self.assertEqual({a: registry.spec(a).min_tier for a in ("cao", "coo", "cto", "cmo")},
                          {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation"})
         for other in ("cao", "coo", "cto", "cmo"):
             self.assertEqual(registry.spec(other).capabilities, ())  # the new field is empty for the agents that predate it
-        self.assertEqual(len({registry.spec(a).key_env for a in registry.AGENTS}), 5)
+        self.assertEqual(len({registry.spec(a).key_env for a in registry.AGENTS}), 6)  # every executive has its own key, the Chief of Staff's included
 
     def test_it_is_known_to_the_kill_switch(self):
         self.assertTrue(registry.is_known("cso"))

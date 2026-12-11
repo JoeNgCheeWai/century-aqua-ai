@@ -242,7 +242,7 @@ class DrAquaAvailabilityTests(unittest.TestCase):
 
     def test_dr_aqua_is_not_an_executive_so_the_agents_set_is_preserved(self):
         self.assertNotIn("dr_aqua", registry.AGENTS)
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})  # the CSO was added to the roster; it is not routed to yet
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})  # the CSO and the Chief of Staff were added to the roster (the CoS is never routed to: no answer function)
 
     def test_the_orchestrator_fallback_is_dr_aqua(self):
         self.assertEqual(oa.FALLBACK_AGENT, "dr_aqua")

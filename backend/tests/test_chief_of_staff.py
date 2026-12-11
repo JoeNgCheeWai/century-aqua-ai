@@ -134,7 +134,10 @@ class TheRegistryAgreesWithTheLiveSystemTests(unittest.TestCase):
     """The Phase 1 table is a copy of facts that live elsewhere. These tests make a silent drift a failing test."""
 
     def test_the_same_agents_as_the_live_registry(self):
-        self.assertEqual(set(reg.AGENT_REGISTRY), set(live.AGENTS) | set(live.PUBLIC_AGENTS))
+        # The one live agent this table does not list is the Chief of Staff itself: it is the router, never one of the routed (it has no answer function either).
+        self.assertEqual(set(reg.AGENT_REGISTRY), (set(live.AGENTS) | set(live.PUBLIC_AGENTS)) - {"cos"})
+        self.assertFalse(live.spec("cos").available)
+        self.assertFalse(reg.is_registered("cos"))
 
     def test_the_same_default_model_tier_as_the_live_registry(self):
         for agent_id, agent in reg.AGENT_REGISTRY.items():
@@ -470,7 +473,7 @@ class NothingElseIsTouchedTests(unittest.TestCase):
         from app.orchestration import orchestrator_agent as oa
 
         self.assertIs(oa.AGENTS, live.AGENTS)
-        self.assertEqual(set(live.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
+        self.assertEqual(set(live.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})  # "cos" is registered for the kill switch only: it has no answer function, so it is never a routed specialist
         self.assertEqual(live.spec("cto").min_tier, "internal")
 
 

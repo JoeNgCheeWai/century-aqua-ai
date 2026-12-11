@@ -35,6 +35,7 @@ from app.api.boardroom import router as boardroom_router
 from app.api.consult import router as consult_router
 from app.api.coo_decisions import router as coo_decisions_router
 from app.api.coo import router as coo_router
+from app.api.cos import router as cos_router
 from app.api.council import router as council_router
 from app.api.council_sessions import router as council_sessions_router
 from app.api.cross_check import router as cross_check_router
@@ -61,6 +62,8 @@ app.include_router(cto_router)
 app.include_router(cmo_router)
 # AI_CSO (Chief Science Officer: fish health, vaccines, pathology; internal only, POST /api/cso) has its own INTERNAL_CSO_KEY and refuses callers below the enterprise tier.
 app.include_router(cso_router)
+# AI_COS (Chief of Staff, the founder's strategic advisor in conversation; internal only, POST /api/cos, Phase 1) has its own INTERNAL_COS_KEY (header X-Internal-Cos-Key) and a rate limit of 30 per minute.
+app.include_router(cos_router)
 # Dr. Aqua's PUBLIC airlock endpoint (POST /api/dr_aqua): the tier is resolved by the SERVER (the body has no tier field), free and pro are limited to 10 messages per 5 hours, Haiku only.
 # Its optional INTERNAL_DR_AQUA_KEY marks the platform's own server; with none, a caller is an anonymous free user. POST /api/chat below is unchanged.
 app.include_router(dr_aqua_router)

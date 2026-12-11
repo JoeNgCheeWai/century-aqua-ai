@@ -211,7 +211,7 @@ class DecomposerTests(unittest.TestCase):
 
     def test_every_domain_has_a_brief_that_tells_the_agent_not_to_invent_data(self):
         # The decomposer's five domains are exactly the registry's executives (the CSO joined as the fifth), in DOMAIN_ORDER, so an agent is never half-wired by accident.
-        self.assertEqual(set(decomposer.DOMAINS), set(registry.AGENTS))
+        self.assertEqual(set(decomposer.DOMAINS), set(registry.AGENTS) - {"cos"})  # the Chief of Staff is registered for the kill switch only: it is the router, not a consultation domain
         self.assertEqual(decomposer.DOMAIN_ORDER, ("cao", "cmo", "coo", "cto", "cso"))
         self.assertEqual(set(decomposer.DOMAIN_ORDER), set(decomposer.DOMAINS))
         for agent_id, (domain, brief) in decomposer.DOMAINS.items():
@@ -222,7 +222,7 @@ class DecomposerTests(unittest.TestCase):
 
     def test_the_tier_caps_are_untouched(self):
         self.assertEqual({a: registry.spec(a).min_tier for a in registry.AGENTS},
-                         {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation", "cso": "enterprise"})
+                         {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation", "cso": "enterprise", "cos": "internal"})
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
         self.assertEqual((council.TURN_MAX_TOKENS, council.MAX_CALLS, council.MAX_INPUT_TOKENS, council.MAX_OUTPUT_TOKENS), (2048, 16, 80000, 28000))
         self.assertEqual((council.CROSS_MAX_TOKENS, council.CHAIR_MAX_TOKENS, council.SYNTHESIS_MAX_TOKENS), (3072, 1200, 4096))  # the memo cap sits beside them, changing none

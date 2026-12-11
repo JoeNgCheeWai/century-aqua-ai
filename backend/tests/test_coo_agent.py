@@ -103,9 +103,9 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.spec("cao").answer_path, "app.agents.cao_agent:get_cao_answer")
         self.assertNotEqual(registry.spec("cao").key_env, registry.spec("coo").key_env)
 
-    def test_the_executive_roster_is_the_four_original_executives_plus_the_cso(self):
-        # The CTO was added in Phase 3, the CMO in Phase 4 and the CSO later. Nothing beyond those five is registered.
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
+    def test_the_executive_roster_is_the_four_original_executives_plus_the_cso_and_the_chief_of_staff(self):
+        # The CTO was added in Phase 3, the CMO in Phase 4, the CSO later and the Chief of Staff (so the kill switch can reach it) after that. Nothing beyond those six is registered.
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})
         self.assertFalse(registry.is_known("cfo"))
 
 

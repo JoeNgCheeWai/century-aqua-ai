@@ -181,8 +181,8 @@ class RegistryTests(unittest.TestCase):
         keys = {registry.spec(a).key_env for a in ("cao", "coo", "cto", "cmo")}
         self.assertEqual(keys, {"INTERNAL_CAO_KEY", "INTERNAL_COO_KEY", "INTERNAL_CTO_KEY", "INTERNAL_CMO_KEY"})
 
-    def test_the_roster_is_the_four_original_executives_plus_the_cso(self):
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
+    def test_the_roster_is_the_four_original_executives_plus_the_cso_and_the_chief_of_staff(self):
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})
 
 
 class PromptTests(unittest.TestCase):

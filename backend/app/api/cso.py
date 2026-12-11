@@ -4,7 +4,8 @@ POST /api/cso: the AI_CSO's (Chief Science Officer) internal-only endpoint.
     body      {"query": str, "user_tier": str, "context": str | null, "history": [{"role", "content"}], "model": "haiku"|"sonnet"|"opus" | null}
     200       {response, reply, constitutional_score, needs_review, audit_id, sources, format_findings, redirected, model, user_tier}
     403       the caller's tier is below the CSO's min_tier (enterprise). The message says to use Dr. Aqua. NO model call, NO database read, nothing recorded.
-    401/503   a missing or wrong key / INTERNAL_CSO_KEY not configured on the server (fails closed)
+    401/503   a missing or wrong key / INTERNAL_CSO_KEY not configured on the server, or set to a placeholder or anything but 64 hex characters (fails closed)
+    429       more than 30 requests in 60 seconds (rate_limit.cso_limiter), with Retry-After. Taken after the key, tier and kill-switch checks, and given back if the model fails.
     502       the CSO could not answer
 
 Never public and never reached from /api/chat or the Gatekeeper. It has its OWN key, INTERNAL_CSO_KEY, sent in the X-Internal-CSO-Key header: no other agent's key opens it
@@ -35,6 +36,7 @@ from app.agents import registry
 from app.agents.cso_agent import AGENT_ID, get_cso_result
 from app.agents.model_tiers import ModelTier
 from app.api.security import require_actor, require_agent_active, require_cso_key
+from app.governance.rate_limit import cso_limiter
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,7 @@ router = APIRouter()
 
 MAX_QUERY_CHARS = 4000
 MAX_CONTEXT_CHARS = 4000
+RATE_LIMIT_BUCKET = "cso"
 
 
 class CSOMessage(BaseModel):
@@ -103,6 +106,12 @@ async def cso(
         raise HTTPException(status_code=403, detail=refusal)
     # Kill switch: a switched-off CSO answers nothing. Before the try below, which would turn this 503 into a 502.
     await require_agent_active(AGENT_ID)
+    # Rate limit (rate_limit.cso_limiter): taken only now, after the key, the tier gate and the kill switch, so a refused request never uses up a slot.
+    wait = cso_limiter.acquire(RATE_LIMIT_BUCKET)
+    if wait > 0:
+        retry = max(1, int(wait + 0.999))
+        raise HTTPException(status_code=429, detail=f"Rate limit exceeded: at most {cso_limiter.max_calls} requests per {int(cso_limiter.window)} seconds. Retry in {retry}s.",
+                            headers={"Retry-After": str(retry)})
 
     try:
         history = [{"role": m.role, "content": m.content} for m in request.history]
@@ -122,6 +131,7 @@ async def cso(
             user_tier=normalize_tier(request.user_tier),
         )
     except Exception as exc:
+        cso_limiter.refund(RATE_LIMIT_BUCKET)  # no answer was given, so no slot is charged
         # Do not log message content: enterprise queries may be sensitive.
         logger.error("AI_CSO failed: %s", type(exc).__name__)
         raise HTTPException(status_code=502, detail=f"AI_CSO unavailable: {type(exc).__name__}") from exc

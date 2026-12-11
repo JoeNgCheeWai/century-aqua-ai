@@ -43,6 +43,8 @@ services:
         sync: false          # secret; required to enable the internal-only /api/cmo endpoint (64-char hex)
       - key: INTERNAL_CSO_KEY
         sync: false          # secret; required to enable the internal-only /api/cso endpoint (64-char hex, different from the other keys)
+      - key: INTERNAL_COS_KEY
+        sync: false          # secret; required to enable the internal-only /api/cos endpoint, the Chief of Staff conversation (64-char hex, different from the other keys)
       - key: INTERNAL_DR_AQUA_KEY
         sync: false          # secret; OPTIONAL for POST /api/dr_aqua: with it the platform's own server may name the signed-in user so the backend can look up their real plan (64-char hex)
       - key: INTERNAL_BOARDROOM_KEY
@@ -180,6 +182,8 @@ services:
       - key: INTERNAL_CMO_KEY
         sync: false
       - key: INTERNAL_CSO_KEY
+        sync: false
+      - key: INTERNAL_COS_KEY
         sync: false
       - key: INTERNAL_DR_AQUA_KEY
         sync: false

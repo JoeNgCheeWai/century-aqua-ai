@@ -30,7 +30,7 @@ from app.main import app  # noqa: E402
 from app.orchestration import llm_executor as lx  # noqa: E402
 from app.orchestration import orchestrator_agent as oa  # noqa: E402
 
-KEY = "test-internal-cso-key"
+KEY = "5c05c05c05c05c05" * 4  # a valid server key: the CSO endpoint is strict (exactly 64 hex characters)
 URL = "/api/cso"
 HEADERS = {security.CSO_KEY_HEADER: KEY}
 VACCINE = "What is the best vaccine protocol for TiLV?"
