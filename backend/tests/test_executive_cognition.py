@@ -180,7 +180,8 @@ class SchemasAreUntouchedTests(unittest.TestCase):
     def test_the_prompts_stay_inside_a_sane_size(self):
         for agent, module in AGENTS.items():
             # Raised from 16_000 to 16_500 for the short knowledge-intake line (see test_executive_parity). A ceiling, not a target.
-            self.assertLess(len(module.BASE_SYSTEM_PROMPT) // 4, 16_500, f"{agent} prompt is over ~16.5k tokens")
+            # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py, about 1,300 tokens in every agent's prompt; the CTO's is now about 16,970).
+            self.assertLess(len(module.BASE_SYSTEM_PROMPT) // 4, 17_500, f"{agent} prompt is over ~17.5k tokens")
 
 
 CTO = cto_agent.BASE_SYSTEM_PROMPT
@@ -217,9 +218,13 @@ class CtoCommunicationProtocolTests(unittest.TestCase):
 
     def test_rule_2_structured_formatting_numbered_lists_bold_and_clear_headings(self):
         for needle in ("ALWAYS USE STRUCTURED FORMATTING", "numbered list (1., 2., 3.)", "one action per number", "**bold**",
-                       "key terms, file names and any important warning", "### Step 1", "### What to Look For", "### Why This Matters",
-                       "### My Recommendation", "No tables, no HTML, no emojis"):
+                       "key terms, file names and any important warning", "**bold subheadings**", "**Step 1**", "**What to Look For**", "**Why This Matters**",
+                       "**My Recommendation**", "No tables, no HTML, no emojis"):
             self.assertIn(needle, PROTOCOL, needle)
+        # The layout is bold subheadings, never markdown heading lines (consistent with prompts/response_style.py rule 2).
+        self.assertIn("never as a # or ### heading line", PROTOCOL)
+        self.assertNotIn("### Step 1", PROTOCOL)
+        self.assertNotIn("### My Recommendation", PROTOCOL)
 
     def test_a_simple_question_gets_a_short_warm_answer_not_a_template(self):
         self.assertIn("A very simple question", PROTOCOL)
@@ -314,7 +319,7 @@ class CtoChatReplyPromptTests(unittest.TestCase):
 
     def test_it_no_longer_forbids_headings_and_lists_and_asks_for_the_protocol_layout(self):
         self.assertNotIn("No bullet points, no headings, no markdown", self.CHAT)
-        for needle in ("COMMUNICATION PROTOCOL above", "### headings, numbered steps, **bold**", "asks the CEO to do something",
+        for needle in ("COMMUNICATION PROTOCOL above", "**bold subheadings**, numbered steps, **bold**", "asks the CEO to do something",
                        "Lead with the answer or your recommendation, then why it matters, then the steps"):
             self.assertIn(needle, self.CHAT, needle)
 

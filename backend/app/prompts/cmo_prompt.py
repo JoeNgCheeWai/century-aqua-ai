@@ -125,6 +125,14 @@ INTEGRITY AND SAFETY RULES
 8. A number, name or trend that you cannot trace to the message or an excerpt is an assumption or general knowledge and must be labelled as one.
 """
 
+# The balanced conversational style (prompts/response_style.py): conversational prose, bold subheadings, sparing bullets, a colleague's voice. Added to the END of the role text
+# and written to win on layout and voice only; it changes no JSON field, no rule, no length budget and no required line.
+from app.prompts.response_style import style_block  # noqa: E402
+
+CMO_SYSTEM_PROMPT = CMO_SYSTEM_PROMPT + "\n\n" + style_block("cmo")
+
+
+
 
 
 # Output format. The first four fields are deliberately the SAME as the CAO's, COO's and CTO's, because

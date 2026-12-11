@@ -3,6 +3,8 @@ from anthropic import AsyncAnthropic
 
 from app.agents import llm_cache
 from app.prompts.persona import persona_block
+from app.prompts.response_style import style_block
+from app.rag.knowledge_retriever import with_knowledge
 
 SPECIALIST_MODEL = os.getenv("SPECIALIST_MODEL", "claude-sonnet-5-5")
 
@@ -39,7 +41,9 @@ Rules for your responses:
 5. Keep responses under 300 words.
 """
 
-SYSTEM_PROMPT = persona_block("dr_aqua") + "\n\n" + _CORE_PROMPT
+# The balanced conversational style (prompts/response_style.py) goes at the END, so the persona block stays the first thing in the prompt (tests/test_persona.py) and the 300-word rule,
+# the product facts and the safety rules above are kept word for word. The style block says that the 300-word limit and the airlock's closing confidence line still win.
+SYSTEM_PROMPT = persona_block("dr_aqua") + "\n\n" + _CORE_PROMPT + "\n\n" + style_block("dr_aqua")
 
 # AIRLOCK MODE (POST /api/dr_aqua, app/api/dr_aqua.py). Opt-in: get_aquaculture_answer(..., airlock=True). The model is HARDCODED here, not read from SPECIALIST_MODEL, HAIKU_MODEL or the
 # request, so the public agent can never be moved to Sonnet or Opus by a setting or a caller. The suffix only ADDS rules (no "I don't know", a closing confidence line) after the
@@ -81,10 +85,14 @@ async def get_aquaculture_answer(query: str, history: list[dict] = None, *, airl
     
     print(f"DEBUG 5: Sending request to Anthropic API with {len(messages)} messages.")
     
+    # The knowledge_base namespace, filtered to chunks that list "dr_aqua" in agent_access_list, appended AFTER the prompt so the cached prefix is unchanged. With nothing found
+    # the prompt is returned as is (never raises). Both modes get it: the chunks tagged for Dr. Aqua are the ones cleared for the public agent.
     if airlock:
-        model, max_tokens, system = DR_AQUA_MODEL, DR_AQUA_MAX_TOKENS, llm_cache.cacheable(SYSTEM_PROMPT + AIRLOCK_SUFFIX, SYSTEM_PROMPT)  # the prompt stays the cached prefix
+        full, _ = await with_knowledge(SYSTEM_PROMPT + AIRLOCK_SUFFIX, "dr_aqua", query)  # Dr. Aqua returns plain text, so there is no sources field to merge into
+        model, max_tokens, system = DR_AQUA_MODEL, DR_AQUA_MAX_TOKENS, llm_cache.cacheable(full, SYSTEM_PROMPT)  # the prompt stays the cached prefix
     else:
-        model, max_tokens, system = SPECIALIST_MODEL, 4096, llm_cache.cacheable(SYSTEM_PROMPT)  # exactly as before
+        full, _ = await with_knowledge(SYSTEM_PROMPT, "dr_aqua", query)
+        model, max_tokens, system = SPECIALIST_MODEL, 4096, llm_cache.cacheable(full, SYSTEM_PROMPT)  # the base prompt stays the cached prefix
 
     response = await llm_cache.create(
         _get_client(),

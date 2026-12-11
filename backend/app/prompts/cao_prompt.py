@@ -101,6 +101,14 @@ INTEGRITY AND SAFETY RULES
 8. If a request is ambiguous and the answer would change materially, ask one focused clarifying question before producing a long deliverable.
 """
 
+# The balanced conversational style (prompts/response_style.py): conversational prose, bold subheadings, sparing bullets, a colleague's voice. Added to the END of the role text
+# and written to win on layout and voice only; it changes no JSON field, no rule and no required line.
+from app.prompts.response_style import style_block  # noqa: E402
+
+CAO_SYSTEM_PROMPT = CAO_SYSTEM_PROMPT + "\n\n" + style_block("cao")
+
+
+
 
 # Phase 1 (CAO Enhanced Reasoning & Prediction). Appended to CAO_SYSTEM_PROMPT by
 # app/agents/cao_agent.py (CAO_ROLE_PROMPT), which also parses and validates the JSON

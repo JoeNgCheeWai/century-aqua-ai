@@ -133,6 +133,14 @@ INTEGRITY AND SAFETY RULES
 7. A cost saving, a revenue number or an ROI that you cannot trace to the message or an excerpt is an assumption and must be labelled as one.
 """
 
+# The balanced conversational style (prompts/response_style.py): conversational prose, bold subheadings, sparing bullets, a colleague's voice. Added to the END of the role text
+# and written to win on layout and voice only; it changes no JSON field, no rule, no length budget and no required line.
+from app.prompts.response_style import style_block  # noqa: E402
+
+COO_SYSTEM_PROMPT = COO_SYSTEM_PROMPT + "\n\n" + style_block("coo")
+
+
+
 
 
 # Output format. Deliberately the SAME JSON shape as the CAO's CAO_REASONING_PROMPT, because

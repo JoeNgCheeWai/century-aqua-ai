@@ -464,10 +464,15 @@ class FakeWorld:
         ]
 
 
+async def no_knowledge_base(system, agent_name, query, top_k=3):
+    """with_knowledge stand-in: these tests are about the CSO's own library search, so the shared knowledge_base is never queried (a real Pinecone call must not leak into a unit test)."""
+    return system, []
+
+
 class WorldCase(CsoCase):
     def ask_in(self, world, query=VACCINE_QUERY, reply=GOOD, **kwargs):
         calls = []
-        patchers = world.patches() + [mock.patch.object(cso_agent, "_client", fake_client(reply, calls))]
+        patchers = world.patches() + [mock.patch.object(cso_agent, "_client", fake_client(reply, calls)), mock.patch.object(cso_agent, "with_knowledge", no_knowledge_base)]
         for p in patchers:
             p.start()
         try:

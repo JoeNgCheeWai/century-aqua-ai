@@ -41,6 +41,7 @@ from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
+from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +321,7 @@ async def get_cso_result(
     messages.append({"role": "user", "content": query})
 
     sources: list = []
+    kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     notes = 0
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     model_id: str | None = None
@@ -328,6 +330,8 @@ async def get_cso_result(
         raw, stop = ENGINEERING_REDIRECT, "end_turn"
     else:
         system, sources = await _build_system_prompt(query, use_rag)
+        if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
+            system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
         if use_memory:
             block, notes = await _memory_block(query, outcome)
             if block:
@@ -355,7 +359,7 @@ async def get_cso_result(
 
         text += "\n\n---\n" + format_sources_note(sources)
 
-    cited = extract_sources(raw, _source_labels(sources))
+    cited = merge_knowledge_sources(extract_sources(raw, _source_labels(sources)), kb_chunks, raw)  # + the knowledge_base documents that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # counts the memory tags this answer cites (never raises, never blocks)
 
     audit_id = None
