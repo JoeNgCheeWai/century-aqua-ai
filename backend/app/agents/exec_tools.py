@@ -30,6 +30,7 @@ from app.agents import execution_plan as plan_rules
 from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
+from app.orchestration.llm_executor import specialist_thinking_kwargs  # the measured per-model ``thinking`` setting (see the SPECIALISTS note there)
 
 logger = logging.getLogger(__name__)
 
@@ -470,7 +471,7 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     """
     outcome = ExecOutcome(role, user_tier=user_tier, user_id=user_id or "", rag_sources=list(rag_sources or []))
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
-        return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages)), outcome
+        return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages), **specialist_thinking_kwargs(model)), outcome
 
     predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
     disabled = plan_disabled_tools(role, execution_plan)  # empty with no plan
@@ -479,7 +480,7 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     if execution_plan is not None:
         outcome.plan_tools_offered = [t["name"] for t in tools]
         outcome.plan_tools_removed = [t["name"] for t in on_offer if t.get("name") in disabled]
-    common: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system}
+    common: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system, **specialist_thinking_kwargs(model)}  # thinking off for Sonnet, so it cannot spend the answer's cap
     if tools:  # every tool switched off: no list at all (an empty one is not a valid request)
         common["tools"] = tools
     removed_note = f" (removed by the orchestration plan: {outcome.plan_tools_removed})" if outcome.plan_tools_removed else ""

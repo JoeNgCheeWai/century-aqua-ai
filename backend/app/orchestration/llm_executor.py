@@ -98,6 +98,33 @@ def thinking_for(model_tier: str) -> dict[str, str] | None:
     return dict(setting)
 
 
+# THE SPECIALISTS (CAO, COO, CMO, CSO). Their own endpoints and the parallel executor called the model with NO ``thinking`` parameter, and claude-sonnet-5-5 thinks by default, so hidden thinking
+# was spending the answer's token cap. Measured on 2026-12-12 with the decomposer's real sub-tasks through the real executor: the CSO (cap 4000) spent 100% of it thinking in 2 of 2 runs and wrote
+# ZERO visible characters; the CAO (cap 8192) spent 85% and 100% and was cut off or empty; the COO and CMO (cap 16384) usually finished. A probe of one CSO prompt at cap 4000: no parameter ->
+# 4000/4000 thinking, 0 visible; "between_tools" -> 0 thinking, 10112 visible; "adaptive" -> still 4000/4000 thinking; "enabled" -> HTTP 400; "disabled" -> HTTP 400 (the API says to send
+# between_tools instead). The council, the Chief of Staff and this executor already send between_tools for Sonnet; the specialists now do the same, from the same table.
+# SPECIALIST_THINKING=default (or omit) puts the old behaviour back (no parameter) without a redeploy of code; anything else, or unset, applies THINKING_BY_TIER.
+SPECIALIST_THINKING_ENV = "SPECIALIST_THINKING"
+_SPECIALIST_THINKING_OFF_VALUES = frozenset({"default", "omit"})
+
+
+def thinking_for_model(model_id: str | None) -> dict[str, str] | None:
+    """The ``thinking`` parameter for a model ID: the setting of the tier whose model it is (HAIKU_MODEL / SONNET_MODEL included). An ID that is not one of those tiers' models gets None, never
+    a guess: a wrong value is an HTTP 400 on every call (this is how a CAO_MODEL pointed at some other model keeps working)."""
+    for tier in THINKING_BY_TIER:
+        if model_id and model_id == tier_model(tier):
+            return thinking_for(tier)
+    return None
+
+
+def specialist_thinking_kwargs(model_id: str | None) -> dict[str, dict[str, str]]:
+    """``{"thinking": {...}}`` to splat into a specialist's ``messages.create`` call, or ``{}`` (send nothing) when the switch says default or the model has no measured setting."""
+    if os.getenv(SPECIALIST_THINKING_ENV, "").strip().lower() in _SPECIALIST_THINKING_OFF_VALUES:
+        return {}
+    setting = thinking_for_model(model_id)
+    return {"thinking": setting} if setting else {}
+
+
 _client: AsyncAnthropic | None = None
 
 
