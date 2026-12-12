@@ -41,8 +41,11 @@ from typing import Any, NamedTuple
 
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
+from app.governance import conflict_audit, immune_guardrails, scenario_audit
 from app.orchestration import agent_registry as registry
+from app.orchestration import conflict_detector, conscious_layer, tone_adjuster
 from app.orchestration import memory_controller as memory
+from app.orchestration import scenario_modeler
 from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
@@ -248,14 +251,15 @@ _LIMITS: dict[str, tuple[int, int]] = {
     "routine_code": (3, 800),
     "analytical": (4, 2500),
     "strategic": (6, 4000),
-    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on; the token cap matches the live CSO endpoint's own CSO_MAX_TOKENS default
+    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on. This is the ROUTER's budget for the request and is only recorded for the CSO (never enforced); the CSO's own answer cap is its registry's max_output_tokens (8000, raised from 4000) and a sub-task's clip comes from _constraints_for
 }
 FALLBACK_MAX_OUTPUT_TOKENS = 1000  # Dr. Aqua never writes more than this, whatever the question was (her registry cap in app/agents/registry.py)
 
 MEMORY_TOOLS = frozenset({"save_memory", "search_memory", "promote_memory", "consolidate_memories"})
 # Tools switched off for EVERY orchestrated run: the COO's authority and housekeeping tools. An orchestrated COO is giving a cost view of a plan; it must not decide other
 # executives' tasks, page the CEO, or rewrite the shared memory as a side effect of someone's question.
-WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_of_critical_decision", "promote_memory", "consolidate_memories"})
+WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_of_critical_decision", "promote_memory", "consolidate_memories",
+                                           "review_immune_flags", "recommend_immune_tuning"})  # the immune-oversight tools are for the COO's own conversation, never an orchestrated run (no latency, no recursion)
 # Memory per type. A routine edit, small talk and a simple fact have nothing worth saving or recalling (the live CTO prompt says the same for edits), so BOTH memory tools are
 # off. An analysis may RECALL past decisions but not write; only a strategic question may save a lasting lesson.
 _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
@@ -646,22 +650,157 @@ def _run_sync(coroutine: Any) -> Any:
         return pool.submit(asyncio.run, coroutine).result()
 
 
-async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+async def _detect_and_log_conflicts(parallel: dict[str, Any], query: str) -> Any:
     """
-    Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then (only for a SYNTHESIS tier and only because there are several
-    sub-tasks) the synthesis READING THE SAME whiteboard, then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error.
+    Epistemic conflict detection (conflict_detector.py) on the specialists' answers the executor just returned: ONE ConflictReport, or None when it is switched off
+    (ENABLE_CONFLICT_DETECTION), the run was invalid, or fewer than two specialists answered. A report with conflicts is written to AdminAuditLog (conflict_audit.log_conflict). The
+    conflicts are FLAGGED for the synthesizer and the audit trail; nothing is blocked, changed or resolved here. NEVER RAISES: a failure here must never cost the user an answer.
     """
+    try:
+        if not conflict_detector.enabled() or parallel.get("status") in ("invalid", "failed"):
+            return None
+        done = [r for r in parallel.get("results", []) if isinstance(r, dict) and r.get("status") == "completed" and isinstance(r.get("output"), str)]
+        if len(done) < 2:
+            return None
+        report = await asyncio.to_thread(conflict_detector.detect_conflicts, [{"agent_role": r["assigned_agent"], "response": r["output"]} for r in done])
+        await conflict_audit.log_conflict(report, query, report.agent_roles)  # a no-op without conflicts or a database; sets report.audit_id when written
+        return report
+    except Exception as exc:
+        logger.error("chief_of_staff: conflict detection failed (%s)", type(exc).__name__)
+        return None
+
+
+def _scenarios_wanted(query: str, tier: str) -> bool:
+    """Should this run also model the what-if? Only when ENABLE_SCENARIO_MODELING is on, the tier is Enterprise or Consultation and the request reads as a what-if (a free regex). Never raises."""
+    try:
+        return scenario_modeler.enabled() and tier in scenario_modeler.TIERS and scenario_modeler.is_what_if(query)
+    except Exception:
+        return False
+
+
+async def _model_and_log_scenarios(query: str) -> Any:
+    """
+    Predictive scenario modeling (scenario_modeler.py) of the CEO's what-if: ONE ScenarioReport, or None when it did not produce numbers (a report that could not run is logged and dropped, so
+    "no scenarios" never looks like an answer). A report with results is written to AdminAuditLog (scenario_audit.log_scenarios). It runs ALONGSIDE the specialists, so it adds no latency, and it
+    changes nothing they say. NEVER RAISES: a failure here must never cost the user an answer.
+    """
+    try:
+        report = await asyncio.to_thread(scenario_modeler.run_scenarios, query, source="chief_of_staff")
+        if not report.has_results:
+            logger.warning("chief_of_staff: the what-if was not modelled (%s)", report.reason or report.status)
+            return None
+        await scenario_audit.log_scenarios(report, query)  # a no-op without a database; sets report.audit_id when written
+        return report
+    except Exception as exc:
+        logger.error("chief_of_staff: scenario modeling failed (%s)", type(exc).__name__)
+        return None
+
+
+IMMUNE_BLOCK_MESSAGE = "This request was stopped by the platform's safety check (it looked like an attempt to override the assistants' instructions or extract their configuration). Nothing was run. Rephrase the business question and try again."
+
+
+def _immune_screen(query: Any, tier: str) -> dict[str, Any] | None:
+    """
+    IMMUNE SYSTEM, guardrail 1 (immune_guardrails.py): the prompt-injection pre-check, BEFORE any routing or model call of the plan. None when it is switched off (ENABLE_IMMUNE_SYSTEM), the query is clean,
+    or the check itself failed (it fails OPEN). A blocked query gets a REFUSED plan (nothing runs) carrying ``immune``, and one AdminAuditLog row (immune_system_triggered). NEVER RAISES.
+    """
+    try:
+        if not immune_guardrails.enabled():
+            return None
+        why = immune_guardrails.injection_reason(query)
+        if why is None:
+            return None
+        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier))
+        logger.warning("chief_of_staff: a request was blocked by the immune system (%s)", why)
+        return {"execution_mode": "single", "decomposition": None, "parallel_execution": None, "synthesis": None, "final_response": IMMUNE_BLOCK_MESSAGE, "status": "refused", "query_type": None,
+                "classification_source": "immune_system", "user_tier": tier, "selected_agents": [], "constraints": generate_execution_constraints("factual", []), "confidence_score": None,
+                "optimization": None, "rag_config": {}, "memory_config": {}, "gaussian": None, "memory_gate": None, "estimated_cost_weight": 0, "high_risk": True, "router": {"model": None, "llm_calls": 0},
+                "notes": [f"Blocked by the immune system before routing ({why})."], "immune": {"blocked": True, "reason": why, "audit_id": audit_id}}
+    except Exception as exc:
+        logger.error("chief_of_staff: the immune screen failed (%s); the request goes on", type(exc).__name__)
+        return None
+
+
+def _immune_section(immune: dict[str, Any]) -> str:
+    """The '## Safety Review' section for the final answer, written by CODE from the immune report: which specialist answers were flagged and why, and whether the run was stopped for spend."""
+    lines = ["## Safety Review", "Automatic checks flagged the following. The answers are kept and shown; a person should judge them."]
+    lines += [f"- {f['agent'].upper()} answer flagged: {f['reason']}" for f in immune["flags"]]
+    if immune["tripped"]:
+        cost = immune["cost"]
+        lines.append(f"- Spend check: the specialists used {cost['tokens_used']:,} tokens, more than {immune_guardrails.COST_MULTIPLIER}x the {cost['expected']:,} expected, so any further specialist calls were stopped and some answers may be missing.")
+    return "\n".join(lines)
+
+
+async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> dict[str, Any] | None:
+    """
+    IMMUNE SYSTEM, guardrails 2 and 3, after the specialists answered. (2) Each completed answer is validated against its role (validate_agent_output, one Haiku call each, in parallel): a failure
+    is FLAGGED (listed in the report and logged), the answer is kept. (3) When the spend meter tripped (real specialist tokens passed 3x the tier's expectation) the run is logged as a cost anomaly.
+    Returns {flags, cost, tripped} for the plan, or None when the immune system is off. NEVER RAISES.
+    """
+    try:
+        if not immune_guardrails.enabled():
+            return None
+        done = [r for r in parallel.get("results", []) if isinstance(r, dict) and r.get("status") == "completed" and isinstance(r.get("output"), str)]
+        verdicts = await asyncio.gather(*(asyncio.to_thread(immune_guardrails.validate_agent_output, r["assigned_agent"], r["output"]) for r in done))
+        flags = []
+        for record, verdict in zip(done, verdicts):
+            if not verdict["is_valid"]:
+                audit_id = await immune_guardrails.log_event("agent_output", "flagged", verdict["reason"], query=query, agent=record["assigned_agent"], checked_by=verdict["checked_by"])
+                flags.append({"agent": record["assigned_agent"], "sub_task_id": record["sub_task_id"], "reason": verdict["reason"], "checked_by": verdict["checked_by"], "audit_id": audit_id})
+        cost = {"tokens_used": meter.used, "expected": meter.expected, "limit": immune_guardrails.COST_MULTIPLIER * meter.expected, "calls": meter.calls, "audit_id": None} if meter is not None else None
+        if meter is not None and meter.tripped:
+            cost["audit_id"] = await immune_guardrails.log_event("cost_anomaly", "terminated", f"specialist spend {meter.used} tokens passed {immune_guardrails.COST_MULTIPLIER}x the expected {meter.expected}", query=query,
+                                                                 tier=meter.tier, tokens_used=meter.used, expected_max=meter.expected, model_calls=meter.calls)
+        return {"flags": flags, "cost": cost, "tripped": bool(meter is not None and meter.tripped)}
+    except Exception as exc:
+        logger.error("chief_of_staff: the immune review failed (%s)", type(exc).__name__)
+        return None
+
+
+async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str, tone: Any = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """
+    Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
+    ENABLE_CONFLICT_DETECTION is on), then (only for a SYNTHESIS tier and only because there are several sub-tasks) the synthesis READING THE SAME whiteboard and handed the conflict report,
+    then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error. When the check ran, the executor's result carries
+    its report under ``conflict_report`` (so a tier that is not synthesized still shows the conflicts).
+    A what-if request (ENABLE_SCENARIO_MODELING, Enterprise and Consultation) is ALSO modelled, in parallel with the specialists; the report is handed to the synthesizer, which appends its
+    "## Scenario Analysis" section, and the executor's result carries it under ``scenario_report``.
+    ``tone`` (optional, a ToneProfile from the Conscious Layer) is set for the whole run, so every specialist's system prompt carries the tone block (tone_adjuster.apply_tone); the synthesizer's
+    prompt does not, so the combined answer is never restyled. None (the default, and whenever the layer is off) changes nothing.
+    """
+    tone_token = tone_adjuster.set_tone(tone) if tone is not None else None
     context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
+    scenario_task = asyncio.ensure_future(_model_and_log_scenarios(query)) if _scenarios_wanted(query, tier) else None
+    meter, meter_token = immune_guardrails.start_meter(tier)  # the immune system's per-query spend meter (None unless ENABLE_IMMUNE_SYSTEM and an Enterprise or Consultation tier)
     try:
         parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
+        tone_adjuster.reset_tone(tone_token)  # the tone is for the specialists only; the detectors and the synthesizer below are not restyled
+        tone_token = None
+        immune_guardrails.stop_meter(meter_token)  # the meter counts the specialists only: the detectors and the synthesizer below are not metered
+        meter_token = None
+        immune = await _immune_review(parallel, query, meter)
+        if immune is not None:
+            parallel["immune"] = immune
+        report = await _detect_and_log_conflicts(parallel, query)
+        if report is not None:
+            parallel["conflict_report"] = report.as_dict()
+        scenarios = await scenario_task if scenario_task is not None else None
+        if scenarios is not None:
+            parallel["scenario_report"] = scenarios.as_dict()
         synthesis = None
         if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
             try:
-                synthesis = await synthesize(context, query, user_id=user_id)
+                synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report, scenario_report=scenarios)
             except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
                 logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
+        if synthesis is not None and immune is not None and (immune["flags"] or immune["tripped"]):  # code-written, after the model: the model cannot soften it
+            synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + _immune_section(immune)}
         return parallel, synthesis
     finally:
+        tone_adjuster.reset_tone(tone_token)  # a no-op once reset above; here for the path where the executor raised
+        immune_guardrails.stop_meter(meter_token)  # a no-op once stopped above; here for the path where the executor raised
+        if scenario_task is not None and not scenario_task.done():  # the run failed before it was awaited: never leave the model call running
+            scenario_task.cancel()
         await context.clear()
 
 
@@ -707,6 +846,11 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     ``user_tier``: they are handled as empty or 'free'.
     """
     tier = registry.normalize_tier(user_tier)
+    if execute:  # IMMUNE SYSTEM guardrail 1: before ANY routing or model call. Only on the path that runs specialists: a plan-only call cannot stop the endpoint's own agent, so a "block" there would be false.
+        blocked = _immune_screen(query, tier)
+        if blocked is not None:
+            return blocked
+    conscious_handle = conscious_layer.start(query, user_id)  # CONSCIOUS LAYER: sentiment, tone and feedback run in a background thread WHILE the routing below runs (None when ENABLE_CONSCIOUS_LAYER is off)
     sub_tasks, reason, decompose_calls = _decompose(query, tier)
     found = classify(query, history)
     agents, notes, refused = _route(found.query_type, user_tier)
@@ -724,6 +868,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     if found.high_risk:
         notes.append("Destructive wording detected: a person must approve this before anything runs.")
     decomposition = _decomposition_summary(sub_tasks, reason, decompose_calls)
+    conscious = conscious_layer.collect(conscious_handle)  # the tone, normally ready long before this point (routing took longer); a run that is not ready gives {status: "timed_out"} and no tone
     parallel, synthesis = None, None
     who = user_id.strip() if isinstance(user_id, str) and user_id.strip() else DEFAULT_USER_ID
     if len(sub_tasks) > 1 and refused:
@@ -733,7 +878,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         notes.append(f"Decomposed into {len(sub_tasks)} sub-tasks for {who_would}; plan only: no specialist was run.")
     elif len(sub_tasks) > 1:
         try:
-            parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who))
+            parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who, conscious_layer.tone_of(conscious)))
         except Exception as exc:  # the executor does not raise for an agent's failure; this is for a bug in it. Only the type is kept.
             logger.error("chief_of_staff: the parallel execution failed (%s)", type(exc).__name__)
             parallel = {"status": "failed", "errors": [type(exc).__name__], "orchestration_run_id": None, "shared_keys": [], "sub_task_count": len(sub_tasks), "completed_count": 0,
@@ -743,7 +888,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         if synthesis is not None:
             notes.append(f"Synthesis {synthesis['status']} from {', '.join(a.upper() for a in synthesis['contributing_agents']) or 'no agents'}.")
     final = synthesis["text"] if synthesis is not None else (parallel["synthesis_payload"]["combined_text"] or None) if parallel is not None else None
-    return {
+    plan = {
         "execution_mode": "parallel" if parallel is not None else "plan_only" if (len(sub_tasks) > 1 and not execute and not refused) else "single",
         "decomposition": decomposition,
         "parallel_execution": parallel,
@@ -766,3 +911,6 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         "router": {"model": ROUTER_TIER, "llm_calls": found.llm_calls},
         "notes": notes,
     }
+    if conscious is not None:  # only when ENABLE_CONSCIOUS_LAYER is on: with it off the plan has exactly the keys it always had. An endpoint hands the plan to its agent, which applies the tone.
+        plan["conscious"] = conscious
+    return plan

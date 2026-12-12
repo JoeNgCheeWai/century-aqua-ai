@@ -233,7 +233,7 @@ def _classify_by_type(query: str, user_tier: str) -> ClassifiedQuery:
             risk_level="low",  # advice only, like the factual path it replaces for these questions: no approval metadata is added
             suggested_agents=["cso"],
             max_tool_rounds=0,  # the CSO has no tools
-            max_output_tokens=4000,
+            max_output_tokens=8000,  # the CSO's registry cap (raised from 4000 with it): a test pins that the plan says what the registry says
             reasoning="Fish health, disease or vaccine question. Route to the Chief Science Officer."
         )
     

@@ -229,6 +229,18 @@ class FailuresTimeoutsAndOutputLimitsTests(unittest.TestCase):
         self.assertEqual(record["constraints"]["max_output_tokens"], 300)
         self.assertFalse(Harness().run([task("a", "cao", max_output_tokens=300)])["results"][0]["truncated"])
 
+    def test_the_ceiling_is_6000_tokens_so_a_sub_task_may_keep_up_to_24000_characters(self):
+        # Raised from 4000 tokens (16000 chars). NOTE what this does and does not do: it is the MOST a sub-task's own max_output_tokens may be. A sub-task that asks for less is clipped at what
+        # it asked for (the decomposer asks for 1500 tokens = 6000 chars), so raising this alone does not lengthen the answers the live pipeline keeps.
+        self.assertEqual((pe.MAX_OUTPUT_TOKENS_CEILING, pe.MAX_OUTPUT_TOKENS_CEILING * pe.CHARS_PER_TOKEN), (6000, 24000))
+        long_answer = "x" * 30000
+        asked_for_the_most = Harness(behaviour={"cao": long_answer}).run([task("a", "cao", max_output_tokens=6000)])["results"][0]
+        self.assertEqual((len(asked_for_the_most["output"]), asked_for_the_most["truncated"]), (24000, True))
+        asked_for_less = Harness(behaviour={"cao": long_answer}).run([task("a", "cao", max_output_tokens=1500)])["results"][0]
+        self.assertEqual((len(asked_for_less["output"]), asked_for_less["truncated"]), (6000, True))  # what the live decomposer asks for: unchanged by the ceiling
+        too_much = Harness(behaviour={"cao": long_answer}).run([task("a", "cao", max_output_tokens=9000)])["results"][0]
+        self.assertEqual(len(too_much["output"]), 24000)  # still clamped to the ceiling
+
     def test_constraints_are_clamped(self):
         result = Harness().run([task("a", "cao", max_output_tokens=10 ** 9, max_tool_rounds=-3)])
         self.assertEqual(result["results"][0]["constraints"], {"max_tool_rounds": 0, "max_output_tokens": pe.MAX_OUTPUT_TOKENS_CEILING})

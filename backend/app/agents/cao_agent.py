@@ -17,6 +17,8 @@ from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, langua
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
+from app.orchestration import tone_adjuster
+from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
@@ -211,6 +213,7 @@ async def get_cao_result(
     if prediction_rule:
         system = system + "\n\n" + prediction_rule
 
+    system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -227,6 +230,7 @@ async def get_cao_result(
             max_tokens=CAO_MAX_TOKENS,
             system=system,
             messages=messages,
+            **specialist_thinking_kwargs(model_id),
         )
 
     raw = "".join(block.text for block in response.content if block.type == "text")

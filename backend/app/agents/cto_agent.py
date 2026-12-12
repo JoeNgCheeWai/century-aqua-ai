@@ -42,6 +42,7 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
+from app.orchestration import tone_adjuster
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
@@ -983,6 +984,7 @@ async def get_cto_result(
     if memory:  # the learning loop: the CTO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
+    system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 

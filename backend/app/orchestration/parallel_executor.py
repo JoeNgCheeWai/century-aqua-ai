@@ -67,7 +67,7 @@ MAX_DESCRIPTION_IN_RESULT = 500
 CHARS_PER_TOKEN = 4
 DEFAULT_MAX_OUTPUT_TOKENS = 2500
 MIN_OUTPUT_TOKENS = 200
-MAX_OUTPUT_TOKENS_CEILING = 4000
+MAX_OUTPUT_TOKENS_CEILING = 6000  # raised from 4000 (16000 chars) to 6000 tokens (24000 chars): the most a sub-task may be allowed to KEEP. It is a ceiling on a sub-task's own max_output_tokens, not the default clip.
 DEFAULT_USER_ID = "chief_of_staff"
 
 COMPLETED = "completed"

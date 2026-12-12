@@ -1,6 +1,6 @@
 # Century Aqua AI (CAIP) - Architect's Blueprint
 
-## Build Status (Updated: 2026-12-11)
+## Build Status (Updated: 2026-12-13)
 
 This section is the ground truth, verified by direct file reads, import/usage searches and git history (not inferred from other docs). It supersedes anything below that conflicts with it. The rest of this file was last substantively updated **Nov 17, 2026**, which is **before all orchestration-layer work began** (first orchestration commit `d4dc514`, Dec 7) — treat Sections 1-17 below as historical/Phase 1-2 context, not current architecture, wherever they touch routing, memory or self-tuning.
 
@@ -8,7 +8,7 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - **Agents:** CAO, COO, CMO, CTO (Expert/Senior level), CSO, CoS, Dr. Aqua — all have direct, working internal endpoints (`/api/cao`, `/api/coo`, `/api/cmo`, `/api/cto`, `/api/cso`, `/api/cos`, `/api/dr_aqua`), each gated by its own `INTERNAL_*_KEY`.
 - **Semantic RAG:** Pinecone `knowledge_base` namespace, 176+ vectors as of the last ingestion run, cross-domain retrieval (`app/rag/knowledge_retriever.py`), live-tested end to end with real PMIDs from PubMed.
 - **Episodic Memory:** Postgres `ExecutiveMemory` table + Pinecone `executive_memory` namespace, shadow-governed by the Memory Controller, **role-scoped (by `role`: cao/coo/cmo/cto/cso/ceo), not user-scoped** — the table has no `userId`/tenant column.
-- **Epistemic Memory (partial):** Confidence scoring with source-reliability weighting is active, in `app/memory/controller.confidence()` (`source_weight × recency × verification × usage`, capped at 0.99). Cross-agent conflict detection is **not** part of this (see "Not Built" below).
+- **Epistemic Memory (partial):** Confidence scoring with source-reliability weighting is active, in `app/memory/controller.confidence()` (`source_weight × recency × verification × usage`, capped at 0.99). Cross-agent conflict detection is a separate layer (see "Epistemic Conflict Detection" under Built but Gated Off below).
 - **Predictive Memory (partial):** Forecasting/tracking is built in `app/agents/prediction_tools.py` (`record_prediction`), but the records are stored in an **ephemeral local JSON file**, not Postgres — a critical issue, see below.
 - **CoS Routing (RAG cross-search, distinct from the Chief of Staff below):** `agents_for_query()` in `app/rag/knowledge_retriever.py` is **keyword-based** (a hardcoded `DOMAIN_KEYWORDS` dict per agent), **not** semantic/Haiku-based. It decides which agents' knowledge libraries to cross-search, not which model routes the request.
 - **Scheduled Fetcher:** COO-prioritized, twice-weekly (Tuesday/Friday, 02:00 UTC), writes to the Postgres `IngestionAudit` table for audit logging. Commit `94d0a59`.
@@ -27,14 +27,29 @@ This section is the ground truth, verified by direct file reads, import/usage se
 ### 🔌 Built but Gated Off (feature flags are `false` in `render.yaml`)
 - **Dr. Aqua public endpoint:** `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` on both services. Public traffic through `/api/dr_aqua` still runs the old keyword-based path; the tier is still resolved on the server, the rate limit and Haiku-only model are unaffected either way. Left off deliberately: the internal, key-gated executive endpoints go live first, and the public endpoint follows once their telemetry is observed to be stable.
 
+**The 1-2-3-4 AI layer (built Dec 12-13, 2026; complete).** Four capabilities, each built, tested and committed on `feat/cto-inline-rules`, **not yet merged to `main` or deployed**, so none of them is live in production. Each is off unless its own flag is on: all four default to `false` in code and none is set in `render.yaml`. With a flag off there is no extra model call.
+
+- **Epistemic Conflict Detection** (`conflict_detector.py`, `conflict.py`, `conflict_audit.py`; flag `ENABLE_CONFLICT_DETECTION`): Detects direct contradictions and incompatible recommendations across multi-agent outputs (CAO, CMO, COO, CSO). Uses Haiku for cost-efficient claim extraction and pair comparison; code decides each conflict's type and severity. It flags only: it never changes or blocks an answer. Logs to `AdminAuditLog` (action `epistemic_conflict_detected`) and flags the conflicts in the synthesizer's output (a code-built "## Conflict Analysis" section); read-only admin endpoint `GET /api/admin/conflicts`. Seeded tests (3 hand-written cases, 18 runs against the real Haiku, using the one-off, deliberately uncommitted `scripts/test_conflict_detector_seeded.py`): a conflict was found between the right agents with the right type in all 12 positive runs (100% true positive rate) and none was reported in all 6 no-conflict runs (0 false positives). Severity matched the expected level in 10 of 12 runs (it moves between high and medium with the confidences the model extracts). That is a small seeded sample, not a measured production false-positive rate.
+- **Predictive Scenario Modeling** (`scenario_modeler.py`; flag `ENABLE_SCENARIO_MODELING`): Monte Carlo "what-if" analysis. The model (Haiku) proposes the variables, ranges and thresholds; code validates them and computes every probability; Sonnet interprets the numbers (a model never writes a probability). Runs in parallel with the specialists, so it normally adds no latency to a run. Only for Enterprise and Consultation requests that read as a what-if. It reads the `Prediction` table but never writes to it: a scenario is not a tracked forecast. Audit action `scenario_model_run`; admin endpoint `GET /api/admin/scenarios`; also offered to the CAO and COO as the `model_scenarios` tool. Its output is an estimate from stated assumptions, not measured farm data.
+- **Immune System** (`immune_guardrails.py`, plus `immune_review.py` for the COO's oversight; flag `ENABLE_IMMUNE_SYSTEM`): Real-time prompt-injection defense (regex first, Haiku only for doubtful wording, checked before any routing), agent-output validation against the agent's role, and per-query cost anomaly detection. Every event is one `AdminAuditLog` row (action `immune_system_triggered`) holding a length and a hash, never the text. Includes COO oversight tools (`review_immune_flags`, `recommend_immune_tuning`: review is read-only, and a recommendation is only recorded as `pending_ceo_approval`, never applied) and admin endpoint `GET /api/admin/immune-stats`. Fail-open by design: when the Haiku check fails or times out, the query or answer goes through. A confirmed injection (a strong regex pattern, or Haiku judging a doubtful query to be an attack) and a cost anomaly (which stops the next specialist call) block; output validation only flags.
+- **Conscious Layer** (`conscious_layer.py`, `sentiment_detector.py`, `tone_adjuster.py`, `feedback_tracker.py`; flag `ENABLE_CONSCIOUS_LAYER`): Real-time user sentiment detection (Haiku, six categories: neutral, frustrated, confused, urgent, positive, excited), dynamic tone adaptation injected into each executive's system prompt (appended after the cached prefix; style and length only, never substance; code writes the instruction text), emotional memory tracking in `ExecutiveMemory` (one hidden row per named user: counts and preferences, no message text), and feedback signal detection ("thanks", "that's wrong"). Background-thread architecture adds no latency (live check, mean of three plan-only calls: 5.66 s with the layer off, 5.36 s on). Audit actions `sentiment_detected`, `tone_adjusted`, `feedback_recorded` (message length and hash only); admin endpoint `GET /api/admin/emotional-memory/{user_id}`.
+
 ### ❌ Not Built
-- **Epistemic cross-agent conflict detection:** explicitly deferred, per `backend/docs/epistemic_memory_design.md` §10 ("Out of scope for v1"). No automated function that finds contradicting memories exists anywhere in the codebase; `disputed` is set by a person only.
-- **Predictive scenario modeling:** only a `scenarios` JSON field exists in some agents' own prompt-level output format. There is no dedicated scenario-modeling engine.
+- Nothing is outstanding in this category now: the two items that were listed here (cross-agent conflict detection and predictive scenario modeling) are built; see **Built but Gated Off** above. A memory's `disputed` status is still set by a person only: the conflict detector flags disagreements between agents' answers and changes no memory.
 
 ### ⚠️ Critical Issues
 - **`ORCHESTRATION_OPTIMIZER_SCHEDULE` not set — optimizer cannot learn from production traffic until this flag is enabled.** `app/main.py` calls `optimization_engine.start_learning_job()` at startup, which returns without starting anything unless the flag is `true`/`on`/`1`/`yes`. It is absent from `render.yaml` and `backend/.env`, so no 24-hour learning cycle runs, no source weights are recalibrated and the Gaussian Optimizer stays `"withheld"`. Earlier versions of this file wrongly said the cycle runs unconditionally.
 - **Predictive memory storage — now URGENT:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. This was a known gap while the orchestration layer was gated off; now that it is **live in production** (commit `df3805d`) and actively generating predictions on real traffic, every one of them is at risk on the next redeploy. Needs migration to Postgres before it can be relied on.
 - **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system.
+
+### ⚠️ Known Limitations / Pending (1-2-3-4 AI layer)
+
+- **All four capabilities are gated by feature flags** (`ENABLE_CONFLICT_DETECTION`, `ENABLE_SCENARIO_MODELING`, `ENABLE_IMMUNE_SYSTEM`, `ENABLE_CONSCIOUS_LAYER`), all default to `false`, and none is set in `render.yaml`. They are also not deployed yet (see What's Next).
+- **Specialist output truncation at ~6,000 characters remains unresolved** (affects conflict detection and immune system visibility). The conflict detector and the synthesizer each read at most 6,000 characters of a specialist's answer, and the immune system's Haiku check reads at most the first 3,000, so a claim, a contradiction or an off-role passage beyond those points is not seen.
+- **Conscious Layer: the positive tone does not enforce brevity.** The model ignores the "do not pad" instruction (in the live check the positive-message answer was longer with the tone, 309 words, than without it, 199); word limits are requests, not enforced. Accepted as non-critical. (The urgent tone did work in the same run: 561 words down to 254.)
+- **Conscious Layer: feedback detection is phrase-based.** Sarcasm ("great, thanks a lot") reads as positive and a polite negative may be missed. Accepted for now.
+- **Cost anomaly thresholds (`EXPECTED_TOKENS`) are uncalibrated guesses** (Enterprise 120,000 and Consultation 200,000 tokens), never measured against real per-query usage; the guard has only been demonstrated with the limit patched down. Needs production data before `ENABLE_IMMUNE_SYSTEM` is turned on.
+- **Direct agent endpoints (`POST /api/cao` and the rest) are not protected by the immune system.** The injection pre-check runs on the Chief of Staff's executing path, not on a plan-only call, so wiring the direct endpoints in is a separate task.
 
 ### Git Commits (orchestration-layer build sequence)
 - `d4dc514` (Dec 7) — Phase 1: Chief of Staff routing layer, Haiku-based query classification
@@ -49,6 +64,13 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - `aa05280` (Dec 11) — 10-Day Scheduled Fetcher with `IngestionAudit`
 - `94d0a59` (Dec 11) — Wire COO prioritizer into the sustainable fetcher
 - `df3805d` (Dec 11) — Enable Chief of Staff orchestration layer in production (CAO/COO/CMO/CSO/CTO), fix CSO routing gap, add graceful degradation audit trail
+- `3893dc7` (Dec 12) — feat: implement epistemic cross-agent conflict detection
+- `6718610` (Dec 12) — feat: implement predictive scenario modeling (Monte Carlo)
+- `5a38548` (Dec 12) — feat: implement light immune system (injection, output, cost)
+- `caa4730` (Dec 12) — fix: immune system skips truncated outputs
+- `5ee9908` (Dec 12) — feat: add COO oversight tools for immune system
+- `341e254` (Dec 13) — feat: implement conscious layer (sentiment and tone adaptation)
+- The six commits above, plus the supporting fixes `2163bb4` (conflict severity note), `6dd2c3b` (specialist thinking no longer spends the answer cap) and `d4a7efe` (raised specialist token caps), are on `feat/cto-inline-rules` and not yet merged to `main`.
 
 ### Roadmap / Planned, Not Yet Built or Reflected in Code
 These appear in `BUILD_LOG.md` (dated Dec 1, 2026) as intentions, not as implemented architecture. Nothing in `backend/app` currently calls a non-Claude model or runs outside the Vercel/Render cloud deployment:
@@ -60,6 +82,12 @@ The strategic decision is made: the Chief of Staff is enabled in production for 
 - **Immediate:** fix predictive memory's ephemeral JSON storage → Postgres. This is now urgent, not just a known gap: the live orchestration layer is actively generating predictions on real traffic that are lost on every Render redeploy.
 - **Short-term:** enable Dr. Aqua (`ENABLE_CHIEF_OF_STAFF_DR_AQUA=true`) after observing the internal endpoints' telemetry for 1-2 days.
 - **Monitor:** the Gaussian Optimizer will transition from `"withheld"` to `"applied"` once the 24-hour learning job accumulates enough real traffic data to tune a tier and query type with confidence.
+
+**Next priorities (the 1-2-3-4 AI layer is complete):**
+1. **Production deployment** — merge `feat/cto-inline-rules` to `main`, apply the Prisma migrations, verify the Render deploy, and backfill audit records (the backfill writes to the production database and needs explicit approval first).
+2. **Autonomous CTO** — upgrade from code generator to multi-step planning/execution agent with tool access.
+3. **Tech Literature Research** — give the CTO access to a curated `tech_literature` RAG namespace.
+4. **Digital Foundry** — abstract agent shells for Depthium Lab to instantiate domain-specific AI executives.
 
 ---
 

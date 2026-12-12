@@ -40,6 +40,8 @@ from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
+from app.orchestration import tone_adjuster
+from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
@@ -61,7 +63,7 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-CSO_MAX_TOKENS = _int_env("CSO_MAX_TOKENS", 4000)  # the registry's max_output_tokens for the CSO
+CSO_MAX_TOKENS = _int_env("CSO_MAX_TOKENS", 8000)  # the registry's max_output_tokens for the CSO (raised from 4000: a long answer was cut off at the cap)
 
 _client: AsyncAnthropic | None = None
 
@@ -341,9 +343,10 @@ async def get_cso_result(
             block, notes = await _memory_block(query, outcome)
             if block:
                 system = system + "\n\n" + block
+        system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: AFTER the cached prefix; unchanged when there is no tone
         system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # the constitution + role prompt are the cached prefix; RAG and memory come after it
         model_id = resolve_model(model_tier, CSO_MODEL)
-        response = await llm_cache.create(_get_client(), model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages)
+        response = await llm_cache.create(_get_client(), model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages, **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
         raw = "".join(block.text for block in response.content if block.type == "text")
         stop = response.stop_reason
 

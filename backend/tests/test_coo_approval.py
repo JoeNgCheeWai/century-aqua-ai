@@ -490,7 +490,7 @@ class OnlyTheCooHoldsTheToolsTests(GuardedTestCase):
         memory = ["save_memory", "search_memory"]
         self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing",
                                                         "manage_fetch_queue", "review_executive_task", "notify_ceo_of_critical_decision", "get_all_audit_logs",
-                                                        "generate_audit_report", "promote_memory", "consolidate_memories", *memory])
+                                                        "generate_audit_report", "promote_memory", "consolidate_memories", "review_immune_flags", "recommend_immune_tuning", *memory])
         self.assertEqual(exec_tools.tool_names("cao"), ["read_farm_records", "read_knowledge_base", "diagnose_recommendation", "submit_plan_for_approval", *memory])
         self.assertEqual(exec_tools.tool_names("cmo"), ["read_brand_file", "diagnose_asset_request", "submit_plan_for_approval", *memory])
 

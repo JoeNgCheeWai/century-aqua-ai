@@ -47,7 +47,7 @@ from typing import Any
 
 from app.agents import coo_escalation, memory_tools
 from app.agents import execution_plan as plan_rules
-from app.governance import admin_store, audit_report, ceo_notifications, db, operations_log, task_events
+from app.governance import admin_store, audit_report, ceo_notifications, db, immune_review, operations_log, task_events
 from app.governance.scoring import REVIEW_THRESHOLD
 from app.memory import controller as memory_controller
 
@@ -57,7 +57,10 @@ REVIEW_TOOL, AUDIT_TOOL = "review_executive_task", "get_all_audit_logs"
 NOTIFY_TOOL, REPORT_TOOL = "notify_ceo_of_critical_decision", "generate_audit_report"
 PROMOTE_TOOL = "promote_memory"
 CONSOLIDATE_TOOL = "consolidate_memories"
-TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL, PROMOTE_TOOL, CONSOLIDATE_TOOL)
+IMMUNE_REVIEW_TOOL, IMMUNE_TUNING_TOOL = "review_immune_flags", "recommend_immune_tuning"  # immune system OVERSIGHT: a read and a note for the CEO. Neither changes any rule, threshold or answer.
+TOOL_NAMES = (REVIEW_TOOL, NOTIFY_TOOL, AUDIT_TOOL, REPORT_TOOL, PROMOTE_TOOL, CONSOLIDATE_TOOL, IMMUNE_REVIEW_TOOL, IMMUNE_TUNING_TOOL)
+TUNING_ACTOR, TUNING_STATUS = "ai_coo", "pending_ceo_approval"
+MIN_TUNING_CHARS, MAX_TUNING_CHARS, MAX_TUNING_PER_TURN, TUNING_TIMEOUT_SECONDS = 40, 2000, 1, 3.0
 MAX_CONSOLIDATIONS_PER_TURN = 2
 CONSOLIDATE_TIMEOUT_SECONDS = 20.0  # a consolidation reads and writes rows only (no model, no embedding); past this the report is returned without it
 PROMOTE_LOG_ACTION = "coo_memory_promotion"  # this tool's own AdminAuditLog row (the status change itself is the controller's memory_status_change row)
@@ -140,6 +143,19 @@ SPECS: list[dict[str, Any]] = [
           "the CEO's). preview=true shows what WOULD merge and changes nothing; otherwise it needs the same switch as approvals. Every merge is on the audit record (memory_consolidation).",
           {"role": {"type": "string", "enum": ["CAO", "CTO", "CMO"], "description": "Optional: only this role's memories. Left out, all three."},
            "preview": {"type": "boolean", "description": "True to only show what would be merged."}}, []),
+    _spec(IMMUNE_REVIEW_TOOL,
+          "Read what the IMMUNE SYSTEM has flagged or blocked: prompt-injection blocks, specialist answers flagged as off-role, and runs stopped for spend. Read-only; counts by guardrail, "
+          "severity and agent, and the newest ten events with their reasons (never a question's text). Severity is assigned by code from the guardrail type, not measured. Only output flags "
+          "name an agent. The log cannot say which flags were WRONG: judge false positives from the reasons. Report only what it says.",
+          {"days_back": {"type": "integer", "description": f"How many days back, 1-{immune_review.MAX_DAYS} (default {immune_review.DEFAULT_DAYS})."},
+           "guardrail_type": {"type": "string", "enum": list(immune_review.GUARDRAILS), "description": "Optional."},
+           "agent_role": {"type": "string", "description": "Optional: only output flags about this role, e.g. cao."},
+           "min_severity": {"type": "string", "enum": list(immune_review.SEVERITIES), "description": "Optional: this severity or higher."}}, []),
+    _spec(IMMUNE_TUNING_TOOL,
+          "Record YOUR analysis of the immune system, with the rule or threshold changes you recommend, for the CEO to review. It CHANGES NOTHING: no rule, threshold or switch moves; it only "
+          "writes your text to the audit log as pending. Base it on what review_immune_flags returned: false-positive patterns, how well each guardrail works, the cost-anomaly threshold. "
+          "Say what you saw, what you suggest and what you could not tell. At most once per answer.",
+          {"analysis": {"type": "string", "description": f"Your analysis and recommendation in plain language, {MIN_TUNING_CHARS}-{MAX_TUNING_CHARS} characters."}}, ["analysis"]),
 ]
 
 
@@ -574,12 +590,83 @@ async def get_all_audit_logs(agent_id: Any, action_type: Any = None, limit: Any 
     return f"{len(rows)} audit entr(ies), newest first (metadata only):\n" + "\n".join(_row_text(r) for r in rows), True, "audit_log", len(rows)
 
 
+# ------------------------------------------------------------------------------------------------ immune system oversight
+def _render_immune(data: dict[str, Any]) -> str:
+    f = data["filters"]
+    shown = ", ".join(f"{k}={v}" for k, v in f.items() if v) or "none"
+    lines = [f"Immune system, last {data['window_days']} day(s) (filters: {shown}): {data['total']} event(s).", data["severity_note"]]
+    if not data["total"]:
+        return "\n".join(lines + ["Nothing matched. That means nothing was logged, not that the guardrails are working: they log only what they block or flag, and only while ENABLE_IMMUNE_SYSTEM is on."])
+    lines.append("By guardrail: " + ", ".join(f"{k} {n}" for k, n in data["by_guardrail"].items()))
+    lines.append("By severity: " + ", ".join(f"{k} {n}" for k, n in data["by_severity"].items() if n))
+    lines.append("By agent (output flags only): " + (", ".join(f"{k} {n}" for k, n in data["by_agent"].items()) or "none"))
+    lines.append(f"Newest {len(data['recent'])}:")
+    lines += [f"[{i['id']}] {i['timestamp']} | {i['guardrail']} ({i['severity']}) {i['outcome']}" + (f" | {i['agent']}" if i["agent"] else "") + (f" via {i['checked_by']}" if i["checked_by"] else "")
+              + f" | {i['reason']}" for i in data["recent"]]
+    return "\n".join(lines)
+
+
+async def review_immune_flags(days_back: Any = None, guardrail_type: Any = None, agent_role: Any = None, min_severity: Any = None) -> Result:
+    """Read-only summary of the immune system's flags (immune_review.summarize). NEVER RAISES. Returns (text, ok, target, rows). Never a question's text."""
+    target = "immune_flags"
+    if not db.is_configured():
+        return _fail("ERROR: the audit log is not available, so the immune system's flags cannot be read. Do not say there were none.", target)
+    try:
+        data = await asyncio.wait_for(immune_review.summarize(days_back, guardrail_type, agent_role, min_severity), timeout=10.0)
+    except immune_review.FilterError as exc:
+        return _fail(f"ERROR: {exc}", target)
+    except Exception as exc:
+        logger.error("coo_tools: review_immune_flags could not read (%s)", type(exc).__name__)
+        return _fail("ERROR: the immune system's flags could not be read. Do not say there were none.", target)
+    return _render_immune(data), True, target, data["total"]
+
+
+def _tuning_sync(details: dict[str, Any]) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb)) RETURNING "id"',
+                    (TUNING_ACTOR, immune_review.RECOMMEND_ACTION, "ImmuneSystem", "tuning", db.json_param(details)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+async def recommend_immune_tuning(analysis: Any) -> Result:
+    """
+    Log the COO's analysis as an ``immune_tuning_recommended`` AdminAuditLog row, status pending_ceo_approval. NEVER RAISES. It changes NO rule, threshold or switch: the row is a note for the CEO
+    (the shape of coo_memory_promotion's row). The text is cleaned (secrets masked, spaces collapsed) and bounded. Returns (text, ok, target, rows).
+    """
+    target = "immune_tuning"
+    text = " ".join(plan_rules.redact_secrets(analysis).split()) if isinstance(analysis, str) else ""
+    if len(text) < MIN_TUNING_CHARS:
+        return _fail(f"ERROR: give your analysis in at least {MIN_TUNING_CHARS} characters: what you saw in the flags, what you recommend and what you could not tell. Nothing was recorded.", target)
+    if len(text) > MAX_TUNING_CHARS:
+        return _fail(f"ERROR: the analysis is {len(text)} characters; the limit is {MAX_TUNING_CHARS}. Shorten it. Nothing was recorded.", target)
+    if not db.is_configured():
+        return _fail("NOT RECORDED: the audit log is not available, so the CEO cannot see this recommendation. Do not say it was recorded.", target)
+    try:
+        row_id = await asyncio.wait_for(db.run(_tuning_sync, {"analysis": text, "status": TUNING_STATUS, "recommended_by": "coo", "changes_applied": False}), timeout=TUNING_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.error("coo_tools: recommend_immune_tuning could not write (%s)", type(exc).__name__)
+        return _fail("NOT RECORDED: the recommendation could not be written. Do not say it was recorded.", target)
+    return (f"Recorded as audit entry #{row_id} ({immune_review.RECOMMEND_ACTION}, {TUNING_STATUS}). Nothing was changed: no rule, threshold or switch moved. The CEO decides whether to act on it. "
+            "Say it was recorded for the CEO's review, never that it was applied."), True, target, 1
+
+
 # ------------------------------------------------------------------------------------------------ the entry point exec_tools calls
 async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> Result:
-    """Run one of the five tools for ``role``. Refuses every role but the COO. Bounded per answer. NEVER RAISES."""
+    """Run one of the COO's tools for ``role``. Refuses every role but the COO. Bounded per answer. NEVER RAISES."""
     if role != ROLE or name not in TOOL_NAMES:
         return _fail(f"{name} is not one of your tools")
     try:
+        if name == IMMUNE_REVIEW_TOOL:  # a read: it shares the audit-read allowance
+            if getattr(outcome, "audit_queries", 0) >= MAX_AUDIT_QUERIES_PER_TURN:
+                return _fail(f"Audit-read limit reached ({MAX_AUDIT_QUERIES_PER_TURN} per answer). Work with what you have already read.", "immune_flags")
+            outcome.audit_queries = getattr(outcome, "audit_queries", 0) + 1
+            return await review_immune_flags(args.get("days_back"), args.get("guardrail_type"), args.get("agent_role"), args.get("min_severity"))
+        if name == IMMUNE_TUNING_TOOL:
+            if getattr(outcome, "immune_tunings", 0) >= MAX_TUNING_PER_TURN:
+                return _fail("A tuning recommendation was already recorded in this answer. Put any further thoughts in your reply to the CEO.", "immune_tuning")
+            outcome.immune_tunings = getattr(outcome, "immune_tunings", 0) + 1
+            return await recommend_immune_tuning(args.get("analysis"))
         if name == REVIEW_TOOL:
             if getattr(outcome, "coo_decisions", 0) >= MAX_DECISIONS_PER_TURN:
                 return _fail(f"Decision limit reached ({MAX_DECISIONS_PER_TURN} per answer). Tell the CEO which tasks are still waiting.", "task")
