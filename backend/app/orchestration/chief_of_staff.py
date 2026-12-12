@@ -250,7 +250,7 @@ _LIMITS: dict[str, tuple[int, int]] = {
     "routine_code": (3, 800),
     "analytical": (4, 2500),
     "strategic": (6, 4000),
-    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on; the token cap matches the live CSO endpoint's own CSO_MAX_TOKENS default
+    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on. This is the ROUTER's budget for the request and is only recorded for the CSO (never enforced); the CSO's own answer cap is its registry's max_output_tokens (8000, raised from 4000) and a sub-task's clip comes from _constraints_for
 }
 FALLBACK_MAX_OUTPUT_TOKENS = 1000  # Dr. Aqua never writes more than this, whatever the question was (her registry cap in app/agents/registry.py)
 

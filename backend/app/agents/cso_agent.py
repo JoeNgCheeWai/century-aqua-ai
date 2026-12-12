@@ -62,7 +62,7 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-CSO_MAX_TOKENS = _int_env("CSO_MAX_TOKENS", 4000)  # the registry's max_output_tokens for the CSO
+CSO_MAX_TOKENS = _int_env("CSO_MAX_TOKENS", 8000)  # the registry's max_output_tokens for the CSO (raised from 4000: a long answer was cut off at the cap)
 
 _client: AsyncAnthropic | None = None
 

@@ -65,7 +65,7 @@ AGENTS: dict[str, AgentSpec] = {
     # brief's "flat_cost" (the repo has no per-token price).
     "cso": AgentSpec(
         "cso", "Chief Science Officer", "INTERNAL_CSO_KEY", "app.agents.cso_agent:get_cso_answer",
-        min_tier="enterprise", cost_per_query_usd=0.01, max_output_tokens=4000, model_tier="sonnet",
+        min_tier="enterprise", cost_per_query_usd=0.01, max_output_tokens=8000, model_tier="sonnet",  # 8000 (was 4000): a long CSO answer was being cut off at the cap (measured 2026-12-12)
         capabilities=("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"),
     ),
     # The Chief of Staff as the founder's strategic advisor in conversation (Phase 1: POST /api/cos, app/api/cos.py; its key INTERNAL_COS_KEY). It is registered so that the admin kill switch

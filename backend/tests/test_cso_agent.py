@@ -94,7 +94,7 @@ class RegistryTests(CsoCase):
     def test_the_cso_is_registered_with_the_briefed_values(self):
         spec = registry.spec("cso")
         self.assertEqual((spec.agent_id, spec.title, spec.min_tier, spec.max_output_tokens, spec.model_tier, spec.cost_per_query_usd),
-                         ("cso", "Chief Science Officer", "enterprise", 4000, "sonnet", 0.01))
+                         ("cso", "Chief Science Officer", "enterprise", 8000, "sonnet", 0.01))
         self.assertEqual(spec.capabilities, ("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"))
         self.assertTrue(spec.available)
         self.assertIs(registry.load_answer_function("cso"), cso_agent.get_cso_answer)
