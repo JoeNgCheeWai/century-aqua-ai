@@ -6,7 +6,10 @@ Gated by INTERNAL_ADMIN_KEY (header X-Internal-Admin-Key), exactly like every ot
 the server, 401 for a missing or wrong key. No agent key opens it.
 
     GET /api/admin/conflicts?limit=20&offset=0&severity=high&agent=cmo&days=7
-        {items: [{id, timestamp, severity, summary, conflict_count, agent_roles, conflicts: [...]}], total, limit, offset}
+        {items: [{id, timestamp, severity, summary, conflict_count, agent_roles, conflicts: [...]}], total, limit, offset, severity_note}
+
+``severity_note`` is always present and says: "Severity is approximate, based on LLM extraction confidence." Severity is computed by code from the two claims' stated confidences, which a model
+extracts from each answer and which vary from run to run, so the same contradiction can be rated high one time and medium the next. The type of a conflict and which agents clash are steadier.
 
 Filters: ``severity`` (low|medium|high: the row's highest severity), ``agent`` (a role that took part), ``days`` (only the last N days). ``total`` counts every matching row. It only
 READS. A database problem is a genuine 503 (app.api.admin.common.unavailable), never an empty list: an empty list would tell the CEO the specialists never disagree, which may not be true.
@@ -34,6 +37,9 @@ router = APIRouter()
 
 WHAT = "Conflict log"
 MAX_LIMIT = 100
+# Said in every response, because it is true and a reader should not have to find it in the code: severity is computed by code from the two claims' STATED CONFIDENCES, and those come from
+# a model's extraction of each answer, which varies from run to run (measured: the same contradiction was rated high in 3 of 5 repeats and medium in 2). Treat it as a rough ordering, not a measurement.
+SEVERITY_NOTE = "Severity is approximate, based on LLM extraction confidence."
 ROLE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 SEVERITY = re.compile("^(" + "|".join(SEVERITIES) + ")$")
 
@@ -86,4 +92,4 @@ async def list_conflicts(x_internal_admin_key: str | None = Header(default=None)
         rows, total = await db.run(_read_sync, severity, agent, days, limit, offset)
     except Exception as exc:
         raise common.unavailable(WHAT, exc) from exc
-    return {"items": [present(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+    return {"items": [present(r) for r in rows], "total": total, "limit": limit, "offset": offset, "severity_note": SEVERITY_NOTE}

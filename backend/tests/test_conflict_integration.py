@@ -387,6 +387,14 @@ class TheAdminEndpointTests(unittest.TestCase):
         response, _ = self.get(rows=[])
         self.assertEqual((response.status_code, response.json()["items"], response.json()["total"]), (200, [], 0))
 
+    def test_every_response_says_that_severity_is_approximate(self):
+        # Measured on the live model: the same contradiction was rated high in 3 of 5 repeats and medium in 2, because the extracted confidence varies. The response says so.
+        expected = "Severity is approximate, based on LLM extraction confidence."
+        for rows in ([stored_row()], []):  # with rows and with none: the caveat does not depend on there being something to caveat
+            body = self.get(rows=rows)[0].json()
+            self.assertEqual(body["severity_note"], expected)
+        self.assertEqual(conflicts_api.SEVERITY_NOTE, expected)
+
     def test_the_filters_and_paging_are_passed_to_the_read(self):
         _, reader = self.get(params="?severity=HIGH&agent=CMO&days=7&limit=5&offset=10")
         reader.assert_called_once_with("high", "cmo", 7, 5, 10)
