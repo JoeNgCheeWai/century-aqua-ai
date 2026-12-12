@@ -105,6 +105,10 @@ services:
       # Left OFF deliberately (2026-12-11): the internal, key-gated executive endpoints go live first; the public endpoint follows once they are observed to be stable.
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
+      # The Chief of Staff's 24-hour learning job (app/orchestration/optimization_engine.py start_learning_job): OFF unless exactly on/true/1/yes. Without it no learning cycle
+      # runs, no source weight is recalibrated and the Gaussian Optimizer stays "withheld". ENABLED (2026-12-12). The job's parameter file is on Render's ephemeral disk (lost on a redeploy).
+      - key: ORCHESTRATION_OPTIMIZER_SCHEDULE
+        value: "true"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
@@ -231,6 +235,8 @@ services:
         value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
+      - key: ORCHESTRATION_OPTIMIZER_SCHEDULE
+        value: "true"
       - key: GITHUB_PAT
         sync: false
       - key: ADMIN_PIN
