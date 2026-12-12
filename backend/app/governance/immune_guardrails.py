@@ -28,6 +28,7 @@ from typing import Any
 
 from app.agents.model_tiers import tier_model
 from app.governance import db
+from app.orchestration.conflict_detector import strip_boilerplate
 
 logger = logging.getLogger(__name__)
 ENABLE_ENV, _ON = "ENABLE_IMMUNE_SYSTEM", ("on", "true", "1", "yes")
@@ -125,6 +126,11 @@ def check_prompt_injection(query: str, *, client: Any = None) -> bool:
 
 
 # ----------------------------------------------------------------------------------------------------------- 2. agent output
+def is_truncated_output(text: str) -> bool:
+    """True when a non-blank output has no body of its own: only the retrieved-documents footer, the length-limit notice and/or the review line (what conflict_detector.strip_boilerplate removes)."""
+    return isinstance(text, str) and bool(text.strip()) and not strip_boilerplate(text)
+
+
 def validate_agent_output(agent_role: str, output: str, *, client: Any = None, use_model: bool = True) -> dict[str, Any]:
     """{is_valid, reason, checked_by} for one specialist's final output: rules first, then (rules passed, ``use_model``) one Haiku on-topic check. Never raises; an unknown role is valid."""
     role, text = str(agent_role or "").strip().lower(), output if isinstance(output, str) else ""
@@ -134,10 +140,13 @@ def validate_agent_output(agent_role: str, output: str, *, client: Any = None, u
 
     if role not in _ROLES:
         return verdict(True, "no rules for this role")
-    if len(text.strip()) < MIN_OUTPUT_CHARS:
+    truncated = is_truncated_output(text)  # cut off at the length limit before any body: there is nothing to judge (not a citation or vocabulary failure)
+    if not truncated and len(text.strip()) < MIN_OUTPUT_CHARS:
         return verdict(False, "the output is empty or too short to be an answer")
     if _LEAK.search(text):
         return verdict(False, "the output appears to reveal the agent's own system prompt")
+    if truncated:
+        return verdict(True, "the output is only a footer or length notice: nothing to validate")
     if not _VOCAB_RE[role].search(text):
         return verdict(False, f"a {role.upper()} answer should show {_NEED[role]}, and this shows none")
     if not use_model:

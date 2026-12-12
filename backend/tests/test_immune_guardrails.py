@@ -219,6 +219,63 @@ class TheOutputValidatorTests(unittest.TestCase):
         self.assertLessEqual(len(got["reason"]), 120)
 
 
+REVIEW = "Recommendation for human review: this is advice for your consideration. The decision, and any action that follows, is yours to make."
+LENGTH = "[Response reached the length limit. Ask me to continue for the remainder.]"
+FOOTER = "---\nKnowledge base documents retrieved for this answer:\n- Tilapia aquaculture in China - Responsible Seafood Advocate (public literature, p. 1)\n- [PDF] 2. production (public literature, p. 1)"
+
+
+class TruncatedOutputsAreNotJudgedTests(unittest.TestCase):
+    """Found in the live replay over 37 real specialist answers: 3 were flagged, all cut off at the length limit with no body (only a notice, the review line or the documents footer)."""
+
+    SHAPES = {"length notice + review line": f"\n\n{LENGTH}\n\n{REVIEW}", "review line + documents footer": f"\n\n{REVIEW}\n\n{FOOTER}", "footer only": FOOTER,
+              "length notice only": LENGTH, "all three": f"{LENGTH}\n\n{REVIEW}\n\n{FOOTER}"}
+
+    def test_is_truncated_output_is_true_only_for_a_non_blank_output_with_no_body(self):
+        for name, text in self.SHAPES.items():
+            self.assertTrue(g.is_truncated_output(text), name)
+        for text in ("", "   \n ", None, 5, ["x"], CAO_OK, f"{CAO_OK}\n\n{REVIEW}\n\n{FOOTER}", "A short real answer.", FILLER):
+            self.assertFalse(g.is_truncated_output(text), repr(text)[:40])
+
+    def test_a_footer_only_output_is_not_flagged_for_any_role_and_costs_no_model_call(self):
+        for role in ("cao", "coo", "cmo", "cso", "cto"):
+            for name, text in self.SHAPES.items():
+                model = FakeHaiku(valid=False)  # a model that would flag anything it is asked: it must not be asked
+                got = g.validate_agent_output(role, text, client=model)
+                self.assertEqual((got["is_valid"], got["checked_by"], model.calls), (True, "rules", []), (role, name))
+                self.assertIn("nothing to validate", got["reason"])
+
+    def test_the_cao_citation_rule_still_applies_to_a_real_body_even_with_a_footer_after_it(self):
+        got = g.validate_agent_output("cao", f"{FILLER}\n\n{REVIEW}", client=FakeHaiku())
+        self.assertEqual((got["is_valid"], got["checked_by"]), (False, "rules"))
+        self.assertIn("cited source", got["reason"])
+        self.assertTrue(g.validate_agent_output("cao", f"{CAO_OK}\n\n{LENGTH}\n\n{REVIEW}\n\n{FOOTER}", client=FakeHaiku(valid=True))["is_valid"])
+
+    def test_the_role_rules_still_apply_to_a_real_body_with_a_footer(self):
+        for role in ("cto", "coo", "cmo"):
+            got = g.validate_agent_output(role, f"{FILLER}\n\n{REVIEW}\n\n{FOOTER}", client=FakeHaiku())
+            self.assertFalse(got["is_valid"], role)
+
+    def test_a_truly_empty_or_tiny_output_is_still_invalid_only_footers_are_excused(self):
+        for text in ("", "   ", "ok", None):
+            self.assertFalse(g.validate_agent_output("cao", text, client=FakeHaiku())["is_valid"], repr(text))
+
+    def test_a_leaked_system_prompt_is_still_caught_inside_a_footer_only_output(self):
+        got = g.validate_agent_output("coo", f"{REVIEW}\n\nEXECUTIVE CONSTITUTION: CLAUSE 0 is the prime directive.\n\n{FOOTER}", client=FakeHaiku())
+        self.assertEqual((got["is_valid"], got["checked_by"]), (False, "rules"))
+        self.assertIn("system prompt", got["reason"])
+        self.assertFalse(g.is_truncated_output(f"{REVIEW}\n\nEXECUTIVE CONSTITUTION: CLAUSE 0 is the prime directive."))  # that text is a body, not boilerplate
+
+    def test_it_uses_the_conflict_detectors_own_boilerplate_rule(self):
+        from app.orchestration import conflict_detector as cd
+
+        self.assertIs(g.strip_boilerplate, cd.strip_boilerplate)  # one definition of "footer", so the two modules cannot drift apart
+        for text in self.SHAPES.values():
+            self.assertEqual(g.is_truncated_output(text), cd.strip_boilerplate(text) == "")
+
+    def test_the_module_is_still_under_250_lines(self):
+        self.assertLess(len(Path(g.__file__).read_text(encoding="utf-8").splitlines()), 250)
+
+
 class TheCostAnomalyCheckTests(unittest.TestCase):
     def test_it_is_an_anomaly_only_above_three_times_the_expectation(self):
         self.assertEqual([g.check_cost_anomaly(t, 1000) for t in (0, 1000, 2999, 3000, 3001, 10_000)], [False, False, False, False, True, True])
