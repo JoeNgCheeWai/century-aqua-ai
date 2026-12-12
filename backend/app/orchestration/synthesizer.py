@@ -41,6 +41,8 @@ from typing import Any
 
 from app.agents.model_tiers import tier_model
 from app.models.conflict import SEVERITIES, ConflictReport
+from app.models.scenario import ScenarioReport
+from app.orchestration.scenario_modeler import scenario_section
 from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, epistemic_tags
 
 logger = logging.getLogger(__name__)
@@ -197,9 +199,10 @@ _REVIEW_LINE = re.compile(r"(?mi)^[ \t>*_-]*recommendation for human review\s*:.
 _MODEL_CONFLICT_HEADING = re.compile(r"(?im)^#{1,4}\s*conflict analysis\b.*$")
 
 
-def assemble(model_text: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None) -> str:
-    """The model's body, then code's evidence figures, then (when conflicts were detected) code's Conflict Analysis, then the closing review line LAST (the model's own if it wrote one,
-    else the default). If the model wrote its own "Conflict Analysis" heading anyway, it is renamed, so the code-written section is the only one with that name."""
+def assemble(model_text: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None, scenario_report: Any = None) -> str:
+    """The model's body, then code's evidence figures, then (when conflicts were detected) code's Conflict Analysis, then (when a what-if was modelled) code's Scenario Analysis, then the
+    closing review line LAST (the model's own if it wrote one, else the default). If the model wrote its own "Conflict Analysis" heading anyway, it is renamed, so the code-written section
+    is the only one with that name."""
     matches = list(_REVIEW_LINE.finditer(model_text))
     review = matches[-1].group(0).strip(" \t>*_-") if matches else DEFAULT_REVIEW_LINE
     body = _REVIEW_LINE.sub("", model_text).strip()
@@ -208,15 +211,17 @@ def assemble(model_text: str, items: list[dict[str, Any]], gaps: list[dict[str, 
         body = _MODEL_CONFLICT_HEADING.sub("## How the conflicts bear on the answer", body)
     if not re.search(r"(?im)^#{1,4}\s*confidence\s*&\s*evidence", body):
         body += "\n\n## Confidence & Evidence"
-    return f"{body}\n\n{evidence_section(items, gaps)}" + (f"\n\n{conflicts}" if conflicts else "") + f"\n\n{review}"
+    scenarios = scenario_section(scenario_report)
+    return f"{body}\n\n{evidence_section(items, gaps)}" + (f"\n\n{conflicts}" if conflicts else "") + (f"\n\n{scenarios}" if scenarios else "") + f"\n\n{review}"
 
 
-def labelled_join(items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None) -> str:
-    """The fallback and the one-finding answer: every agent's work as it is, under a label, then the evidence section (and the Conflict Analysis when conflicts were detected). Not a
-    synthesis, and it says so."""
+def labelled_join(items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None, scenario_report: Any = None) -> str:
+    """The fallback and the one-finding answer: every agent's work as it is, under a label, then the evidence section (and the Conflict Analysis when conflicts were detected, and the
+    Scenario Analysis when a what-if was modelled). Not a synthesis, and it says so."""
     parts = [f"### {_label(i['agent'])}: {i['description']}\n{i['answer'].strip()}" for i in items]
-    conflicts = conflict_section(conflict_report)
-    return "\n\n".join(parts) + "\n\n## Confidence & Evidence\n" + evidence_section(items, gaps) + (f"\n\n{conflicts}" if conflicts else "") + "\n\n" + DEFAULT_REVIEW_LINE
+    conflicts, scenarios = conflict_section(conflict_report), scenario_section(scenario_report)
+    return ("\n\n".join(parts) + "\n\n## Confidence & Evidence\n" + evidence_section(items, gaps) + (f"\n\n{conflicts}" if conflicts else "") + (f"\n\n{scenarios}" if scenarios else "")
+            + "\n\n" + DEFAULT_REVIEW_LINE)
 
 
 # ----------------------------------------------------------------------------------------------------------- the model call
@@ -235,9 +240,10 @@ def _ask_model(prompt: str, client: Any) -> tuple[str, str | None]:
     return "".join(block.text for block in response.content if getattr(block, "type", None) == "text"), getattr(response, "stop_reason", None)
 
 
-def _result(text: str, status: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], run_id: str, llm_calls: int, conflict_report: Any = None) -> dict[str, Any]:
+def _result(text: str, status: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], run_id: str, llm_calls: int, conflict_report: Any = None, scenario_report: Any = None) -> dict[str, Any]:
     return {
         "conflicts": conflict_report.as_dict() if isinstance(conflict_report, ConflictReport) else None,
+        "scenarios": scenario_report.as_dict() if isinstance(scenario_report, ScenarioReport) else None,
         "text": text, "status": status, "llm_calls": llm_calls, "model": SYNTH_TIER if llm_calls else None, "orchestration_run_id": run_id,
         "contributing_agents": list(dict.fromkeys(i["agent"] for i in items)),
         "contributions": [{"agent": i["agent"], "sub_task_id": i["sub_task_id"], "confidence_pct": i["epistemic"].get("confidence_pct"),
@@ -247,12 +253,14 @@ def _result(text: str, status: str, items: list[dict[str, Any]], gaps: list[dict
 
 
 # ----------------------------------------------------------------------------------------------------------- the entry points
-async def synthesize(context: SharedContext, original_query: str, *, user_id: str | None = None, conflict_report: ConflictReport | None = None) -> dict[str, Any]:
+async def synthesize(context: SharedContext, original_query: str, *, user_id: str | None = None, conflict_report: ConflictReport | None = None,
+                     scenario_report: ScenarioReport | None = None) -> dict[str, Any]:
     """
     The synthesis and the facts about it, as a plain dict: text, status ("synthesized", "fallback_join", "single_finding" or "no_findings"), llm_calls, model,
     orchestration_run_id, contributing_agents, contributions (per agent: confidence, band, evidence), gaps, and ``conflicts`` (the ConflictReport's JSON view, or None when none was given).
     ``conflict_report`` (optional, default None: every existing caller is unchanged) is the cross-agent conflict check of the SAME findings: its conflicts are shown to the model and a
-    "## Conflict Analysis" section is added by code (see CONFLICTS in the module docstring).
+    "## Conflict Analysis" section is added by code (see CONFLICTS in the module docstring). ``scenario_report`` (optional, default None) is the what-if run of the SAME question
+    (scenario_modeler.run_scenarios): code appends its "## Scenario Analysis" section, built from the report; the synthesizing model is not shown it and cannot change a number in it.
     ``user_id`` (when given) must be the user the context was made for: a context that belongs to anybody else raises ScopeError before anything is read. Never raises for a
     model failure; a bad ``context`` raises TypeError, as a programming error.
     """
@@ -264,22 +272,22 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     items, gaps = contributions(await context.get_all_findings())
     run_id = context.orchestration_run_id
     if not items:
-        return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report)
+        return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
     if len(items) < MIN_FINDINGS_TO_SYNTHESIZE:  # one voice has nothing to be combined with: no model call, no tokens
-        return _result(labelled_join(items, gaps, conflict_report), "single_finding", items, gaps, run_id, 0, conflict_report)
+        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "single_finding", items, gaps, run_id, 0, conflict_report, scenario_report)
     try:
         client = _get_client()
         raw, stop = await asyncio.wait_for(asyncio.to_thread(_ask_model, _build_prompt(query, items, gaps, conflict_report), client), timeout=SYNTH_TIMEOUT_SECONDS + 5)
     except Exception as exc:  # no key, a timeout, a 4xx/5xx. Only the type is logged: the text can carry request data.
         logger.warning("synthesizer: the model call failed (%s); returning the labelled join", type(exc).__name__)
-        return _result(labelled_join(items, gaps, conflict_report), "fallback_join", items, gaps, run_id, 1, conflict_report)
+        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
     if not raw.strip():
         logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
-        return _result(labelled_join(items, gaps, conflict_report), "fallback_join", items, gaps, run_id, 1, conflict_report)
-    text = assemble(raw, items, gaps, conflict_report)
+        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
+    text = assemble(raw, items, gaps, conflict_report, scenario_report)
     if stop == "max_tokens":
         text = LENGTH_NOTE + "\n\n" + text
-    return _result(text, "synthesized", items, gaps, run_id, 1, conflict_report)
+    return _result(text, "synthesized", items, gaps, run_id, 1, conflict_report, scenario_report)
 
 
 async def synthesize_response(context: SharedContext, original_query: str) -> str:

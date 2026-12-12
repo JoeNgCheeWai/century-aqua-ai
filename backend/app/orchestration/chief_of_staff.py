@@ -41,10 +41,11 @@ from typing import Any, NamedTuple
 
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
-from app.governance import conflict_audit
+from app.governance import conflict_audit, scenario_audit
 from app.orchestration import agent_registry as registry
 from app.orchestration import conflict_detector
 from app.orchestration import memory_controller as memory
+from app.orchestration import scenario_modeler
 from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
@@ -668,27 +669,61 @@ async def _detect_and_log_conflicts(parallel: dict[str, Any], query: str) -> Any
         return None
 
 
+def _scenarios_wanted(query: str, tier: str) -> bool:
+    """Should this run also model the what-if? Only when ENABLE_SCENARIO_MODELING is on, the tier is Enterprise or Consultation and the request reads as a what-if (a free regex). Never raises."""
+    try:
+        return scenario_modeler.enabled() and tier in scenario_modeler.TIERS and scenario_modeler.is_what_if(query)
+    except Exception:
+        return False
+
+
+async def _model_and_log_scenarios(query: str) -> Any:
+    """
+    Predictive scenario modeling (scenario_modeler.py) of the CEO's what-if: ONE ScenarioReport, or None when it did not produce numbers (a report that could not run is logged and dropped, so
+    "no scenarios" never looks like an answer). A report with results is written to AdminAuditLog (scenario_audit.log_scenarios). It runs ALONGSIDE the specialists, so it adds no latency, and it
+    changes nothing they say. NEVER RAISES: a failure here must never cost the user an answer.
+    """
+    try:
+        report = await asyncio.to_thread(scenario_modeler.run_scenarios, query, source="chief_of_staff")
+        if not report.has_results:
+            logger.warning("chief_of_staff: the what-if was not modelled (%s)", report.reason or report.status)
+            return None
+        await scenario_audit.log_scenarios(report, query)  # a no-op without a database; sets report.audit_id when written
+        return report
+    except Exception as exc:
+        logger.error("chief_of_staff: scenario modeling failed (%s)", type(exc).__name__)
+        return None
+
+
 async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
     Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
     ENABLE_CONFLICT_DETECTION is on), then (only for a SYNTHESIS tier and only because there are several sub-tasks) the synthesis READING THE SAME whiteboard and handed the conflict report,
     then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error. When the check ran, the executor's result carries
     its report under ``conflict_report`` (so a tier that is not synthesized still shows the conflicts).
+    A what-if request (ENABLE_SCENARIO_MODELING, Enterprise and Consultation) is ALSO modelled, in parallel with the specialists; the report is handed to the synthesizer, which appends its
+    "## Scenario Analysis" section, and the executor's result carries it under ``scenario_report``.
     """
     context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
+    scenario_task = asyncio.ensure_future(_model_and_log_scenarios(query)) if _scenarios_wanted(query, tier) else None
     try:
         parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
         report = await _detect_and_log_conflicts(parallel, query)
         if report is not None:
             parallel["conflict_report"] = report.as_dict()
+        scenarios = await scenario_task if scenario_task is not None else None
+        if scenarios is not None:
+            parallel["scenario_report"] = scenarios.as_dict()
         synthesis = None
         if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
             try:
-                synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report)
+                synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report, scenario_report=scenarios)
             except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
                 logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
         return parallel, synthesis
     finally:
+        if scenario_task is not None and not scenario_task.done():  # the run failed before it was awaited: never leave the model call running
+            scenario_task.cancel()
         await context.clear()
 
 
