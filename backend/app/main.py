@@ -25,6 +25,7 @@ from app.api.admin.agents.reset import router as reset_router
 from app.api.admin.agents.status import router as admin_status_router
 from app.api.admin.audit import router as admin_audit_router
 from app.api.admin.conflicts import router as admin_conflicts_router
+from app.api.admin.emotional_memory import router as admin_emotional_memory_router
 from app.api.admin.escalations import router as admin_escalations_router
 from app.api.admin.immune import router as admin_immune_router
 from app.api.admin.ingestion import router as admin_ingestion_router
@@ -106,6 +107,8 @@ app.include_router(admin_conflicts_router, prefix="/api/admin")
 app.include_router(admin_scenarios_router, prefix="/api/admin")
 # What the immune system blocked or flagged (GET /api/admin/immune-stats, from AdminAuditLog action immune_system_triggered): the same INTERNAL_ADMIN_KEY; 503 until it is set.
 app.include_router(admin_immune_router, prefix="/api/admin")
+# What the Conscious Layer has learned about one user's tone (GET /api/admin/emotional-memory/{user_id}): the same INTERNAL_ADMIN_KEY; 503 until it is set.
+app.include_router(admin_emotional_memory_router, prefix="/api/admin")
 # The memory review queue (GET /api/memory/held: what the memory controller holds on probation): the same INTERNAL_ADMIN_KEY as the kill switch; 503 until it is set.
 app.include_router(memory_router)
 # The fetcher orchestration (POST /api/fetch-orchestration/run starts a daily cycle, GET /api/fetch-orchestration/coverage reads the per-domain document counts): the same

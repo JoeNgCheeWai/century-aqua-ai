@@ -43,7 +43,7 @@ from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
 from app.governance import conflict_audit, immune_guardrails, scenario_audit
 from app.orchestration import agent_registry as registry
-from app.orchestration import conflict_detector
+from app.orchestration import conflict_detector, conscious_layer, tone_adjuster
 from app.orchestration import memory_controller as memory
 from app.orchestration import scenario_modeler
 from app.orchestration import optimization_engine as optimizer
@@ -757,7 +757,7 @@ async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> di
         return None
 
 
-async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str, tone: Any = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
     Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
     ENABLE_CONFLICT_DETECTION is on), then (only for a SYNTHESIS tier and only because there are several sub-tasks) the synthesis READING THE SAME whiteboard and handed the conflict report,
@@ -765,12 +765,17 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
     its report under ``conflict_report`` (so a tier that is not synthesized still shows the conflicts).
     A what-if request (ENABLE_SCENARIO_MODELING, Enterprise and Consultation) is ALSO modelled, in parallel with the specialists; the report is handed to the synthesizer, which appends its
     "## Scenario Analysis" section, and the executor's result carries it under ``scenario_report``.
+    ``tone`` (optional, a ToneProfile from the Conscious Layer) is set for the whole run, so every specialist's system prompt carries the tone block (tone_adjuster.apply_tone); the synthesizer's
+    prompt does not, so the combined answer is never restyled. None (the default, and whenever the layer is off) changes nothing.
     """
+    tone_token = tone_adjuster.set_tone(tone) if tone is not None else None
     context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
     scenario_task = asyncio.ensure_future(_model_and_log_scenarios(query)) if _scenarios_wanted(query, tier) else None
     meter, meter_token = immune_guardrails.start_meter(tier)  # the immune system's per-query spend meter (None unless ENABLE_IMMUNE_SYSTEM and an Enterprise or Consultation tier)
     try:
         parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
+        tone_adjuster.reset_tone(tone_token)  # the tone is for the specialists only; the detectors and the synthesizer below are not restyled
+        tone_token = None
         immune_guardrails.stop_meter(meter_token)  # the meter counts the specialists only: the detectors and the synthesizer below are not metered
         meter_token = None
         immune = await _immune_review(parallel, query, meter)
@@ -792,6 +797,7 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
             synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + _immune_section(immune)}
         return parallel, synthesis
     finally:
+        tone_adjuster.reset_tone(tone_token)  # a no-op once reset above; here for the path where the executor raised
         immune_guardrails.stop_meter(meter_token)  # a no-op once stopped above; here for the path where the executor raised
         if scenario_task is not None and not scenario_task.done():  # the run failed before it was awaited: never leave the model call running
             scenario_task.cancel()
@@ -844,6 +850,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         blocked = _immune_screen(query, tier)
         if blocked is not None:
             return blocked
+    conscious_handle = conscious_layer.start(query, user_id)  # CONSCIOUS LAYER: sentiment, tone and feedback run in a background thread WHILE the routing below runs (None when ENABLE_CONSCIOUS_LAYER is off)
     sub_tasks, reason, decompose_calls = _decompose(query, tier)
     found = classify(query, history)
     agents, notes, refused = _route(found.query_type, user_tier)
@@ -861,6 +868,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     if found.high_risk:
         notes.append("Destructive wording detected: a person must approve this before anything runs.")
     decomposition = _decomposition_summary(sub_tasks, reason, decompose_calls)
+    conscious = conscious_layer.collect(conscious_handle)  # the tone, normally ready long before this point (routing took longer); a run that is not ready gives {status: "timed_out"} and no tone
     parallel, synthesis = None, None
     who = user_id.strip() if isinstance(user_id, str) and user_id.strip() else DEFAULT_USER_ID
     if len(sub_tasks) > 1 and refused:
@@ -870,7 +878,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         notes.append(f"Decomposed into {len(sub_tasks)} sub-tasks for {who_would}; plan only: no specialist was run.")
     elif len(sub_tasks) > 1:
         try:
-            parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who))
+            parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who, conscious_layer.tone_of(conscious)))
         except Exception as exc:  # the executor does not raise for an agent's failure; this is for a bug in it. Only the type is kept.
             logger.error("chief_of_staff: the parallel execution failed (%s)", type(exc).__name__)
             parallel = {"status": "failed", "errors": [type(exc).__name__], "orchestration_run_id": None, "shared_keys": [], "sub_task_count": len(sub_tasks), "completed_count": 0,
@@ -880,7 +888,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         if synthesis is not None:
             notes.append(f"Synthesis {synthesis['status']} from {', '.join(a.upper() for a in synthesis['contributing_agents']) or 'no agents'}.")
     final = synthesis["text"] if synthesis is not None else (parallel["synthesis_payload"]["combined_text"] or None) if parallel is not None else None
-    return {
+    plan = {
         "execution_mode": "parallel" if parallel is not None else "plan_only" if (len(sub_tasks) > 1 and not execute and not refused) else "single",
         "decomposition": decomposition,
         "parallel_execution": parallel,
@@ -903,3 +911,6 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         "router": {"model": ROUTER_TIER, "llm_calls": found.llm_calls},
         "notes": notes,
     }
+    if conscious is not None:  # only when ENABLE_CONSCIOUS_LAYER is on: with it off the plan has exactly the keys it always had. An endpoint hands the plan to its agent, which applies the tone.
+        plan["conscious"] = conscious
+    return plan
