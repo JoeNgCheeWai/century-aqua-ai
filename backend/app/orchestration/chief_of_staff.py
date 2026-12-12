@@ -258,7 +258,8 @@ FALLBACK_MAX_OUTPUT_TOKENS = 1000  # Dr. Aqua never writes more than this, whate
 MEMORY_TOOLS = frozenset({"save_memory", "search_memory", "promote_memory", "consolidate_memories"})
 # Tools switched off for EVERY orchestrated run: the COO's authority and housekeeping tools. An orchestrated COO is giving a cost view of a plan; it must not decide other
 # executives' tasks, page the CEO, or rewrite the shared memory as a side effect of someone's question.
-WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_of_critical_decision", "promote_memory", "consolidate_memories"})
+WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_of_critical_decision", "promote_memory", "consolidate_memories",
+                                           "review_immune_flags", "recommend_immune_tuning"})  # the immune-oversight tools are for the COO's own conversation, never an orchestrated run (no latency, no recursion)
 # Memory per type. A routine edit, small talk and a simple fact have nothing worth saving or recalling (the live CTO prompt says the same for edits), so BOTH memory tools are
 # off. An analysis may RECALL past decisions but not write; only a strategic question may save a lasting lesson.
 _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})

@@ -93,6 +93,7 @@ class ExecOutcome:
     user_id: str = ""
     rag_sources: list[str] = field(default_factory=list)
     predictions: list[dict[str, Any]] = field(default_factory=list)
+    immune_tunings: int = 0  # recommend_immune_tuning (coo_tools.py): how many tuning recommendations the COO logged this answer, so code can bound it
     scenario_runs: int = 0  # model_scenarios (orchestration/scenario_modeler.py): how many what-if models this answer ran, so code can bound it
     # THE ORCHESTRATION PLAN (the Chief of Staff's execution plan, passed by the endpoint when ENABLE_CHIEF_OF_STAFF is on): what it really did to THIS answer's tool list.
     # Facts for the audit record, written by code in tool_loop and never by the model. All empty when no plan was given.
@@ -348,7 +349,7 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             if name not in tool_names(role):
                 return _result(block, f"{name} is not one of your tools", True)
             text, ok, target, rows = await coo_tools.handle(role, name, args, outcome)
-            if name in (coo_tools.AUDIT_TOOL, coo_tools.REPORT_TOOL):  # a read: logged like one, but it does not spend the read budget (coo_tools bounds it itself)
+            if name in (coo_tools.AUDIT_TOOL, coo_tools.REPORT_TOOL, coo_tools.IMMUNE_REVIEW_TOOL):  # a read: logged like one, but it does not spend the read budget (coo_tools bounds it itself)
                 await _log(role, {"tool": name, "target": target, "ok": ok, "rows": rows})
             return _result(block, text, not ok)
         if name not in READ_TOOLS:

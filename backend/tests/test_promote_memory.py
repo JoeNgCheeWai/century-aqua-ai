@@ -237,7 +237,7 @@ class OnlyTheCooHoldsItTests(PromoteCase):
     def test_it_is_in_the_coos_list_after_the_other_authority_tools_and_before_memory(self):
         self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue",
                                                         "review_executive_task", "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report",
-                                                        "promote_memory", "consolidate_memories", "save_memory", "search_memory"])
+                                                        "promote_memory", "consolidate_memories", "review_immune_flags", "recommend_immune_tuning", "save_memory", "search_memory"])
         self.assertIn("promote_memory", coo_tools.TOOL_NAMES)
         self.assertEqual({s["name"] for s in coo_tools.SPECS}, set(coo_tools.TOOL_NAMES))
 
