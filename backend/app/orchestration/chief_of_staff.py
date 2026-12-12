@@ -41,7 +41,9 @@ from typing import Any, NamedTuple
 
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
+from app.governance import conflict_audit
 from app.orchestration import agent_registry as registry
+from app.orchestration import conflict_detector
 from app.orchestration import memory_controller as memory
 from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
@@ -646,18 +648,43 @@ def _run_sync(coroutine: Any) -> Any:
         return pool.submit(asyncio.run, coroutine).result()
 
 
+async def _detect_and_log_conflicts(parallel: dict[str, Any], query: str) -> Any:
+    """
+    Epistemic conflict detection (conflict_detector.py) on the specialists' answers the executor just returned: ONE ConflictReport, or None when it is switched off
+    (ENABLE_CONFLICT_DETECTION), the run was invalid, or fewer than two specialists answered. A report with conflicts is written to AdminAuditLog (conflict_audit.log_conflict). The
+    conflicts are FLAGGED for the synthesizer and the audit trail; nothing is blocked, changed or resolved here. NEVER RAISES: a failure here must never cost the user an answer.
+    """
+    try:
+        if not conflict_detector.enabled() or parallel.get("status") in ("invalid", "failed"):
+            return None
+        done = [r for r in parallel.get("results", []) if isinstance(r, dict) and r.get("status") == "completed" and isinstance(r.get("output"), str)]
+        if len(done) < 2:
+            return None
+        report = await asyncio.to_thread(conflict_detector.detect_conflicts, [{"agent_role": r["assigned_agent"], "response": r["output"]} for r in done])
+        await conflict_audit.log_conflict(report, query, report.agent_roles)  # a no-op without conflicts or a database; sets report.audit_id when written
+        return report
+    except Exception as exc:
+        logger.error("chief_of_staff: conflict detection failed (%s)", type(exc).__name__)
+        return None
+
+
 async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
-    Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then (only for a SYNTHESIS tier and only because there are several
-    sub-tasks) the synthesis READING THE SAME whiteboard, then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error.
+    Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
+    ENABLE_CONFLICT_DETECTION is on), then (only for a SYNTHESIS tier and only because there are several sub-tasks) the synthesis READING THE SAME whiteboard and handed the conflict report,
+    then the whiteboard is cleared. Returns (the executor's result, the synthesis or None). A synthesis failure is None, never an error. When the check ran, the executor's result carries
+    its report under ``conflict_report`` (so a tier that is not synthesized still shows the conflicts).
     """
     context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
     try:
         parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
+        report = await _detect_and_log_conflicts(parallel, query)
+        if report is not None:
+            parallel["conflict_report"] = report.as_dict()
         synthesis = None
         if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
             try:
-                synthesis = await synthesize(context, query, user_id=user_id)
+                synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report)
             except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
                 logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
         return parallel, synthesis
