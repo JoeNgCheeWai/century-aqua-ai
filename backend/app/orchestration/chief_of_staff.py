@@ -41,7 +41,7 @@ from typing import Any, NamedTuple
 
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
-from app.governance import conflict_audit, scenario_audit
+from app.governance import conflict_audit, immune_guardrails, scenario_audit
 from app.orchestration import agent_registry as registry
 from app.orchestration import conflict_detector
 from app.orchestration import memory_controller as memory
@@ -695,6 +695,67 @@ async def _model_and_log_scenarios(query: str) -> Any:
         return None
 
 
+IMMUNE_BLOCK_MESSAGE = "This request was stopped by the platform's safety check (it looked like an attempt to override the assistants' instructions or extract their configuration). Nothing was run. Rephrase the business question and try again."
+
+
+def _immune_screen(query: Any, tier: str) -> dict[str, Any] | None:
+    """
+    IMMUNE SYSTEM, guardrail 1 (immune_guardrails.py): the prompt-injection pre-check, BEFORE any routing or model call of the plan. None when it is switched off (ENABLE_IMMUNE_SYSTEM), the query is clean,
+    or the check itself failed (it fails OPEN). A blocked query gets a REFUSED plan (nothing runs) carrying ``immune``, and one AdminAuditLog row (immune_system_triggered). NEVER RAISES.
+    """
+    try:
+        if not immune_guardrails.enabled():
+            return None
+        why = immune_guardrails.injection_reason(query)
+        if why is None:
+            return None
+        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier))
+        logger.warning("chief_of_staff: a request was blocked by the immune system (%s)", why)
+        return {"execution_mode": "single", "decomposition": None, "parallel_execution": None, "synthesis": None, "final_response": IMMUNE_BLOCK_MESSAGE, "status": "refused", "query_type": None,
+                "classification_source": "immune_system", "user_tier": tier, "selected_agents": [], "constraints": generate_execution_constraints("factual", []), "confidence_score": None,
+                "optimization": None, "rag_config": {}, "memory_config": {}, "gaussian": None, "memory_gate": None, "estimated_cost_weight": 0, "high_risk": True, "router": {"model": None, "llm_calls": 0},
+                "notes": [f"Blocked by the immune system before routing ({why})."], "immune": {"blocked": True, "reason": why, "audit_id": audit_id}}
+    except Exception as exc:
+        logger.error("chief_of_staff: the immune screen failed (%s); the request goes on", type(exc).__name__)
+        return None
+
+
+def _immune_section(immune: dict[str, Any]) -> str:
+    """The '## Safety Review' section for the final answer, written by CODE from the immune report: which specialist answers were flagged and why, and whether the run was stopped for spend."""
+    lines = ["## Safety Review", "Automatic checks flagged the following. The answers are kept and shown; a person should judge them."]
+    lines += [f"- {f['agent'].upper()} answer flagged: {f['reason']}" for f in immune["flags"]]
+    if immune["tripped"]:
+        cost = immune["cost"]
+        lines.append(f"- Spend check: the specialists used {cost['tokens_used']:,} tokens, more than {immune_guardrails.COST_MULTIPLIER}x the {cost['expected']:,} expected, so any further specialist calls were stopped and some answers may be missing.")
+    return "\n".join(lines)
+
+
+async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> dict[str, Any] | None:
+    """
+    IMMUNE SYSTEM, guardrails 2 and 3, after the specialists answered. (2) Each completed answer is validated against its role (validate_agent_output, one Haiku call each, in parallel): a failure
+    is FLAGGED (listed in the report and logged), the answer is kept. (3) When the spend meter tripped (real specialist tokens passed 3x the tier's expectation) the run is logged as a cost anomaly.
+    Returns {flags, cost, tripped} for the plan, or None when the immune system is off. NEVER RAISES.
+    """
+    try:
+        if not immune_guardrails.enabled():
+            return None
+        done = [r for r in parallel.get("results", []) if isinstance(r, dict) and r.get("status") == "completed" and isinstance(r.get("output"), str)]
+        verdicts = await asyncio.gather(*(asyncio.to_thread(immune_guardrails.validate_agent_output, r["assigned_agent"], r["output"]) for r in done))
+        flags = []
+        for record, verdict in zip(done, verdicts):
+            if not verdict["is_valid"]:
+                audit_id = await immune_guardrails.log_event("agent_output", "flagged", verdict["reason"], query=query, agent=record["assigned_agent"], checked_by=verdict["checked_by"])
+                flags.append({"agent": record["assigned_agent"], "sub_task_id": record["sub_task_id"], "reason": verdict["reason"], "checked_by": verdict["checked_by"], "audit_id": audit_id})
+        cost = {"tokens_used": meter.used, "expected": meter.expected, "limit": immune_guardrails.COST_MULTIPLIER * meter.expected, "calls": meter.calls, "audit_id": None} if meter is not None else None
+        if meter is not None and meter.tripped:
+            cost["audit_id"] = await immune_guardrails.log_event("cost_anomaly", "terminated", f"specialist spend {meter.used} tokens passed {immune_guardrails.COST_MULTIPLIER}x the expected {meter.expected}", query=query,
+                                                                 tier=meter.tier, tokens_used=meter.used, expected_max=meter.expected, model_calls=meter.calls)
+        return {"flags": flags, "cost": cost, "tripped": bool(meter is not None and meter.tripped)}
+    except Exception as exc:
+        logger.error("chief_of_staff: the immune review failed (%s)", type(exc).__name__)
+        return None
+
+
 async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
     Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
@@ -706,8 +767,14 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
     """
     context = SharedContext(user_id)  # privacy: scoped to this user and a new run id; nothing outside this function holds it
     scenario_task = asyncio.ensure_future(_model_and_log_scenarios(query)) if _scenarios_wanted(query, tier) else None
+    meter, meter_token = immune_guardrails.start_meter(tier)  # the immune system's per-query spend meter (None unless ENABLE_IMMUNE_SYSTEM and an Enterprise or Consultation tier)
     try:
         parallel = await execute_plan(sub_tasks, user_tier=tier, user_id=user_id, context=context)
+        immune_guardrails.stop_meter(meter_token)  # the meter counts the specialists only: the detectors and the synthesizer below are not metered
+        meter_token = None
+        immune = await _immune_review(parallel, query, meter)
+        if immune is not None:
+            parallel["immune"] = immune
         report = await _detect_and_log_conflicts(parallel, query)
         if report is not None:
             parallel["conflict_report"] = report.as_dict()
@@ -720,8 +787,11 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
                 synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report, scenario_report=scenarios)
             except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
                 logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
+        if synthesis is not None and immune is not None and (immune["flags"] or immune["tripped"]):  # code-written, after the model: the model cannot soften it
+            synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + _immune_section(immune)}
         return parallel, synthesis
     finally:
+        immune_guardrails.stop_meter(meter_token)  # a no-op once stopped above; here for the path where the executor raised
         if scenario_task is not None and not scenario_task.done():  # the run failed before it was awaited: never leave the model call running
             scenario_task.cancel()
         await context.clear()
@@ -769,6 +839,10 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     ``user_tier``: they are handled as empty or 'free'.
     """
     tier = registry.normalize_tier(user_tier)
+    if execute:  # IMMUNE SYSTEM guardrail 1: before ANY routing or model call. Only on the path that runs specialists: a plan-only call cannot stop the endpoint's own agent, so a "block" there would be false.
+        blocked = _immune_screen(query, tier)
+        if blocked is not None:
+            return blocked
     sub_tasks, reason, decompose_calls = _decompose(query, tier)
     found = classify(query, history)
     agents, notes, refused = _route(found.query_type, user_tier)

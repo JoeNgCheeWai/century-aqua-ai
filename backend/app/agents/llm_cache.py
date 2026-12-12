@@ -121,14 +121,19 @@ async def create(client: Any, **params: Any) -> Any:
     any marker, a warning is logged, and caching stays off for the rest of the process. Any other error is raised exactly as before.
     """
     global _rejected
+    from app.governance import immune_guardrails  # the per-query spend meter (a no-op unless the Chief of Staff started one for this query); imported here to keep this module free of cycles
+
+    immune_guardrails.ensure_budget()  # raises CostAnomalyError once this query's metered spend passed 3x the tier's expectation: the NEXT specialist call is not made
     try:
-        return await client.messages.create(**params)
+        response = await client.messages.create(**params)
     except Exception as exc:
         if not _has_cache_control(params) or not _refused_cache_control(exc):
             raise
         _rejected = True
         logger.warning("llm_cache: the API refused cache_control (%s); retrying without it and leaving prompt caching off for this process", type(exc).__name__)
-        return await client.messages.create(**strip_cache_control(params))
+        response = await client.messages.create(**strip_cache_control(params))
+    immune_guardrails.record_usage(response)
+    return response
 
 
 # ---------------------------------------------------------------------------------------------------- usage
