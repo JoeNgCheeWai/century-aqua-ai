@@ -85,7 +85,7 @@ class ThePromptNarrowsTheCtosMemoryUseTests(unittest.TestCase):
         self.assertTrue(prompts.CTO_MEMORY_PROMPT.startswith(DIRECTIVE))
         for wording in REFUSED_WORDING:
             self.assertNotIn(wording, prompts.CTO_MEMORY_PROMPT.lower(), wording)
-        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 16_500)
+        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 17_500)  # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py)
 
 
 class ARoutineTaskMakesNoMemoryCallTests(GuardedTestCase):

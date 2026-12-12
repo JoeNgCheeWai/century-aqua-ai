@@ -152,10 +152,13 @@ class TheScopeGuardrailTests(unittest.TestCase):
 
 
 class NothingAroundThePersonaBrokeTests(unittest.TestCase):
-    def test_the_json_examples_in_the_reasoning_prompts_are_untouched_and_still_parse(self):
-        for prompt in (cto_prompt.CTO_REASONING_PROMPT, cmo_prompt.CMO_REASONING_PROMPT):
-            example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
-            self.assertIsNone(example["authorization_request"])
+    def test_the_json_example_in_the_ctos_reasoning_prompt_is_untouched_and_still_parses(self):
+        # CMO_REASONING_PROMPT was REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py): its wording made the real model
+        # refuse the whole prompt outright. The CTO's own reasoning prompt was NOT touched (never refused live).
+        prompt = cto_prompt.CTO_REASONING_PROMPT
+        example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
+        self.assertIsNone(example["authorization_request"])
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
     def test_the_cto_still_carries_the_whole_authorization_and_execution_plan_machinery(self):
         system = cto_agent.BASE_SYSTEM_PROMPT

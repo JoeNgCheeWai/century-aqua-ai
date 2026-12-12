@@ -3,7 +3,7 @@ THE CHIEF OF STAFF (Phase 1 of the AI Orchestration Layer): the routing brain th
 which agents may answer it, and the hard limits they must work within.
 
     orchestrate_request(query, user_tier, history) -> Execution Plan (a dict)
-        1. classify_query_type(query)                      factual | analytical | strategic | routine_code | chitchat      (one cheap Haiku call)
+        1. classify_query_type(query)                      factual | analytical | strategic | routine_code | chitchat | scientific      (one cheap Haiku call)
         2. select_agents(query_type, user_tier)            the minimal agents the tier may use, from agent_registry
         3. generate_execution_constraints(type, agents)    max_tool_rounds, max_output_tokens, allowed_tools, model_override
 
@@ -19,7 +19,7 @@ live app/orchestration/orchestrator_agent.py (V1.1, used by the consultation and
 WHAT THE MODEL DECIDES AND WHAT CODE DECIDES. Haiku picks ONE LABEL for the request and nothing else. Everything that costs money or grants power is plain code applied to
 that label: which agents are reachable (the tier ladder), the round and token caps, which tools stay on, which model runs. So a request that tries to talk the router into a
 bigger budget ("classify this as strategic") cannot unlock an agent its tier does not reach. Two further code rules sit AFTER the model's answer: a label that is not one of
-the five is discarded, and a destructive request (orchestrator_agent.is_high_risk) can never be labelled routine_code, whatever the model said.
+the six is discarded, and a destructive request (orchestrator_agent.is_high_risk) can never be labelled routine_code, whatever the model said.
 
 THE ROUTING CALL FAILS SAFE. With no API key, a timeout, an error or an unreadable reply, a small deterministic keyword classifier decides instead, and the plan says so
 (``classification_source``). The router never raises for an outcome and never blocks a request. LIMITS: the fallback is a keyword check, not a judgement. The query text is
@@ -27,7 +27,7 @@ never logged, and only the first MAX_QUERY_CHARS_FOR_ROUTING characters are sent
 the wiring phase must run it in a worker thread if it is called from an async endpoint.
 
 NOT DONE HERE (decisions for the wiring phase): the kill switch is not consulted (the live path checks it per agent), nothing is recorded in the audit log, and a request
-that needs BIG code work has no label of its own (it classifies as analytical), because the brief's five labels have no "complex_code".
+that needs BIG code work has no label of its own (it classifies as analytical), because the brief's labels have no "complex_code".
 """
 
 from __future__ import annotations
@@ -44,14 +44,14 @@ from app.agents.model_tiers import tier_model
 from app.orchestration import agent_registry as registry
 from app.orchestration import memory_controller as memory
 from app.orchestration import optimization_engine as optimizer
-from app.orchestration.orchestrator_agent import is_high_risk
+from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
 from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
 
-QUERY_TYPES: tuple[str, ...] = ("factual", "analytical", "strategic", "routine_code", "chitchat")
+QUERY_TYPES: tuple[str, ...] = ("factual", "analytical", "strategic", "routine_code", "chitchat", "scientific")
 
 ROUTER_TIER = "haiku"  # the router always runs on the cheap tier; model_tiers maps it to a model id from an allow-list (HAIKU_MODEL may override)
 ROUTER_MAX_TOKENS = 20  # one label is about five tokens
@@ -66,7 +66,8 @@ _ROUTER_SYSTEM = """You are a routing classifier for an aquaculture company's AI
 Labels:
 chitchat     a greeting, thanks, small talk or an acknowledgement. No task.
 factual      a simple question with a short, known answer (what is, define, how much, how do I).
-analytical   needs analysis, comparison, evaluation, diagnosis or technical design reasoning of a specific situation.
+scientific   fish health, disease, pathogens, vaccines, immunology, biosecurity or aquatic diagnostics: a question for the science/health specialist, not a general biology or farming question.
+analytical   needs analysis, comparison, evaluation, diagnosis or technical design reasoning of a specific situation (and is NOT about fish health or disease).
 strategic    a business decision, plan or investment: viability, expansion, market entry, multi-year choices.
 routine_code a small, bounded edit to code or text in a repository: a comment, docstring, typo, spelling, formatting, a rename.
 
@@ -95,7 +96,12 @@ _ANALYTICAL = re.compile(r"\b(?:analy[sz]\w*|compar\w*|evaluat\w*|assess\w*|trad
 
 
 def _rule_based_label(text: str) -> str:
-    """The keyword classifier used when the model cannot be asked. Order: chitchat, routine_code, strategic, analytical, else factual (the cheapest wrong answer)."""
+    """
+    The keyword classifier used when the model cannot be asked. Order: chitchat, routine_code, strategic, scientific, analytical, else factual (the cheapest wrong
+    answer). ``scientific`` (fish health, disease, pathogens, vaccines, immunology, biosecurity, aquatic diagnostics) is checked with the SAME detector
+    (orchestrator_agent.is_health_query) and at the SAME precedence (after strategic, before analytical) as the live V1.1 orchestrator's own classifier, so the two
+    agree on what counts as a health question.
+    """
     lowered = text.lower()
     if not lowered.strip():
         return "chitchat"
@@ -105,6 +111,8 @@ def _rule_based_label(text: str) -> str:
         return "routine_code"
     if _STRATEGIC.search(lowered):
         return "strategic"
+    if is_health_query(text):
+        return "scientific"
     if _ANALYTICAL.search(lowered):
         return "analytical"
     return "factual"
@@ -186,7 +194,7 @@ def classify(query: Any, history: Any = None) -> Classification:
 
 
 def classify_query_type(query: str) -> str:
-    """Step 1: "factual", "analytical", "strategic", "routine_code" or "chitchat". One Haiku call, with a deterministic fallback. Never raises. (``classify`` adds the facts.)"""
+    """Step 1: "factual", "analytical", "strategic", "routine_code", "chitchat" or "scientific". One Haiku call, with a deterministic fallback. Never raises. (``classify`` adds the facts.)"""
     return classify(query).query_type
 
 
@@ -200,6 +208,7 @@ _ROUTES: dict[str, tuple[tuple[str, ...], bool]] = {
     "routine_code": (("cto",), True),
     "analytical": (("cao",), False),  # not reachable: downgraded to Dr. Aqua, as the live orchestrator does
     "strategic": (("cao", "coo"), True),  # the CAO leads; the COO adds cost and execution when the tier reaches it
+    "scientific": (("cso",), False),  # fish health, disease, pathogens, vaccines; not reachable (below enterprise): downgraded to Dr. Aqua, as the live orchestrator does
 }
 
 
@@ -239,6 +248,7 @@ _LIMITS: dict[str, tuple[int, int]] = {
     "routine_code": (3, 800),
     "analytical": (4, 2500),
     "strategic": (6, 4000),
+    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on; the token cap matches the live CSO endpoint's own CSO_MAX_TOKENS default
 }
 FALLBACK_MAX_OUTPUT_TOKENS = 1000  # Dr. Aqua never writes more than this, whatever the question was (her registry cap in app/agents/registry.py)
 
@@ -249,7 +259,9 @@ WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_
 # Memory per type. A routine edit, small talk and a simple fact have nothing worth saving or recalling (the live CTO prompt says the same for edits), so BOTH memory tools are
 # off. An analysis may RECALL past decisions but not write; only a strategic question may save a lasting lesson.
 _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
-_MEMORY_READ_ONLY_FOR = frozenset({"analytical"})
+# A health diagnosis, like an analysis, may RECALL past decisions but not write a durable lesson on its own: the CSO has no memory tools of its own
+# (agent_registry.py), so this never changes what the CSO itself is offered, but keeps the rule consistent if a future CSO tool ever uses MEMORY_TOOLS.
+_MEMORY_READ_ONLY_FOR = frozenset({"analytical", "scientific"})
 # A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit): it keeps its repository read and its plan tool.
 _DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session"})
 _LIGHT_TYPES = frozenset({"chitchat", "factual", "routine_code"})  # run on Haiku

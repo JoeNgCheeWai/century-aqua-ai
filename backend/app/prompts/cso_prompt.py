@@ -83,7 +83,11 @@ Cross-check exception: if the message asks you to REVIEW another agent's recomme
 """
 
 # The whole prompt under the name llm_executor looks up (app.prompts.<agent>_prompt.<AGENT>_SYSTEM_PROMPT): the role, the science and rules, then the format.
-CSO_SYSTEM_PROMPT = _CSO_ROLE + "\n" + _CSO_SCIENCE + "\n" + CSO_FORMAT_PROMPT
+from app.prompts.response_style import style_block  # noqa: E402
+
+# The balanced conversational style (prompts/response_style.py) goes last. For the CSO it works INSIDE the five required sections (code checks their headings): it asks for
+# connected prose and natural citation within them, and adds no heading of its own. CSO_FORMAT_PROMPT itself is unchanged.
+CSO_SYSTEM_PROMPT = _CSO_ROLE + "\n" + _CSO_SCIENCE + "\n" + CSO_FORMAT_PROMPT + "\n\n" + style_block("cso")
 
 # What the CSO returns, with NO model call, for a question that is pure farm engineering. It is written in the same five sections as every other CSO answer, so it
 # carries the Required Human Review line and a stated confidence, and the constitutional score reads it like any other answer.

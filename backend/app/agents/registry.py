@@ -68,6 +68,14 @@ AGENTS: dict[str, AgentSpec] = {
         min_tier="enterprise", cost_per_query_usd=0.01, max_output_tokens=4000, model_tier="sonnet",
         capabilities=("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"),
     ),
+    # The Chief of Staff as the founder's strategic advisor in conversation (Phase 1: POST /api/cos, app/api/cos.py; its key INTERNAL_COS_KEY). It is registered so that the admin kill switch
+    # (kill / restore / reset / status) can reach it. ``answer_path`` is None ON PURPOSE: it makes the CoS "not available" as a specialist, so nothing can run it as one: not the cross-check
+    # (get_cos_result does not have a cross-check's signature), not the parallel executor or the planner. The CoS is the router, never one of the routed. min_tier "internal" is the
+    # most restrictive tier: its only caller is the founder console, which acts as internal. The orchestration layer's own table (orchestration/agent_registry.py) deliberately does NOT list it.
+    "cos": AgentSpec(
+        "cos", "Chief of Staff", "INTERNAL_COS_KEY", None,
+        min_tier="internal", cost_per_query_usd=0.01, max_output_tokens=4000, model_tier="sonnet",
+    ),
 }
 
 # Customer-facing agents routed by the Orchestrator. Deliberately separate from AGENTS: the governance layer

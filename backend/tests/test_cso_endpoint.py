@@ -30,7 +30,7 @@ from app.main import app  # noqa: E402
 from app.orchestration import llm_executor as lx  # noqa: E402
 from app.orchestration import orchestrator_agent as oa  # noqa: E402
 
-KEY = "test-internal-cso-key"
+KEY = "5c05c05c05c05c05" * 4  # a valid server key: the CSO endpoint is strict (exactly 64 hex characters)
 URL = "/api/cso"
 HEADERS = {security.CSO_KEY_HEADER: KEY}
 VACCINE = "What is the best vaccine protocol for TiLV?"
@@ -239,6 +239,53 @@ class WhatTheEndpointPassesTests(EndpointCase):
         self.assertEqual(recorded.await_args.args[:3], ("cso", "u9", VACCINE))
         self.assertNotIn("tools", calls[0])  # the model is offered no tool
         self.assertEqual(len(calls), 1)
+
+
+# ================================================================================================ THE GREAT WIRING (app/api/cos_gateway.py)
+COS_FLAGS = ("ENABLE_CHIEF_OF_STAFF", "ENABLE_CHIEF_OF_STAFF_CSO")  # cleared before every combination below, so a developer's real .env (now "true") cannot leak into these tests
+
+
+def cos_on():
+    return {"ENABLE_CHIEF_OF_STAFF": "on", "ENABLE_CHIEF_OF_STAFF_CSO": "on"}
+
+
+class TheGreatWiringTests(EndpointCase):
+    """POST /api/cso asks the Chief of Staff for a plan-only plan, like /api/cao, /api/coo and /api/cmo. The CSO has no tools, so the plan can only be RECORDED, never enforced."""
+
+    def call(self, flags=None, **body):
+        env = {k: v for k, v in os.environ.items() if k not in COS_FLAGS} | (flags or {})
+        with mock.patch.dict(os.environ, env, clear=True):
+            response = self.post(**body)
+        self.assertEqual(response.status_code, 200, response.text)
+        return self.agent.await_args
+
+    def test_with_either_switch_off_the_cos_is_never_called_and_nothing_changes(self):
+        for flags in ({}, {"ENABLE_CHIEF_OF_STAFF": "on"}, {"ENABLE_CHIEF_OF_STAFF_CSO": "on"}):
+            with mock.patch("app.orchestration.chief_of_staff.orchestrate_request") as orchestrate:
+                kwargs = self.call(flags=flags).kwargs
+            orchestrate.assert_not_called()
+            self.assertNotIn("execution_plan", kwargs, flags)
+
+    def test_with_both_switches_on_the_plan_is_requested_and_handed_to_the_agent(self):
+        kwargs = self.call(flags=cos_on()).kwargs
+        self.assertIn("execution_plan", kwargs)
+        plan = kwargs["execution_plan"]
+        self.assertEqual(plan["status"], "ready")
+        self.assertIn(plan["selected_agents"], (["cso"], ["dr_aqua"]))  # enterprise reaches the CSO; a lower tier (not used by EndpointCase) would be downgraded
+
+    def test_a_cos_failure_or_timeout_falls_back_to_the_cso_answering_as_before(self):
+        env = {k: v for k, v in os.environ.items() if k not in COS_FLAGS} | cos_on()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("app.orchestration.chief_of_staff.orchestrate_request", side_effect=RuntimeError("boom")):
+            response = self.post()
+        self.assertEqual(response.status_code, 200, response.text)  # the endpoint is never broken by a CoS failure
+        self.assertNotIn("execution_plan", self.agent.await_args.kwargs)
+
+    def test_the_cso_has_no_tools_so_the_plan_can_only_ever_be_recorded_not_enforced(self):
+        # Unlike the CAO/COO/CMO gateway tests, there is no tool list to check here: CSO_agent.get_cso_result never removes a tool from an
+        # execution_plan because the CSO has none (agent_registry.py). The test that matters for the CSO is that the plan reaches
+        # exec_tools.plan_execution_meta, which test_cso_agent.py covers directly against the real get_cso_result.
+        kwargs = self.call(flags=cos_on()).kwargs
+        self.assertIn("execution_plan", kwargs)
 
 
 # ================================================================================================ the orchestrator

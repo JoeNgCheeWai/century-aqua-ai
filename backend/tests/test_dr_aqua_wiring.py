@@ -588,7 +588,10 @@ class TheFeatureFlagTests(Case):
     def test_the_flag_defaults_to_off_in_render_yaml_for_both_services_and_in_env_example(self):
         import yaml
 
+        # Only the web services run the FastAPI app this flag gates; a Cron Job (e.g. caip-sustainable-fetcher) runs a standalone script and carries none of these flags.
         for service in yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"]:
+            if service.get("type") != "web":
+                continue
             flags = [e for e in service["envVars"] if e["key"] == "ENABLE_CHIEF_OF_STAFF_DR_AQUA"]
             self.assertEqual(len(flags), 1, service["name"])
             self.assertEqual(str(flags[0]["value"]).lower(), "false", service["name"])
@@ -597,7 +600,10 @@ class TheFeatureFlagTests(Case):
     def test_the_optional_key_is_a_secret_everywhere_and_never_a_literal(self):
         import yaml
 
+        # Only the web services expose POST /api/dr_aqua; a Cron Job (e.g. caip-sustainable-fetcher) has no use for this key and does not carry it.
         for service in yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"]:
+            if service.get("type") != "web":
+                continue
             entry = [e for e in service["envVars"] if e["key"] == "INTERNAL_DR_AQUA_KEY"]
             self.assertEqual(len(entry), 1, service["name"])
             self.assertIs(entry[0].get("sync"), False)

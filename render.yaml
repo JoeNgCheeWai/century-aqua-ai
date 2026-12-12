@@ -43,6 +43,8 @@ services:
         sync: false          # secret; required to enable the internal-only /api/cmo endpoint (64-char hex)
       - key: INTERNAL_CSO_KEY
         sync: false          # secret; required to enable the internal-only /api/cso endpoint (64-char hex, different from the other keys)
+      - key: INTERNAL_COS_KEY
+        sync: false          # secret; required to enable the internal-only /api/cos endpoint, the Chief of Staff conversation (64-char hex, different from the other keys)
       - key: INTERNAL_DR_AQUA_KEY
         sync: false          # secret; OPTIONAL for POST /api/dr_aqua: with it the platform's own server may name the signed-in user so the backend can look up their real plan (64-char hex)
       - key: INTERNAL_BOARDROOM_KEY
@@ -83,20 +85,30 @@ services:
       # Chief of Staff for an execution plan and the CTO enforces its tool-round cap and its disabled/allowed tools; the plan is recorded in AgentAuditLog.executionMeta
       # (chief_of_staff). The model recommendation and the token cap are only LOGGED in this phase. Read on every request: set it to "false" in the Render dashboard
       # to switch the pilot off at once, no redeploy or restart. If the Chief of Staff fails, the CTO answers exactly as it does with this off.
+      # ENABLED (2026-12-11): the strategic decision to bring the orchestration layer live. See PROJECT_CONTEXT.md, "What's Next", for the rationale and the fallback story.
       - key: ENABLE_CHIEF_OF_STAFF
-        value: "false"
-      # The Great Wiring: POST /api/cao, /api/coo and /api/cmo call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.
+        value: "true"
+      # The Great Wiring: POST /api/cao, /api/coo, /api/cmo and /api/cso call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.
       # Each is OFF unless exactly on/true/1/yes and is read on every request. COS_TIMEOUT_SECONDS bounds the call (default 10); past it the endpoint answers without a plan.
       - key: ENABLE_CHIEF_OF_STAFF_CAO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_COO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
-        value: "false"
+        value: "true"
+      # The Chief Science Officer (POST /api/cso): plan-only, like the CAO/COO/CMO above. The CSO has no tools, so the plan's only visible effect is that it is RECORDED
+      # in the audit row's telemetry (executionMeta's own key for it); nothing is ever removed from its (empty) tool list.
+      - key: ENABLE_CHIEF_OF_STAFF_CSO
+        value: "true"
       # The PUBLIC Dr. Aqua endpoint (POST /api/dr_aqua) calls the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND this flag are on. Off by default, read on every request.
       # Without the flag the endpoint still resolves the tier on the SERVER, rate-limits (10 messages per 5 hours for free and pro) and enforces Haiku: only the Chief of Staff plan is skipped.
+      # Left OFF deliberately (2026-12-11): the internal, key-gated executive endpoints go live first; the public endpoint follows once they are observed to be stable.
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
+      # The Chief of Staff's 24-hour learning job (app/orchestration/optimization_engine.py start_learning_job): OFF unless exactly on/true/1/yes. Without it no learning cycle
+      # runs, no source weight is recalibrated and the Gaussian Optimizer stays "withheld". ENABLED (2026-12-12). The job's parameter file is on Render's ephemeral disk (lost on a redeploy).
+      - key: ORCHESTRATION_OPTIMIZER_SCHEDULE
+        value: "true"
       # promote_memory (the COO's memory review) also needs COO_AUTO_APPROVAL above to be on; while it is "off" the tool refuses and says so.
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
@@ -181,6 +193,8 @@ services:
         sync: false
       - key: INTERNAL_CSO_KEY
         sync: false
+      - key: INTERNAL_COS_KEY
+        sync: false
       - key: INTERNAL_DR_AQUA_KEY
         sync: false
       - key: INTERNAL_BOARDROOM_KEY
@@ -210,15 +224,19 @@ services:
       - key: MEMORY_CONTROLLER_MODE
         value: "shadow"
       - key: ENABLE_CHIEF_OF_STAFF
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CAO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_COO
-        value: "false"
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CMO
-        value: "false"
+        value: "true"
+      - key: ENABLE_CHIEF_OF_STAFF_CSO
+        value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_DR_AQUA
         value: "false"
+      - key: ORCHESTRATION_OPTIMIZER_SCHEDULE
+        value: "true"
       - key: GITHUB_PAT
         sync: false
       - key: ADMIN_PIN
@@ -243,3 +261,37 @@ services:
         sync: false
       - key: ALLOWED_ORIGIN_REGEX
         sync: false
+
+  # ---------------------------------------------------------------------------------------------------------------------------------------------
+  # SUSTAINABLE FETCHER: the twice-weekly, production-ready knowledge-base ingestion job (backend/scripts/sustainable_fetcher.py), replacing the
+  # one-off 10-Day Scheduled Fetcher (backend/scripts/scheduled_10day_fetch.py, kept for historical reference and manual backfilling only -- it is
+  # NOT scheduled here or anywhere else). Builds from the SAME Dockerfile as caip-backend (so it needs no separate image to keep in sync) but runs
+  # as a Render Cron Job, not a web service: Render starts a fresh container for each run, runs dockerCommand, and stops it when the command exits.
+  # Render Cron Jobs do not support the free plan; this is on starter, like the smallest paid web-service plan. "0 2 * * 2,5" is Tuesday and Friday
+  # at 02:00 UTC = 10:00 SGT (Render Cron Jobs schedule in UTC only, with no per-service time zone setting; SGT is UTC+8, so 02:00 UTC is the
+  # Tuesday/Friday mid-morning window in Singapore, not 2 AM local time -- change the hour here, in UTC, if an earlier/later SGT time is wanted).
+  - type: cron
+    name: caip-sustainable-fetcher
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    plan: starter
+    schedule: "0 2 * * 2,5"
+    dockerCommand: python scripts/sustainable_fetcher.py --once
+    envVars:
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: HAIKU_MODEL
+        value: claude-haiku-5-5
+      - key: GOVERNANCE_DATABASE_URL
+        sync: false          # secret; the SAME Neon URL as caip-backend. Enables the IngestionAudit trail; the fetch itself still runs without it (see _fetch_common.py)
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: NCBI_API_KEY
+        sync: false          # optional; raises the PubMed rate limit from 3 to 10 requests/second (see _fetch_common._rate)
+      - key: CONTACT_EMAIL
+        sync: false          # optional; NCBI's etiquette guidance asks for a contact address on automated E-utilities traffic

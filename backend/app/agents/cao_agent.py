@@ -21,23 +21,26 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.prompts.cao_prompt import CAO_REASONING_PROMPT, CAO_SYSTEM_PROMPT
+from app.prompts.cao_prompt import CAO_SYSTEM_PROMPT
 from app.prompts.chat_style import CAO_CHAT_REPLY_PROMPT
 from app.prompts.exec_tools_prompt import CAO_TOOLS_PROMPT
 from app.prompts.persona import expert_role, persona_block, thinking_process
 from app.prompts.role_protocols import role_protocol
+from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
 AGENT_ID = "cao"
 
-# The CAO's role prompt plus the Phase 1 reasoning and prediction format (cao_prompt.py).
+# The CAO's role prompt (cao_prompt.py). CAO_REASONING_PROMPT (the mandatory structured-JSON reasoning/prediction format) was removed
+# from cao_prompt.py on 11 Dec 2026: its wording made the real model refuse the whole prompt outright. See cao_prompt.py for the full
+# investigation notes. cao_reasoning.parse_cao_output() still accepts a model that answers in plain text (its documented fallback).
 # The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution), so they set
 # the tone for everything below them. They change how the CAO speaks, not the JSON format or any other rule.
 # Then the proactive-consultant role and the Strategic Thinking Process (its three steps go inside the existing reasoning_chain).
 CAO_ROLE_PROMPT = (
     persona_block("cao") + "\n\n" + expert_role("cao") + "\n\n" + role_protocol("cao") + "\n\n" + thinking_process("cao") + "\n\n"
-    + CAO_SYSTEM_PROMPT + "\n\n" + CAO_REASONING_PROMPT + "\n\n" + CAO_CHAT_REPLY_PROMPT + "\n\n" + CAO_TOOLS_PROMPT
+    + CAO_SYSTEM_PROMPT + "\n\n" + CAO_CHAT_REPLY_PROMPT + "\n\n" + CAO_TOOLS_PROMPT
 )
 
 # The constitution comes FIRST, then the CAO's own role prompt (Executive Constitution, Clause 0).
@@ -199,6 +202,9 @@ async def get_cao_result(
     messages.append({"role": "user", "content": query})
 
     system, sources = await _build_system_prompt(query, use_rag)
+    kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
+    if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cao" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
+        system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
     prediction_rule = prediction_tools.prompt_for(AGENT_ID, user_tier) if tools else ""  # "" unless record_prediction is really on offer: a Pro user's model is never told to use it
@@ -290,7 +296,7 @@ async def get_cao_result(
         text += "\n\n---\n" + format_sources_note(sources)
 
     labels = _source_labels(sources)
-    cited = extract_sources(model_text, labels)
+    cited = merge_knowledge_sources(extract_sources(model_text, labels), kb_chunks, model_text)  # + the knowledge_base documents that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None

@@ -844,15 +844,81 @@ def mem_mode(value="on", archive=None):
     return mock.patch.dict(os.environ, env)
 
 
+class FakePredictionStore:
+    """
+    An in-memory stand-in for app.governance.prediction_store (the real Postgres table), with the SAME functions MemoryController calls on
+    ``self.predictions``. Lets every prediction test run with NO database, exactly as it did before predictions moved out of the JSON file
+    (Dec 11, 2026). ``rows`` is {id: Prediction}, directly inspectable by a test the way the old JSON file's "predictions" section was.
+    """
+
+    def __init__(self):
+        self.rows: dict[str, object] = {}
+
+    def record_prediction(self, prediction):
+        self.rows[prediction.id] = prediction
+        return prediction.id
+
+    def get_prediction(self, prediction_id):
+        return self.rows.get(prediction_id)
+
+    def get_open_predictions(self, agent_role=None):
+        return [r for r in self.rows.values() if r.status == "open" and (agent_role is None or r.agent_role == agent_role)]
+
+    def count_open_predictions(self):
+        return sum(1 for r in self.rows.values() if r.status == "open")
+
+    def get_predictions_due(self, before, statuses):
+        return sorted((r for r in self.rows.values() if r.target_date <= before and r.status in statuses), key=lambda r: (r.target_date, r.id))
+
+    def resolve_prediction(self, prediction_id, actual_value, status, context=None, now=None):
+        row = self.rows.get(prediction_id)
+        if row is None or row.status != "open":
+            return False
+        import dataclasses
+
+        self.rows[prediction_id] = dataclasses.replace(row, status=status, actual_value=actual_value, context=context if context is not None else row.context)
+        return True
+
+    def update_context(self, prediction_id, context, confidence=None):
+        row = self.rows.get(prediction_id)
+        if row is None:
+            return False
+        import dataclasses
+
+        self.rows[prediction_id] = dataclasses.replace(row, context=context, confidence=confidence if confidence is not None else row.confidence)
+        return True
+
+    def expire_prediction(self, prediction_id, context):
+        row = self.rows.get(prediction_id)
+        if row is None or row.status != "open":
+            return False
+        import dataclasses
+
+        self.rows[prediction_id] = dataclasses.replace(row, status="expired", context=context)
+        return True
+
+    def get_prediction_stats(self):
+        by_status, by_agent = {}, {}
+        for row in self.rows.values():
+            by_status[row.status] = by_status.get(row.status, 0) + 1
+            by_agent[row.agent_role] = by_agent.get(row.agent_role, 0) + 1
+        correct, incorrect = by_status.get("resolved_correct", 0), by_status.get("resolved_incorrect", 0)
+        resolved = correct + incorrect
+        return {"total": len(self.rows), "open": by_status.get("open", 0), "resolved_correct": correct, "resolved_incorrect": incorrect,
+                "expired": by_status.get("expired", 0), "accuracy_rate": round(correct / resolved, 4) if resolved else None, "by_agent": by_agent}
+
+
 class McHarness:
-    """A MemoryController over a temp params file, with injected episodes, outcomes and archiver, and an audit list."""
+    """A MemoryController over a temp params file, with injected episodes, outcomes, archiver and prediction store, and an audit list."""
 
     def __init__(self, episodes=None, outcomes=None, archive_ok=True):
         self._folder = tempfile.TemporaryDirectory()
         self.store = oe.ParamStore(Path(self._folder.name) / "params.json")
+        self.predictions = FakePredictionStore()
         self.audit, self.archived, self.episodes, self.outcomes, self.archive_ok = [], [], episodes or [], outcomes or {}, archive_ok
         self.controller = mc.MemoryController(store=self.store, episodes=lambda owner: self.episodes if owner == mc.POOL_USER_ID else [],
-                                              outcome=lambda p: self.outcomes.get(p["id"]), archiver=self._archive, audit=self.audit.append)
+                                              outcome=lambda p: self.outcomes.get(p["id"]), archiver=self._archive, audit=self.audit.append,
+                                              predictions=self.predictions)
 
     def _archive(self, vector_id, actor, reason):
         self.archived.append((vector_id, actor, reason))
@@ -976,7 +1042,7 @@ class PredictionTests(unittest.TestCase):
 
     def test_a_prediction_is_stored_with_a_resolution_date_and_a_measurable_outcome(self):
         pid = self.record()
-        saved = json.loads(self.h.store.path.read_text(encoding="utf-8"))["predictions"][pid]
+        saved = self.h.predictions.rows[pid].context
         self.assertEqual((saved["status"], saved["predicted"], saved["tolerance"], saved["resolution_date"][:10], saved["source_id"]), ("open", 0.8, 0.5, "2026-12-22", "Blog X"))
         self.assertEqual(saved["metric"], {"kind": "water_quality", "parameter": "ammonia", "site": "pond 3"})
         self.assertIn("prediction_recorded", self.h.decisions())
@@ -1289,8 +1355,8 @@ class TheDailyLearningCycleResolvesPredictionsTests(unittest.TestCase):
         summary = self.cycle(self.due + timedelta(days=1))
         self.assertEqual((summary["memory"]["resolved"], summary["memory"]["weights_updated"]), (1, 1))
         saved = self.stored()
-        self.assertEqual(saved["predictions"][pid]["status"], "resolved")
-        self.assertTrue(saved["predictions"][pid]["weight_applied"])
+        self.assertEqual(self.h.predictions.rows[pid].context["status"], "resolved")
+        self.assertTrue(self.h.predictions.rows[pid].context["weight_applied"])
         self.assertEqual((saved["sources"]["Blog X"]["prediction_factor"], saved["sources"]["Blog X"]["factor"]), (0.91, 0.91))
         self.assertIn("epistemic_weight_updated", self.h.decisions())  # the controller's own decision, with the numbers
         self.assertIn("memory_cycle", [e["decision"] for e in self.audit])  # and the engine's summary of the memory step
@@ -1300,7 +1366,7 @@ class TheDailyLearningCycleResolvesPredictionsTests(unittest.TestCase):
         self.h.outcomes[pid] = 3.0  # the data is already there, but the date has not passed
         summary = self.cycle(self.due - timedelta(hours=1))
         self.assertEqual((summary["memory"]["due"], summary["memory"]["resolved"]), (0, 0))
-        self.assertEqual(self.stored()["predictions"][pid]["status"], "open")
+        self.assertEqual(self.h.predictions.rows[pid].status, "open")
         self.assertNotIn("Blog X", self.stored()["sources"])
 
     def test_with_no_outcome_data_the_prediction_waits_and_moves_nothing(self):
@@ -1337,7 +1403,7 @@ class TheDailyLearningCycleResolvesPredictionsTests(unittest.TestCase):
 
     def test_a_prediction_stored_for_a_tier_that_may_not_calibrate_is_skipped(self):
         pid = self.predict()
-        self.h.store.update(lambda data: data["predictions"][pid].__setitem__("tier", "pro"))  # a tampered or legacy entry
+        self.h.predictions.rows[pid].context["tier"] = "pro"  # a tampered or legacy entry
         self.h.outcomes[pid] = 3.0
         summary = self.cycle(self.due + timedelta(days=1))
         self.assertEqual((summary["memory"]["skipped_tier"], summary["memory"]["resolved"]), (1, 0))
@@ -1359,7 +1425,7 @@ class TheDailyLearningCycleResolvesPredictionsTests(unittest.TestCase):
         self.cycle(self.due - timedelta(days=1))
         saved = self.stored()
         self.assertIn("rule-x", saved["rules"])
-        self.assertIn(pid, saved["predictions"])
+        self.assertIn(pid, self.h.predictions.rows)  # predictions live in Postgres (the fake store), not the JSON file, since Dec 11, 2026
         self.assertIn("routine_code", saved["constraints"])
 
     def test_shadow_in_either_controller_reports_but_changes_nothing(self):

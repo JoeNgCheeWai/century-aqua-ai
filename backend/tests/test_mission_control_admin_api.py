@@ -267,7 +267,7 @@ class StatusTests(AdminCase):
         for agent in body["agents"]:
             self.assertEqual(set(agent), fields)
             self.assertEqual(set(agent["window"]), {"runs", "success", "failed", "blocked", "pending_authorizations"})
-        self.assertEqual([a["agent_id"] for a in body["agents"]], ["cao", "coo", "cto", "cmo", "cso", "dr_aqua"])
+        self.assertEqual([a["agent_id"] for a in body["agents"]], ["cao", "coo", "cto", "cmo", "cso", "cos", "dr_aqua"])
 
     def test_registry_facts_state_health_and_an_agent_that_was_never_used(self):
         agents = self.agents()

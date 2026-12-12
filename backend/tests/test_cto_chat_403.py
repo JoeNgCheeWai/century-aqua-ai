@@ -42,10 +42,14 @@ class CaseSensitiveEnv(dict):
     """A plain, CASE-SENSITIVE environment, like Linux on Render. On Windows os.environ is case-insensitive, which would hide the very bug under test."""
 
 
+COS_FLAGS = ("ENABLE_CHIEF_OF_STAFF", "ENABLE_CHIEF_OF_STAFF_CAO", "ENABLE_CHIEF_OF_STAFF_COO", "ENABLE_CHIEF_OF_STAFF_CMO", "ENABLE_CHIEF_OF_STAFF_CSO")
+
+
 def clean_env(**extra):
-    """The process environment minus every GitHub token spelling and every service the tests must not reach, plus the four agent keys."""
-    env = {k: v for k, v in os.environ.items() if k.upper() != "GITHUB_PAT" and k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY",
-                                                                                          "PINECONE_INDEX", "OPENAI_API_KEY", "COO_AUTO_APPROVAL")}
+    """The process environment minus every GitHub token spelling, every Chief of Staff flag (this file's own CTO must answer with its PLAIN, pre-CoS logic) and every
+    service the tests must not reach, plus the four agent keys."""
+    env = {k: v for k, v in os.environ.items() if k.upper() != "GITHUB_PAT" and k not in COS_FLAGS and k not in
+           ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "OPENAI_API_KEY", "COO_AUTO_APPROVAL")}
     env.update(KEYS)
     env.update(extra)
     return env

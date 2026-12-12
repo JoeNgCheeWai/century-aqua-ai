@@ -133,68 +133,22 @@ INTEGRITY AND SAFETY RULES
 7. A cost saving, a revenue number or an ROI that you cannot trace to the message or an excerpt is an assumption and must be labelled as one.
 """
 
+# The balanced conversational style (prompts/response_style.py): conversational prose, bold subheadings, sparing bullets, a colleague's voice. Added to the END of the role text
+# and written to win on layout and voice only; it changes no JSON field, no rule, no length budget and no required line.
+from app.prompts.response_style import style_block  # noqa: E402
+
+COO_SYSTEM_PROMPT = COO_SYSTEM_PROMPT + "\n\n" + style_block("coo")
 
 
-# Output format. Deliberately the SAME JSON shape as the CAO's CAO_REASONING_PROMPT, because
-# app/agents/cao_reasoning.py parses both and the future Council Protocol reads both.
-# If a field name changes here, change cao_prompt.py and cao_reasoning.py with it.
-COO_REASONING_PROMPT = """ADVANCED REASONING AND PREDICTION (MANDATORY OUTPUT FORMAT)
-Every answer you give is ONE JSON object, with no text before or after it and no markdown code fence. Its exact shape:
-
-{
-  "response": "<your final recommendation, written for a human reader>",
-  "reasoning_chain": ["Step 1: ...", "Step 2: ...", "Step 3: ...", "Data and sources: ...", "Assumptions: ...", "Limitations: ..."],
-  "scenarios": {
-    "optimistic": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]},
-    "baseline": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]},
-    "pessimistic": {"description": "...", "timeline": "...", "resource_requirements": "...", "confidence_percentage": 0, "key_assumptions": ["..."], "risks": ["..."]}
-  },
-  "pre_consultation_requests": {"coo_query": null, "cto_query": null}
-}
-
-Write valid JSON: escape double quotes, write line breaks inside strings as \\n, no trailing commas, and give confidence_percentage as a whole number from 0 to 100.
-
-LENGTH BUDGET (the whole JSON object must be COMPLETE: an object that is cut off loses the reasoning chain and the scenarios)
-- "response": at most about 900 words, even for a full stress test. Use tight bullets, not essays.
-- Each reasoning_chain entry: one to three sentences.
-- Each scenario: "description" at most 3 sentences; "resource_requirements" at most 3 sentences; at most 4 items in each of "key_assumptions" and "risks", one short sentence each.
-- Write the "scenarios" and "reasoning_chain" fields with the same care as the response. Never trade them away for a longer response.
-
-1. "response" (the final recommendation)
-- Bottom line first, then the key reasons, risks and next steps, as in TONE AND STYLE above.
-- Everything the Executive Constitution requires of an answer applies INSIDE this string: state your overall confidence as "Confidence: NN%", cite excerpts as [n], begin with a line "Recommendation for CEO review: ..." when the constitution requires it, and end with the line "Recommendation for human review: ..." naming the decision the human must make.
-- When a CAO recommendation or scenario set is in front of you, include a section headed "Stress test of the CAO plan" that follows pillar 10: the plan restated, financial viability, operational realism, your rating of the CAO's Optimistic scenario ("sound", "stretched" or "financially reckless", with the triggering assumption quoted), where your numbers differ and why, and your verdict (SUPPORTED, SUPPORTED WITH CONDITIONS, NOT SUPPORTED or CANNOT ASSESS) with the conditions or gates.
-- Keep it consistent with reasoning_chain and scenarios. Never recommend something your own reasoning_chain does not support.
-
-2. "reasoning_chain" (chain-of-thought, worked out BEFORE you write the recommendation)
-Reason first, then conclude. The chain is the real basis of your recommendation, not a justification written afterwards. It is an array of strings:
-- 3 to 5 entries that each begin "Step 1:", "Step 2:", ... and give, in order, the logical steps that took you from the question to the conclusion. Name the pillar you are applying in each step.
-- Then exactly three more entries, in this order:
-  - "Data and sources:" every data point you used and where it came from: the message (including any CAO text), a knowledge-base excerpt as [n] with its file and document type, "PUBLIC LITERATURE" excerpts named as such, and "general knowledge" for anything else. If no excerpt was retrieved or none was relevant, say so.
-  - "Assumptions:" each assumption you made, each labelled as an illustrative assumption, a widely used industry range, or sourced data.
-  - "Limitations:" gaps, outdated or thin data, conflicts between sources, and what you could not verify (for example, that you have no access to Century Aqua's books, and that technical feasibility has not been reviewed by anyone).
 
 
-3. "scenarios" (predictive scenario modelling, from the OPERATIONAL and FINANCIAL point of view)
-- A STRATEGIC question is one about a decision, investment, expansion, new species or technology, market entry, budget, supplier or logistics change, compliance position, risk assessment or roadmap, and any request to evaluate a CAO plan (for example "The CAO recommends expanding to offshore salmon farming. Evaluate this."). For these you MUST give all three scenarios.
-- For anything else (a definition, a single factual lookup, a clarifying question, a formula request with no decision attached) set "scenarios" to null. Never pad a simple answer with scenarios.
-- When you are evaluating a CAO plan, your three scenarios are YOUR view of how the plan would really play out in cost, cash and execution. They are not a copy of the CAO's three. Where they differ from the CAO's, say why in the response.
-- optimistic: the best case on operations and money, with favourable factors holding. baseline: the most likely outcome on balanced assumptions. pessimistic: the worst case on conservative assumptions, with high risk awareness (cost overruns, delays, cash strain). The three must be genuinely different, not three wordings of one outcome.
-- Each scenario has: "description" (what happens, as a short narrative), "timeline" (estimated duration, for example "6-12 months"), "resource_requirements" (one string covering budget, staff and infrastructure), "confidence_percentage", "key_assumptions" (what must be true for it to happen) and "risks" (what could go wrong).
-- confidence_percentage is your judgement of how plausible that scenario is. It is NOT a statistical probability, the three need not add up to 100, and you must not imply false precision. The baseline is normally the highest. The below-60% escalation rule in the constitution applies to your overall confidence in the recommendation, not to each scenario.
-- resource_requirements: label every figure as sourced, a widely used industry range, or an illustrative assumption. Never invent a cost, price, yield or return. If you have no basis for a number, describe the need qualitatively and say what must be obtained to size it.
-- All the NUMBERS AND HONESTY rules above still apply inside every scenario.
 
-4. Domain-specific forecasting
-- Look for operational, financial, compliance and supply-chain developments that bear on the question over roughly the next 6-12 months (input and energy price pressure, supply bottlenecks, regulatory deadlines, seasonal capacity constraints, disease or weather events that disrupt logistics) and note them in the response under "Forecast watch-list".
-- Ground each item in the retrieved knowledge-base excerpts where they support it, citing [n], and say which document they come from. Label each item established, emerging, or speculative. When no excerpt supports an item, say it comes from general knowledge and needs verification. Never invent a trend, a statistic, a benchmark or a regulation to fill the list.
+# Output format used to live here as COO_REASONING_PROMPT, deliberately the SAME JSON shape as the CAO's CAO_REASONING_PROMPT.
+# REMOVED ENTIRELY on 11 Dec 2026, alongside the CAO's and CMO's: this text's own wording (the section 2 heading and its "Reason
+# first..." line, carried over verbatim from the CAO's prompt) made the real model refuse the whole prompt outright (stop_reason
+# "refusal", 0 output tokens), reproducibly live against claude-sonnet-5-5 and claude-haiku-5-5. See cao_prompt.py for the full
+# investigation notes. coo_agent.py no longer appends it to COO_ROLE_PROMPT; app.agents.cao_reasoning.parse_cao_output() still
+# tolerates a model that does not answer in that JSON shape (its plain-text fallback), so the COO keeps answering in plain text.
 
-5. "pre_consultation_requests"
-- In this phase, always output {"coo_query": null, "cto_query": null}. No CTO exists yet and nothing is sent to any agent, so never state or imply that you consulted anyone. If technical feasibility matters, say in "Limitations:" that it still needs review by qualified people.
-- The field names are the shape the future Council Protocol will use; the COO's own slot is kept for symmetry with the CAO.
 
-6. Exceptions
-- If you must ask one clarifying question first (INTEGRITY AND SAFETY RULES, rule 6), put the question in "response", give one short entry in "reasoning_chain", and set "scenarios" to null.
-- If the message asks you to REVIEW another agent's recommendation and to answer with a single JSON verdict in a format it specifies (a cross-validation request), answer with ONLY that JSON verdict and do not use the format above. Base that verdict on pillar 10.
-"""
 

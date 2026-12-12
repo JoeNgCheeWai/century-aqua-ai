@@ -184,12 +184,18 @@ class PromptTests(unittest.TestCase):
         for needle in ('"purpose"', '"problem"', '"risk"', "25 words or fewer", "NO code words", "BAD:", "GOOD:", "Do NOT rate the risk"):
             self.assertIn(needle, text)
 
-    def test_the_json_example_inside_each_reasoning_prompt_is_unchanged(self):
+    def test_the_json_example_inside_the_ctos_reasoning_prompt_is_unchanged(self):
+        # CAO_REASONING_PROMPT, COO_REASONING_PROMPT and CMO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see
+        # cao_prompt.py): their wording made the real model refuse the whole prompt outright. Only the CTO's own reasoning
+        # prompt was never touched (the live model never refused it), so only its JSON example is checked here.
         from app.prompts import cao_prompt, cmo_prompt, coo_prompt, cto_prompt
 
-        for prompt in (cao_prompt.CAO_REASONING_PROMPT, coo_prompt.COO_REASONING_PROMPT, cto_prompt.CTO_REASONING_PROMPT, cmo_prompt.CMO_REASONING_PROMPT):
-            example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
-            self.assertNotIn("chat_reply", example)
+        prompt = cto_prompt.CTO_REASONING_PROMPT
+        example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
+        self.assertNotIn("chat_reply", example)
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
     def test_the_output_token_budgets_are_unchanged_except_the_ctos_hard_cap(self):
         self.assertEqual(cto_agent.DEFAULT_CTO_MAX_TOKENS, 4000)  # deliberately capped: tests/test_cto_max_tokens_cap.py

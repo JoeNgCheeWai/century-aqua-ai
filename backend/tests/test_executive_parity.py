@@ -59,9 +59,10 @@ class EveryExecutiveHasTheStructuredChatPromptTests(unittest.TestCase):
 
     def test_the_three_new_prompts_ask_for_the_qwen_style_rules(self):
         for agent in SOLO:
-            for needle in ("### headings", "numbered", "**bold**", "Explain the WHY before you ask", "1 or 2 options",
-                           "### My Recommendation", "up to about 5000 characters", "add nothing new", "Never say or imply that you have done"):
+            for needle in ("**bold subheadings**", "numbered", "**bold**", "Explain the WHY before you ask", "1 or 2 options",
+                           "**My Recommendation**", "up to about 5000 characters", "add nothing new", "Never say or imply that you have done"):
                 self.assertIn(needle, chat_style.CHAT_REPLY_PROMPTS[agent], f"{agent}: {needle}")
+            self.assertNotIn("### ", chat_style.CHAT_REPLY_PROMPTS[agent].replace("# or ### heading line", ""), f"{agent}: no ### heading instruction is left")
 
     def test_each_one_leads_with_the_thing_its_role_cares_about(self):
         for agent, lead in LEADS.items():
@@ -114,7 +115,8 @@ class EveryExecutiveHasTheStructuredChatPromptTests(unittest.TestCase):
             self.assertTrue(module.BASE_SYSTEM_PROMPT.startswith("EXECUTIVE CONSTITUTION"), agent)
             # Raised from 16_000 to 16_500 for the knowledge-intake line (about 60 tokens): the CTO prompt was already at ~15,990, so no honest line fit.
             # It is still a ceiling, not a target: do not grow a prompt to fill it.
-            self.assertLess(len(module.BASE_SYSTEM_PROMPT) // 4, 16_500, f"{agent} prompt is over ~16.5k tokens")
+            # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py, about 1,300 tokens in every agent's prompt; the CTO's is now about 16,970).
+            self.assertLess(len(module.BASE_SYSTEM_PROMPT) // 4, 17_500, f"{agent} prompt is over ~17.5k tokens")
 
 
 class EveryExecutiveHasTheProtocolAndZeroFrictionTests(unittest.TestCase):

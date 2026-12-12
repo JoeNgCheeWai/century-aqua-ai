@@ -53,7 +53,7 @@ from app.orchestration import memory_controller as mc
 
 logger = logging.getLogger(__name__)
 
-QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat")  # the Chief of Staff's labels (a test pins that these are the same five)
+QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat", "scientific")  # the Chief of Staff's labels (a test pins that these are the same)
 OPTIMIZATION_TIERS = frozenset({"enterprise", "consultation"})  # the only tiers whose plans are optimized
 NEVER_DOWNGRADE_TYPES = frozenset({"strategic"})  # high-stakes: these crude signals cannot show a cheaper model is good enough
 MODEL_ORDER = {"haiku": 0, "sonnet": 1, "opus": 2}

@@ -116,13 +116,18 @@ def init_pinecone() -> Any:
 
 
 def _to_metadata(chunk: Mapping[str, Any]) -> dict[str, Any]:
-    """Pinecone metadata: scalars only, no nulls, and never the vector itself."""
+    """Pinecone metadata: scalars and lists of strings, no nulls, and never the vector itself."""
     metadata: dict[str, Any] = {}
     for key, value in chunk.items():
         if key == "embedding":
             continue
         if value is None:
             value = ""
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            # A list of strings is a real Pinecone metadata type, and the only kind that a filter such as {"$in": ["cto"]} can match item by item.
+            # Stringifying it would store the text "['cto', 'cos']", which no such filter can match.
+            metadata[key] = list(value)
+            continue
         metadata[key] = value if isinstance(value, (str, int, float, bool)) else str(value)
     return metadata
 

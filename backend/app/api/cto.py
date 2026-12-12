@@ -61,7 +61,8 @@ def chief_of_staff_enabled() -> bool:
 async def _chief_of_staff_plan(query: str, history: list[dict[str, Any]]) -> dict[str, Any] | None:
     """
     The Chief of Staff's execution plan for this request, or None. None means "no constraints": the switch is off, or the CoS failed for ANY reason (an API error, a timeout,
-    a bug). NEVER RAISES, so the CoS can never break the CTO. Runs in a worker thread because the router's model call is synchronous.
+    a bug). NEVER RAISES, so the CoS can never break the CTO. Runs in a worker thread because the router's model call is synchronous. A FAILURE (not the switch being off) also
+    writes one AdminAuditLog row (app.api.cos_gateway._record_degradation, action ``cos_degraded``), so the fallback is itself audited, not just logged to stdout.
     """
     if not chief_of_staff_enabled():
         return None
@@ -76,8 +77,11 @@ async def _chief_of_staff_plan(query: str, history: list[dict[str, Any]]) -> dic
         print(f"CoS plan: status={plan.get('status')} type={plan.get('query_type')} source={plan.get('classification_source')} agents={plan.get('selected_agents')}", flush=True)
         return plan
     except Exception as exc:  # includes asyncio.TimeoutError. The message is not logged: it can carry request text.
+        from app.api.cos_gateway import _record_degradation  # imported here, like the Chief of Staff itself, only on the failure path
+
         logger.warning("CoS failed (%s); the CTO answers without constraints", type(exc).__name__)
         print(f"CoS failed ({type(exc).__name__}); the CTO answers without constraints", flush=True)
+        await _record_degradation(AGENT_ID, type(exc).__name__, isinstance(exc, (asyncio.TimeoutError, TimeoutError)))  # never raises, never slows the fallback
         return None
 
 

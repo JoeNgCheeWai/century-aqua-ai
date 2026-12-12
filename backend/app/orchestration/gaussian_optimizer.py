@@ -36,7 +36,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 OPTIMIZED_TIERS = ("pro", "enterprise", "consultation")
-QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat")
+QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat", "scientific")
 STATE_PATH_ENV = "ORCHESTRATION_GAUSSIAN_PATH"
 
 # name: (low, high, default, whole number?). Defaults are what the code uses today: retrieval.DEFAULT_TOP_K = 5, DEFAULT_CHUNK_SIZE = 500, no library threshold,

@@ -47,6 +47,7 @@ from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CTO_MEMORY_PROMPT, KNOWLEDGE_INTAKE_SHORT_PROMPT
 from app.prompts.persona import CTO_ENGINEER_PROMPT, persona_block, thinking_process
+from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -971,6 +972,9 @@ async def get_cto_result(
 
     retrieval_args = tuned_retrieval(execution_plan) if reader else {}
     system, sources = await _build_system_prompt(query, use_rag, retrieval_args) if retrieval_args else await _build_system_prompt(query, use_rag)
+    kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
+    if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cto" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
+        system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     rules = distilled_rules_from_plan(execution_plan) if reader else []  # a no-tools review (reader=False) is shown no rules
     shared = await read_shared_context(shared_context) if reader else []
     constraints_block = architectural_constraints_block(rules, shared)
@@ -1120,7 +1124,7 @@ async def get_cto_result(
         text += "\n\n---\n" + format_sources_note(sources)
 
     labels = _source_labels(sources)
-    cited = extract_sources(model_text, labels)
+    cited = merge_knowledge_sources(extract_sources(model_text, labels), kb_chunks, model_text)  # + the knowledge_base documents that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None

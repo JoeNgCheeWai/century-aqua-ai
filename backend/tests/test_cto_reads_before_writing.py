@@ -207,7 +207,9 @@ class TheLoopIsBoundedAndTheEndpointEnforcesItTests(GuardedTestCase):
         from app.main import app
 
         client = ScriptedClient([text_reply(answer({CHAT_PATH: "x\n"}, with_diff=True))])
-        env = {k: v for k, v in os.environ.items() if k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")}
+        # The CTO must answer with its PLAIN, pre-Chief-of-Staff logic here: without ENABLE_CHIEF_OF_STAFF stripped, a real "true" value (a developer's .env) would ask
+        # the real Chief of Staff for a plan and change the tool list this test checks.
+        env = {k: v for k, v in os.environ.items() if k not in ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX", "ENABLE_CHIEF_OF_STAFF")}
         env["INTERNAL_CTO_KEY"] = CTO_KEY
         out = io.StringIO()
         with mock.patch.object(cto_agent, "_client", client), mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):

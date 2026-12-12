@@ -204,7 +204,8 @@ class TheInlinedRulesTests(unittest.TestCase):
         self.assertEqual(bc.clause_numbers(), list(range(16)))
 
     def test_the_prompt_is_still_under_the_hard_size_ceiling(self):
-        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 16_500)
+        # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py, about 1,300 tokens; the prompt is now about 16,970). A ceiling, not a target.
+        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 17_500)
 
 
 class TheCtosCapabilitiesAndRegistryAreUnchangedTests(unittest.TestCase):

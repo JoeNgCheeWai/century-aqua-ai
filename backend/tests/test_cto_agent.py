@@ -220,15 +220,15 @@ class SharedOutputContractTests(unittest.TestCase):
     def _example(prompt):
         return json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
 
-    def test_the_cto_example_is_the_cao_example_plus_exactly_authorization_request(self):
+    def test_the_cto_example_still_has_the_shared_fields_plus_exactly_authorization_request(self):
+        # CAO_REASONING_PROMPT and COO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py): their
+        # wording made the real model refuse the whole prompt outright. The CTO's own reasoning prompt was NOT touched
+        # (the live model never refused it), so its JSON example is checked on its own, without the cross-agent diff.
         cto_example = self._example(cto_prompt.CTO_REASONING_PROMPT)
-        cao_example = self._example(cao_prompt.CAO_REASONING_PROMPT)
-        coo_example = self._example(coo_prompt.COO_REASONING_PROMPT)
-        self.assertEqual(coo_example, cao_example)
         self.assertEqual(set(cto_example), SHARED_FIELDS | {"authorization_request"})
         self.assertIsNone(cto_example["authorization_request"])
-        for field in SHARED_FIELDS:
-            self.assertEqual(cto_example[field], cao_example[field], field)
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
 
     def test_the_cto_response_model_is_the_cao_response_model_plus_one_field(self):
         from app.api.cao import CAOResponse

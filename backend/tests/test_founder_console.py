@@ -222,15 +222,16 @@ class AgentsStatusTests(ConsoleCase):
         for agent in self.get("/api/agents/status").json()["agents"]:
             self.assertEqual(set(agent), {"name", "role", "status", "current_query", "last_activity", "live"}, agent["name"])
 
-    def test_cso_and_chief_of_staff_are_not_live_and_the_five_backend_agents_are(self):
+    def test_every_agent_in_the_roster_is_live_including_the_cso_and_the_chief_of_staff(self):
         live = {name: a["live"] for name, a in self.agents().items()}
-        self.assertEqual(live, {"CAO": True, "COO": True, "CTO": True, "CMO": True, "Dr. Aqua": True, "CSO": False, "Chief of Staff": False})
+        self.assertEqual(live, {"CAO": True, "COO": True, "CTO": True, "CMO": True, "Dr. Aqua": True, "CSO": True, "Chief of Staff": True})
 
     def test_the_roles_come_from_the_registry(self):
         agents = self.agents()
         self.assertEqual((agents["CAO"]["role"], agents["COO"]["role"], agents["CTO"]["role"]), ("Chief Aquaculture Officer", "Chief Operating Officer", "Chief Technology Officer"))
         self.assertEqual(agents["CMO"]["role"], "Chief Marketing & Media Officer")
         self.assertEqual((agents["CSO"]["role"], agents["Dr. Aqua"]["role"]), ("Chief Science Officer", "Customer-facing aquaculture assistant"))
+        self.assertEqual(agents["Chief of Staff"]["role"], "Chief of Staff & Strategic Advisor")
 
     def test_an_agent_with_no_activity_is_idle_with_no_query_and_no_last_activity(self):
         agent = self.agents()["CAO"]
@@ -263,11 +264,15 @@ class AgentsStatusTests(ConsoleCase):
         self.assertEqual(self.agents()["CAO"]["current_query"], "newer question")
 
     def test_agents_that_are_not_live_are_never_looked_up_and_never_busy(self):
-        self.store.running = [{"participatingAgents": ["cso", "cao"], "query": "q", "startedAt": NOW_}]
-        self.store.activity = {"cso": {"last_activity": NOW_, "pending_authorizations": 5}}
-        agents = self.agents()
-        self.assertEqual((agents["CSO"]["status"], agents["CSO"]["current_query"], agents["CSO"]["last_activity"]), ("idle", None, None))
-        self.assertEqual(self.store.calls[0], ("agent_snapshot", ["cao", "coo", "cto", "cmo", "dr_aqua"]))
+        # Every real agent is live now, so a planned stand-in is added to the roster to keep this rule pinned.
+        planned = fc.ROSTER + ({"name": "Planned Agent", "agent_id": "planned", "live": False},)
+        self.store.running = [{"participatingAgents": ["planned", "cao"], "query": "q", "startedAt": NOW_}]
+        self.store.activity = {"planned": {"last_activity": NOW_, "pending_authorizations": 5}}
+        with mock.patch.object(fc, "ROSTER", planned):
+            agents = self.agents()
+        self.assertEqual((agents["Planned Agent"]["status"], agents["Planned Agent"]["current_query"], agents["Planned Agent"]["last_activity"]), ("idle", None, None))
+        self.assertFalse(agents["Planned Agent"]["live"])
+        self.assertEqual(self.store.calls[0], ("agent_snapshot", ["cao", "coo", "cto", "cmo", "dr_aqua", "cso", "cos"]))
 
     def test_the_question_preview_is_cut_and_masked(self):
         long_query = f"Contact jane.doe@example.com about {FAKE_SECRET} " + "x" * 400
@@ -300,7 +305,18 @@ class AgentsStatusTests(ConsoleCase):
 
 
 # ================================================================================================ 1d. GET /api/system/pulse
+EMPTY_PREDICTION_STATS = {"total": 0, "open": 0, "resolved_correct": 0, "resolved_incorrect": 0, "expired": 0, "accuracy_rate": None, "by_agent": {}}
+
+
 class SystemPulseTests(ConsoleCase):
+    def setUp(self):
+        super().setUp()
+        # Predictions moved out of the parameter file into Postgres on Dec 11, 2026 (app/governance/prediction_store.py): a zero baseline here,
+        # so these tests never depend on what real rows happen to be in the shared database, like every other prediction-free pulse test.
+        patcher = mock.patch("app.governance.prediction_store.get_prediction_stats", return_value=dict(EMPTY_PREDICTION_STATS))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def pulse(self):
         response = self.get("/api/system/pulse")
         self.assertEqual(response.status_code, 200, response.text)
@@ -363,14 +379,21 @@ class SystemPulseTests(ConsoleCase):
                 self.assertEqual(self.pulse()["gaussian_optimizer"]["status"], shown, mode)
 
     def test_predictions_are_counted_by_status(self):
-        self.write_params(predictions={"p1": {"status": "open"}, "p2": {"status": "open"}, "p3": {"status": "resolved"}, "p4": {"status": "expired"}, "p5": "junk"})
-        memory = self.pulse()["memory_controller"]
+        # Dec 11, 2026: predictions moved out of the parameter file into Postgres (app/governance/prediction_store.py).
+        stats = {"total": 5, "open": 2, "resolved_correct": 1, "resolved_incorrect": 0, "expired": 1, "accuracy_rate": 1.0, "by_agent": {"cao": 5}}
+        with mock.patch("app.governance.prediction_store.get_prediction_stats", return_value=stats):
+            memory = self.pulse()["memory_controller"]
         self.assertEqual((memory["predictions_pending"], memory["predictions_resolved"]), (2, 1))
 
     def test_an_unreadable_parameter_file_reads_as_nothing_learned_not_an_error(self):
         self.params.path.write_text("{not json", encoding="utf-8")
         body = self.pulse()
         self.assertEqual((body["gaussian_optimizer"]["parameters_adjusted"], body["memory_controller"]["predictions_pending"]), (0, 0))
+
+    def test_a_prediction_database_problem_reads_as_zero_never_a_503(self):
+        with mock.patch("app.governance.prediction_store.get_prediction_stats", side_effect=RuntimeError("boom")):
+            memory = self.pulse()["memory_controller"]
+        self.assertEqual((memory["predictions_pending"], memory["predictions_resolved"]), (0, 0))
 
     def test_a_database_problem_is_a_503_never_zero_tokens(self):
         self.store.fail = RuntimeError("boom password=hunter2")

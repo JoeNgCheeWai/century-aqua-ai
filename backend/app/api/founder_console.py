@@ -21,13 +21,14 @@ HONEST LIMITS (what each number really is)
   * Agent ``processing``: only an agent seated in a council session that is RUNNING now. The backend keeps no registry of in-flight direct calls (/api/cao and the like), so one of those shows idle.
     ``waiting_approval``: the agent has an authorization request nobody has decided yet. ``last_activity``: its newest AgentAuditLog row (Dr. Aqua writes audit rows only when the Chief of Staff
     integration is on). The kill switch is not shown: the three statuses have no "killed".
-  * CSO and Chief of Staff are listed with ``live: false`` as the brief asks, although the backend has /api/cso: flip ``live`` in ROSTER when the console should show them as live.
+  * Every agent in ROSTER is now ``live: true`` (the CSO and the Chief of Staff were flipped when their chat was wired into the console). ``live`` is what the console's composer obeys: set it to false to show an agent as planned again.
   * ``active_queries``: boardroom jobs queued or running plus council sessions running, in this process.
   * Tokens: input + output tokens from AgentAuditLog.executionMeta (executor, council and consultation rows), UTC day and calendar month. Direct /api/cao-style answers record no token counts, so
     they are not in it. A boardroom session's own token count is an estimate that overlaps those rows, so it is not added.
   * ``parameters_adjusted``: how many (tier, query type) pairs have an ACTIVE Gaussian-tuned RAG configuration; ``last_tune``: the newest time one was adopted or renewed. That state is a file on
     this server's disk (wiped on a redeploy on Render's free plan, which reads as "nothing tuned yet").
-  * ``predictions_resolved``: the file keeps at most memory_controller.KEEP_RESOLVED finished predictions, so this is a floor, not a lifetime total.
+  * ``predictions_resolved``: read live from the Prediction table (Postgres, app/governance/prediction_store.py; moved out of the parameter file on Dec 11, 2026): a real
+    lifetime total, not a floor. 0 on a database problem (this one figure never 503s the whole system pulse).
   * Boardroom counts and /api/boardroom/pending come from the in-memory job table: a restart empties it (documented in app/api/boardroom.py).
   * An AdminAuditLog row that carries no status, tier or token count in ``details`` shows those fields as null, never as a guess.
 """
@@ -73,8 +74,8 @@ ROSTER: tuple[dict[str, Any], ...] = (
     {"name": "CTO", "agent_id": "cto", "live": True},
     {"name": "CMO", "agent_id": "cmo", "live": True},
     {"name": "Dr. Aqua", "agent_id": "dr_aqua", "live": True, "role": "Customer-facing aquaculture assistant"},
-    {"name": "CSO", "agent_id": "cso", "live": False},
-    {"name": "Chief of Staff", "agent_id": None, "live": False, "role": "Orchestration and planning"},
+    {"name": "CSO", "agent_id": "cso", "live": True},  # POST /api/cso (key INTERNAL_CSO_KEY); the role is the registry's "Chief Science Officer"
+    {"name": "Chief of Staff", "agent_id": "cos", "live": True, "role": "Chief of Staff & Strategic Advisor"},  # Phase 1: POST /api/cos (a conversation; the orchestration side is unchanged)
 )
 
 
@@ -159,17 +160,26 @@ def tuning_facts(params: dict[str, Any]) -> tuple[int, str | None]:
     return adjusted, newest
 
 
-def prediction_counts(params: dict[str, Any]) -> tuple[int, int]:
-    """(open, resolved) predictions in the parameter file. A shadow-mode prediction was never stored, so it is not here. Pure."""
-    entries = [e for e in (params.get("predictions") or {}).values() if isinstance(e, dict)]
-    return sum(1 for e in entries if e.get("status") == "open"), sum(1 for e in entries if e.get("status") == "resolved")
+def prediction_counts() -> tuple[int, int]:
+    """(open, resolved) predictions, read from the Prediction table (Dec 11, 2026: predictions moved out of the parameter file into Postgres;
+    see app/governance/prediction_store.py). A shadow-mode prediction was never stored, so it is not here. (0, 0) on a database problem: the
+    system pulse is best-effort and must never 503 over this one figure."""
+    try:
+        from app.governance import prediction_store
+
+        stats = prediction_store.get_prediction_stats()
+        return stats["open"], stats["resolved_correct"] + stats["resolved_incorrect"]
+    except Exception as exc:
+        logger.error("founder_console: the prediction counts could not be read (%s)", type(exc).__name__)
+        return 0, 0
 
 
 def _learned_state() -> dict[str, Any]:
-    """The parameter file's facts (a file read, so it is run in a worker thread). Never raises: the store reads an unreadable file as 'nothing learned'."""
+    """The parameter file's tuning facts plus the prediction counts (a file read and a database read, so it is run in a worker thread). Never
+    raises: the store reads an unreadable file as 'nothing learned', and prediction_counts fails closed to (0, 0)."""
     params = optimization_engine.get_engine().store.load()
     adjusted, last_tune = tuning_facts(params)
-    pending, resolved = prediction_counts(params)
+    pending, resolved = prediction_counts()
     return {"adjusted": adjusted, "last_tune": last_tune, "pending": pending, "resolved": resolved}
 
 
