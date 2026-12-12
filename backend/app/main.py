@@ -25,6 +25,8 @@ from app.api.admin.agents.reset import router as reset_router
 from app.api.admin.agents.status import router as admin_status_router
 from app.api.admin.audit import router as admin_audit_router
 from app.api.admin.escalations import router as admin_escalations_router
+from app.api.admin.ingestion import router as admin_ingestion_router
+from app.api.admin.predictions import router as admin_predictions_router
 from app.api.admin.token_ledger import router as admin_token_ledger_router
 from app.api.audit_logs import router as audit_logs_router
 from app.api.authorization import router as authorization_router
@@ -35,6 +37,7 @@ from app.api.boardroom import router as boardroom_router
 from app.api.consult import router as consult_router
 from app.api.coo_decisions import router as coo_decisions_router
 from app.api.coo import router as coo_router
+from app.api.cos import router as cos_router
 from app.api.council import router as council_router
 from app.api.council_sessions import router as council_sessions_router
 from app.api.cross_check import router as cross_check_router
@@ -61,6 +64,8 @@ app.include_router(cto_router)
 app.include_router(cmo_router)
 # AI_CSO (Chief Science Officer: fish health, vaccines, pathology; internal only, POST /api/cso) has its own INTERNAL_CSO_KEY and refuses callers below the enterprise tier.
 app.include_router(cso_router)
+# AI_COS (Chief of Staff, the founder's strategic advisor in conversation; internal only, POST /api/cos, Phase 1) has its own INTERNAL_COS_KEY (header X-Internal-Cos-Key) and a rate limit of 30 per minute.
+app.include_router(cos_router)
 # Dr. Aqua's PUBLIC airlock endpoint (POST /api/dr_aqua): the tier is resolved by the SERVER (the body has no tier field), free and pro are limited to 10 messages per 5 hours, Haiku only.
 # Its optional INTERNAL_DR_AQUA_KEY marks the platform's own server; with none, a caller is an anonymous free user. POST /api/chat below is unchanged.
 app.include_router(dr_aqua_router)
@@ -88,6 +93,10 @@ app.include_router(admin_status_router, prefix="/api/admin")
 app.include_router(admin_audit_router, prefix="/api/admin")
 app.include_router(admin_token_ledger_router, prefix="/api/admin")
 app.include_router(admin_escalations_router, prefix="/api/admin")
+# The Sustainable Fetcher's trigger and stats (POST /api/admin/trigger-sustainable-fetch, GET /api/admin/ingestion-stats): the same INTERNAL_ADMIN_KEY; 503 until it is set.
+app.include_router(admin_ingestion_router, prefix="/api/admin")
+# The Predictive Memory Input Layer's stats (GET /api/admin/prediction-stats, table Prediction): the same INTERNAL_ADMIN_KEY; 503 until it is set.
+app.include_router(admin_predictions_router, prefix="/api/admin")
 # The memory review queue (GET /api/memory/held: what the memory controller holds on probation): the same INTERNAL_ADMIN_KEY as the kill switch; 503 until it is set.
 app.include_router(memory_router)
 # The fetcher orchestration (POST /api/fetch-orchestration/run starts a daily cycle, GET /api/fetch-orchestration/coverage reads the per-domain document counts): the same

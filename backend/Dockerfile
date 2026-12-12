@@ -9,6 +9,11 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# scripts/ is needed for two things in THIS image: the admin router (app/api/admin/ingestion.py) imports
+# scripts/sustainable_fetcher.py by path to trigger a run from the web service, and the Sustainable Fetcher
+# Render Cron Job (render.yaml, service caip-sustainable-fetcher) builds from this SAME Dockerfile and runs
+# `python scripts/sustainable_fetcher.py --once` as its command. Without this COPY both would fail to start.
+COPY scripts ./scripts
 
 RUN useradd --create-home appuser
 USER appuser

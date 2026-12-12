@@ -297,7 +297,7 @@ class TheLearningCycleTests(unittest.TestCase):
         with on():
             self.h.engine.learn(now=NOW)
         withheld = {e["query_type"]: e for e in self.h.audit if e["decision"] == "withheld"}
-        self.assertEqual(set(withheld), {"factual", "analytical", "strategic", "chitchat"})
+        self.assertEqual(set(withheld), {"factual", "analytical", "strategic", "chitchat", "scientific"})
         self.assertIn("only 0 runs", withheld["analytical"]["reasons"][0])
 
     def test_the_learned_value_is_read_back_for_the_live_path(self):

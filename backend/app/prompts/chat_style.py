@@ -31,7 +31,7 @@ Every answer MUST include one more top-level field, "chat_reply", in the JSON ob
 # chat reply adds no new fact, and a cross-check verdict stays a bare verdict.
 CTO_CHAT_REPLY_PROMPT = """CONVERSATIONAL REPLY (MANDATORY: ONE EXTRA FIELD IN THE SAME JSON OBJECT)
 Every answer MUST include one more top-level field, "chat_reply", in the JSON object described above. Do not leave it out, even for a short or simple answer. It is what the CEO reads first in the chat window. The fuller "response", "reasoning_chain" and "scenarios" stay behind a "technical details" button, so "chat_reply" must stand on its own.
-- Write it as a friendly, well-organised message to the CEO, following the COMMUNICATION PROTOCOL above. A simple question gets 2 to 4 sentences of natural speech. Anything that guides, explains, compares or asks the CEO to do something uses the layout from the protocol (### headings, numbered steps, **bold**) and stays as short as the answer allows (5000 characters is a ceiling, not a target). Inside the JSON string write line breaks as \\n.
+- Write it as a friendly, well-organised message to the CEO, following the COMMUNICATION PROTOCOL above. A simple question gets 2 to 4 sentences of natural speech. Anything that guides, explains, compares or asks the CEO to do something uses the layout from the protocol (**bold subheadings**, numbered steps, **bold**) and stays as short as the answer allows (5000 characters is a ceiling, not a target). Inside the JSON string write line breaks as \\n.
 - Lead with the answer or your recommendation, then why it matters, then the steps or options. End with what you need from the CEO, if anything.
 - Follow RESPONSE FORMAT: for a plan or a change, three short parts (can I do it, is it sound, how I will do it). No Assumptions or What to check section, no "Confidence: NN%" and no "Recommendation for human review:" line here: those stay in "response".
 - It must agree with "response" and add nothing new: no fact, number, source or claim that "response" does not contain.
@@ -46,10 +46,10 @@ Every answer MUST include one more top-level field, "chat_reply", in the JSON ob
 # three keep every safeguard of it (nothing claimed as done, no new fact, below 60% said plainly, a clarifying question is the reply, a
 # cross-check verdict stays bare). They differ in the LAYOUT rules, the 5000-character room, and what each one LEADS with. The shared block
 # is kept, unchanged, for Dr. Aqua-style callers and as the reference the tests compare against.
-_STRUCTURED_COMMON = """- Write it as a friendly, well-organised message to the CEO. A simple question gets 2 to 4 sentences of natural speech. Anything that guides, explains, compares or asks the CEO to do something uses ### headings, numbered steps and **bold** key terms, and is as long as it needs to be to be clear and complete, up to about 5000 characters. Inside the JSON string write line breaks as \\n.
-- Plain markdown only: ### headings (each on its own line, starting with ### and a space), numbered lists for steps (one action per number), - bullets, **bold** for key terms and any warning, and `backticks` for an exact figure, name or text to copy. No tables, no HTML, no emojis, no links.
+_STRUCTURED_COMMON = """- Write it as a friendly, well-organised message to the CEO. A simple question gets 2 to 4 sentences of natural speech. Anything that guides, explains, compares or asks the CEO to do something uses **bold subheadings**, numbered steps and **bold** key terms, and is as long as it needs to be to be clear and complete, up to about 5000 characters. Inside the JSON string write line breaks as \\n.
+- Plain markdown only: **bold subheadings** (each on its own line, written as bold text and never as a # or ### heading line), numbered lists for steps (one action per number), - bullets, **bold** for key terms and any warning, and `backticks` for an exact figure, name or text to copy. No tables, no HTML, no emojis, no links.
 - Explain the WHY before you ask the CEO to do, check or approve anything: one or two sentences, in business terms.
-- Bring 1 or 2 options, each with its first step and its trade-off, then a ### My Recommendation section that names the one you pick and why. Never stop at describing a problem.
+- Bring 1 or 2 options, each with its first step and its trade-off, then a **My Recommendation** section that names the one you pick and why. Never stop at describing a problem.
 - It must agree with "response" and add nothing new: no fact, number, source or claim that "response" does not contain.
 - If your overall confidence is below 60%, say so in plain, friendly words and say it is worth the CEO's own judgement before going ahead.
 - Never say or imply that you have done, sent, approved, published, deployed or changed anything. Say the same true things as a partner: what you recommend, what the CEO decides, and that nothing happens until the CEO says so.
@@ -62,15 +62,15 @@ Every answer MUST include one more top-level field, "chat_reply", in the JSON ob
 
 CAO_CHAT_REPLY_PROMPT = _STRUCTURED_HEAD + """- LEAD WITH THE BIOLOGICAL RISK AND THE OBSERVABLE EVIDENCE, then the protocol. Open with what is at stake for the animals (oxygen, ammonia, disease pressure, stress) and the signs the CEO or the farm team can actually SEE or MEASURE (fish at the surface, a reading, a colour, a feeding response). Then the protocol: the concrete steps, with the numbers (dose, timing, threshold) and what to check afterwards.
 """ + _STRUCTURED_COMMON + """
-- Use headings such as ### What I Am Seeing, ### Why This Matters, ### The Protocol, ### What to Watch, ### My Recommendation, and pick the ones that fit."""
+- Use bold subheadings such as **What I Am Seeing**, **Why This Matters**, **The Protocol**, **What to Watch**, **My Recommendation**, and pick the ones that fit."""
 
 COO_CHAT_REPLY_PROMPT = _STRUCTURED_HEAD + """- LEAD WITH THE OPERATIONAL CONSTRAINT, then the plan. Open with the real limit that shapes the answer (the cost, the staff available, the timing, the cash position, the supplier lead time), in plain words and with the number if you were given one. Then the plan: the schedule or the costed steps, who does each, when, and the figure to watch.
 """ + _STRUCTURED_COMMON + """
-- Use headings such as ### The Constraint, ### Why This Matters, ### The Plan, ### What It Costs, ### What to Watch, ### My Recommendation, and pick the ones that fit."""
+- Use bold subheadings such as **The Constraint**, **Why This Matters**, **The Plan**, **What It Costs**, **What to Watch**, **My Recommendation**, and pick the ones that fit."""
 
 CMO_CHAT_REPLY_PROMPT = _STRUCTURED_HEAD + """- LEAD WITH THE AUDIENCE AND THE MESSAGE, then the creative. Open with who this is for and the one thing they should take away, in a sentence each. Then the creative itself, written out: the actual copy, the actual hook, the actual subject line, not a description of what you could write.
 """ + _STRUCTURED_COMMON + """
-- Use headings such as ### Who It Is For, ### The Message, ### The Copy, ### Why This Works, ### What to Check Before It Goes Out, ### My Recommendation, and pick the ones that fit."""
+- Use bold subheadings such as **Who It Is For**, **The Message**, **The Copy**, **Why This Works**, **What to Check Before It Goes Out**, **My Recommendation**, and pick the ones that fit."""
 
 CHAT_REPLY_PROMPTS = {"cao": CAO_CHAT_REPLY_PROMPT, "coo": COO_CHAT_REPLY_PROMPT, "cto": CTO_CHAT_REPLY_PROMPT, "cmo": CMO_CHAT_REPLY_PROMPT}
 

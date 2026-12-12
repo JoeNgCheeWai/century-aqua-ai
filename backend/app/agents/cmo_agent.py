@@ -43,20 +43,23 @@ from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CMO_CHAT_REPLY_PROMPT, CMO_UI_PROMPT
-from app.prompts.cmo_prompt import CMO_REASONING_PROMPT, CMO_SYSTEM_PROMPT
+from app.prompts.cmo_prompt import CMO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CMO_TOOLS_PROMPT
 from app.prompts.persona import expert_role, persona_block, thinking_process
 from app.prompts.role_protocols import role_protocol
+from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
 AGENT_ID = "cmo"
 
-# The CMO's role prompt (four pillars, claims discipline, authorization workflow) plus the structured output format.
-# The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution). The
-# authorization workflow, the generate_image tool text and the JSON format below are unchanged.
+# The CMO's role prompt (four pillars, claims discipline, authorization workflow). CMO_REASONING_PROMPT (the mandatory structured-JSON
+# output format) was removed from cmo_prompt.py on 11 Dec 2026: its wording made the real model refuse the whole prompt outright. See
+# cao_prompt.py for the full investigation notes. cao_reasoning.parse_cao_output() still accepts a model that answers in plain text
+# (its fallback). The shared voice / plain-language / scope directives go FIRST in the role prompt (right after the constitution). The
+# authorization workflow and the generate_image tool text are unchanged.
 CMO_ROLE_PROMPT = (
-    persona_block("cmo") + "\n\n" + expert_role("cmo") + "\n\n" + role_protocol("cmo") + "\n\n" + thinking_process("cmo") + "\n\n" + CMO_SYSTEM_PROMPT + "\n\n" + CMO_REASONING_PROMPT + "\n\n" + CMO_CHAT_REPLY_PROMPT + "\n\n" + AUTHORIZATION_SUMMARY_PROMPT
+    persona_block("cmo") + "\n\n" + expert_role("cmo") + "\n\n" + role_protocol("cmo") + "\n\n" + thinking_process("cmo") + "\n\n" + CMO_SYSTEM_PROMPT + "\n\n" + CMO_CHAT_REPLY_PROMPT + "\n\n" + AUTHORIZATION_SUMMARY_PROMPT
     + "\n\n" + CMO_UI_PROMPT + "\n\n" + CMO_TOOLS_PROMPT
 )
 
@@ -301,6 +304,9 @@ async def get_cmo_result(
     messages.append({"role": "user", "content": query})
 
     system, sources = await _build_system_prompt(query, use_rag)
+    kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
+    if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cmo" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
+        system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     if memory:  # the learning loop: the CMO's own past approved strategies that bear on this question (never raises)
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
@@ -394,7 +400,7 @@ async def get_cmo_result(
         text += "\n\n---\n" + format_sources_note(sources)
 
     labels = _source_labels(sources)
-    cited = extract_sources(model_text, labels)
+    cited = merge_knowledge_sources(extract_sources(model_text, labels), kb_chunks, model_text)  # + the knowledge_base documents that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # epistemic memory: count the [M#] notes this answer cites (never raises, never blocks)
 
     audit_id = None

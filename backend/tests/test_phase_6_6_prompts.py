@@ -181,13 +181,16 @@ class SharedShapeTests(unittest.TestCase):
         plan, findings = ep.normalize_execution_plan(filled)
         self.assertIsNotNone(plan, findings)
 
-    def test_the_reasoning_prompts_json_examples_are_untouched_by_phase_6_6(self):
+    def test_the_ctos_reasoning_prompt_json_example_is_untouched_by_phase_6_6(self):
+        # CMO_REASONING_PROMPT was REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py): its wording made the real model
+        # refuse the whole prompt outright. The CTO's own reasoning prompt was NOT touched (never refused live).
         from app.prompts import cmo_prompt, cto_prompt
 
-        for prompt in (cto_prompt.CTO_REASONING_PROMPT, cmo_prompt.CMO_REASONING_PROMPT):
-            example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
-            self.assertNotIn("chat_reply", example)
-            self.assertIsNone(example["authorization_request"])  # still null in the example: the plan is an optional extra
+        prompt = cto_prompt.CTO_REASONING_PROMPT
+        example = json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
+        self.assertNotIn("chat_reply", example)
+        self.assertIsNone(example["authorization_request"])  # still null in the example: the plan is an optional extra
+        self.assertFalse(hasattr(cmo_prompt, "CMO_REASONING_PROMPT"))
 
 
 if __name__ == "__main__":

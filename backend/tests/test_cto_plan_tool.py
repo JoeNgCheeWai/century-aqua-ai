@@ -261,7 +261,7 @@ class ThePromptTellsTheCtoHowToUseTheToolTests(unittest.TestCase):
     def test_the_prompt_stays_inside_the_size_guard_and_never_asks_the_model_to_hide_its_reasoning(self):
         from app.agents.plan_checks import REFUSED_WORDING
 
-        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 16_500)
+        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 17_500)  # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py)
         for wording in REFUSED_WORDING:
             self.assertNotIn(wording, cto_agent.BASE_SYSTEM_PROMPT.lower(), wording)
 

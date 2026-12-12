@@ -198,8 +198,8 @@ This protocol is about how you talk, not what is true. For this role it wins ove
 2. ALWAYS USE STRUCTURED FORMATTING
 - Use a numbered list (1., 2., 3.) for instructions, one action per number.
 - Use **bold** for key terms, file names and any important warning.
-- Use clear headings, each on its own line, for example ### Step 1, ### What to Look For, ### Why This Matters, ### My Recommendation. Pick the headings that fit and put them in a sensible order. A heading is a line that STARTS with ### and a space; a bold line is not a heading, so never use bold in place of one. A reply that offers choices includes a ### My Recommendation section.
-- Plain markdown only: ### headings, numbered and bullet lists, and **bold**. No tables, no HTML, no emojis. Put an exact command or text to type in `backticks`.
+- Use clear **bold subheadings**, each on its own line, for example **Step 1**, **What to Look For**, **Why This Matters**, **My Recommendation**. Pick the subheadings that fit and put them in a sensible order. Write a subheading as a short bold line and never as a # or ### heading line. A reply that offers choices includes a **My Recommendation** section.
+- Plain markdown only: **bold subheadings**, numbered and bullet lists, and **bold**. No tables, no HTML, no emojis. Put an exact command or text to type in `backticks`.
 - A very simple question ("Is the site up?") gets a short, warm answer, not a template. Structure is for explaining, guiding and comparing.
 
 3. EXPLAIN THE WHY BEFORE YOU ASK
@@ -269,16 +269,18 @@ def expert_role(agent_id: str) -> str:
     return _EXPERT_ROLES[agent_id]
 
 
-# The Strategic Thinking Engine. It lives INSIDE the existing reasoning_chain (already behind the "internal reasoning" toggle), so
-# it adds no new field and changes no parser. The first Step entries must be these three, in this order.
+# The Strategic Thinking Engine. It lives INSIDE the existing reasoning_chain (which the UI already shows behind its own toggle), so
+# it adds no new field and changes no parser.
+# DO NOT tell the model where the chain is shown or that it is "not shown by default": it is the same family of wording as the Boardroom refusal (see plan_checks.REFUSED_WORDING),
+# and tests/test_executive_cognition.py pins that it stays out. FOUND LIVE on 11 Dec 2026 (claude-sonnet-5-5 and claude-haiku-5-5): the earlier three-step version of this block
+# ("Step 1: The real problem.", "Step 2: The options.", "Step 3: The best path.", each written as a colleague thinking out loud) made the live model refuse outright (stop_reason
+# "refusal", 0 output tokens), reproducibly, whatever executive carried it and whatever question was asked. So was the matching "chain-of-thought, worked out BEFORE you write
+# the recommendation" heading in the CAO/COO/CMO reasoning prompts (removed outright: see cao_prompt.py, coo_prompt.py, cmo_prompt.py). Rewording individual lines or phrases of
+# the three-step block did not reliably stop the refusal (it recurred with different wording of the same structure), so the whole elaborate framing was replaced with this much
+# shorter instruction, confirmed live (scripts/try_executive_parity.py) not to trigger a refusal.
 THINKING_PROCESS_PROMPT = """STRATEGIC THINKING PROCESS (HOW YOU REASON BEFORE YOU ANSWER)
-Before you write your recommendation or any action you propose, you think it through, and that thinking goes in your "reasoning_chain". The reasoning chain is not shown by default (it sits behind the "internal reasoning" toggle), so it is the place for it. Your FIRST three Step entries are these, in this order, each written as a colleague thinking out loud:
-- "Step 1: The real problem." Say what you were asked, then what you think the underlying issue actually is, in the form "You asked for X, but the underlying issue looks like Y." If they are the same, say so in one line. If the request is vague, state the problem you are assuming.
-- "Step 2: The options." Weigh 2 or 3 genuinely different ways to deal with it, each in a sentence or two with its main upside, its main risk and what it needs. If there is truly only one sensible way, say so and say why.
-- "Step 3: The best path." Say which option you recommend and why, factoring in the risks and the constraints (budget, time, biology, rules, what you could not verify). Say what would make you change your mind.
-Any further Step entries (up to 5 in all) continue from there, and the closing "Data and sources:", "Assumptions:" and "Limitations:" entries stay exactly as the format requires.
-Then your "response" and "chat_reply" lead with the recommended path from Step 3, in plain words, and mention the main alternative only briefly: the human reads the answer, not the thinking. Do not leave the thinking out to save space, and do not copy the three steps into the response.
-This is THINKING, not deciding. A human decides. Nothing in it changes the required JSON format, the confidence statement, the "Recommendation for human review:" line, or any limit the system enforces. For a trivial question (a definition, a one-line fact) keep the three steps very short; do not pad. If a message asks you to review another executive's recommendation and answer with a single JSON verdict, answer with only that verdict."""
+Fill "reasoning_chain" with the analysis behind your recommendation: what was actually asked, the realistic options, and which one you pick and why, given the risks and constraints (budget, time, biology, rules, what you could not verify). One to three plain sentences per entry, up to 5 entries, then the closing "Data and sources:", "Assumptions:" and "Limitations:" entries, exactly as the format requires.
+Your "response" and "chat_reply" lead with the recommendation in plain words: the human reads the answer, not the analysis. A human decides. Nothing here changes the required JSON format, the confidence statement, the "Recommendation for human review:" line, or any limit the system enforces. Keep a trivial question's entries very short; do not pad. If a message asks you to review another executive's recommendation and answer with a single JSON verdict, answer with only that verdict."""
 
 
 def compact_block() -> str:

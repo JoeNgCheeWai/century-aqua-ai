@@ -103,26 +103,28 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.spec("cao").answer_path, "app.agents.cao_agent:get_cao_answer")
         self.assertNotEqual(registry.spec("cao").key_env, registry.spec("coo").key_env)
 
-    def test_the_executive_roster_is_the_four_original_executives_plus_the_cso(self):
-        # The CTO was added in Phase 3, the CMO in Phase 4 and the CSO later. Nothing beyond those five is registered.
-        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso"})
+    def test_the_executive_roster_is_the_four_original_executives_plus_the_cso_and_the_chief_of_staff(self):
+        # The CTO was added in Phase 3, the CMO in Phase 4, the CSO later and the Chief of Staff (so the kill switch can reach it) after that. Nothing beyond those six is registered.
+        self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})
         self.assertFalse(registry.is_known("cfo"))
 
 
 class PromptTests(unittest.TestCase):
-    def test_constitution_comes_first_then_the_coo_role_then_the_format(self):
+    def test_constitution_comes_first_then_the_coo_role(self):
+        # COO_REASONING_PROMPT was REMOVED on 11 Dec 2026 (see cao_prompt.py for the investigation notes): its wording
+        # made the real model refuse the whole prompt outright. The COO now answers in plain text (the parser's fallback).
         system = coo_agent.BASE_SYSTEM_PROMPT
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
         self.assertIn(bc.EXECUTIVE_CONSTITUTION.strip(), system)
         self.assertEqual(bc.clause_numbers(), list(range(16)))  # the constitution is untouched
         self.assertLess(system.index("CLAUSE 0:"), system.index(coo_prompt.COO_SYSTEM_PROMPT[:80]))
-        self.assertLess(system.index("THE TEN PILLARS"), system.index("ADVANCED REASONING AND PREDICTION"))
+        self.assertIn("THE TEN PILLARS", system)
+        self.assertNotIn("ADVANCED REASONING AND PREDICTION", system)
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
 
-    def test_the_coo_has_a_larger_token_budget_and_a_length_budget_in_its_prompt(self):
+    def test_the_coo_has_a_larger_token_budget(self):
         # A live run with a realistic CAO plan was cut off at 8192 tokens, losing the chain and scenarios.
         self.assertGreater(coo_agent.DEFAULT_COO_MAX_TOKENS, 8192)
-        self.assertIn("LENGTH BUDGET", coo_prompt.COO_REASONING_PROMPT)
-        self.assertIn("COMPLETE", coo_prompt.COO_REASONING_PROMPT)
 
     def test_a_truncated_coo_reply_still_gives_the_human_the_response_and_says_so(self):
         full = model_text(COO_ANSWER)
@@ -183,25 +185,17 @@ class SharedOutputContractTests(unittest.TestCase):
     def _example(prompt):
         return json.loads(prompt[prompt.index('{\n  "response"'): prompt.index("\n}\n") + 2])
 
-    def test_both_prompts_show_the_identical_json_shape(self):
-        coo_example = self._example(coo_prompt.COO_REASONING_PROMPT)
-        cao_example = self._example(cao_prompt.CAO_REASONING_PROMPT)
-        self.assertEqual(coo_example, cao_example)
-        self.assertEqual(set(coo_example), {"response", "reasoning_chain", "scenarios", "pre_consultation_requests"})
-        self.assertEqual(set(coo_example["scenarios"]), {"optimistic", "baseline", "pessimistic"})
+    def test_cao_and_coo_reasoning_prompts_are_both_gone(self):
+        # COO_REASONING_PROMPT and CAO_REASONING_PROMPT were REMOVED ENTIRELY on 11 Dec 2026 (see cao_prompt.py): their
+        # wording made the real model refuse the whole prompt outright. Both agents now answer in plain text, through
+        # the shared cao_reasoning.parse_cao_output() fallback, which is unaffected by the prompt-text removal.
+        self.assertFalse(hasattr(coo_prompt, "COO_REASONING_PROMPT"))
+        self.assertFalse(hasattr(cao_prompt, "CAO_REASONING_PROMPT"))
 
-    def test_the_coo_format_prompt_names_every_required_field_and_the_stress_test_section(self):
-        text = coo_prompt.COO_REASONING_PROMPT
-        for needle in (
-            "reasoning_chain", "scenarios", "pre_consultation_requests", "coo_query", "cto_query",
-            "description", "timeline", "resource_requirements", "confidence_percentage", "key_assumptions", "risks",
-            "Data and sources:", "Assumptions:", "Limitations:", "Forecast watch-list",
-            "Recommendation for human review:", "Stress test of the CAO plan", "financially reckless",
-        ):
+    def test_the_coo_system_prompt_still_names_the_stress_test_pillar(self):
+        text = coo_prompt.COO_SYSTEM_PROMPT
+        for needle in ("STRATEGIC STRESS-TESTING", "FINANCIALLY RECKLESS"):
             self.assertIn(needle, text, needle)
-
-    def test_the_coo_does_not_claim_to_have_consulted_anyone(self):
-        self.assertIn("never state or imply that you consulted anyone", coo_prompt.COO_REASONING_PROMPT)
 
     def test_the_coo_reuses_the_shared_parser_and_pre_consultation_stays_forced_to_null(self):
         from app.agents import cao_reasoning

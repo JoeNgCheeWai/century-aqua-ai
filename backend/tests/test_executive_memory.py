@@ -633,7 +633,7 @@ class PromptAndIsolationTests(WithFakes):
             self.assertNotIn("save_memory", council.system_prompt_for(agent), agent)
 
     def test_the_cto_prompt_stays_under_the_size_ceiling(self):
-        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 16_500)
+        self.assertLess(len(cto_agent.BASE_SYSTEM_PROMPT) // 4, 17_500)  # 16_500 -> 17_500 for the balanced conversational style block (prompts/response_style.py)
 
     def test_the_library_search_never_returns_a_memory(self):
         vector = embed_text(f"{DO_TITLE}\n{DO_INSIGHT}")  # a memory vector, put in the index directly (no database needed)

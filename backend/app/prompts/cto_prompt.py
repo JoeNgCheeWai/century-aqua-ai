@@ -154,6 +154,14 @@ INTEGRITY AND SAFETY RULES
 7. Never ask for, repeat or store a secret. If one appears in the message, say it must be treated as exposed and rotated, and do not repeat it.
 """
 
+# The balanced conversational style (prompts/response_style.py): conversational prose, bold subheadings, sparing bullets, a colleague's voice. Added to the END of the role text.
+# It applies to explanations and design discussions; the RESPONSE FORMAT for a plan or a change (which cto_response_validator enforces in code) is named in it as still winning.
+from app.prompts.response_style import style_block  # noqa: E402
+
+CTO_SYSTEM_PROMPT = CTO_SYSTEM_PROMPT + "\n\n" + style_block("cto")
+
+
+
 
 
 # Output format. The first four fields are deliberately the SAME as the CAO's and COO's, because

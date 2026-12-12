@@ -39,6 +39,9 @@ CMO_KEY_HEADER = "X-Internal-CMO-Key"
 # And for the Chief Science Officer: its own key, its own header. No other agent's key opens /api/cso, and the CSO key opens nothing else.
 CSO_KEY_ENV = "INTERNAL_CSO_KEY"
 CSO_KEY_HEADER = "X-Internal-CSO-Key"
+# And for the Chief of Staff's conversation endpoint (POST /api/cos, Phase 1): its own key, its own header. No other key opens it, and this key opens nothing else.
+COS_KEY_ENV = "INTERNAL_COS_KEY"
+COS_KEY_HEADER = "X-Internal-Cos-Key"
 # And for the Council Protocol (Phase 5): its own key, its own header. No agent key opens /api/council.
 COUNCIL_KEY_ENV = "INTERNAL_COUNCIL_KEY"
 COUNCIL_KEY_HEADER = "X-Internal-Council-Key"
@@ -67,17 +70,48 @@ FOUNDER_KEY_HEADER = "X-Internal-Founder-Key"
 _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
 
 
-def require_internal_key(provided: str | None, key_env: str = KEY_ENV, header: str = CAO_KEY_HEADER) -> None:
+# What a key configured on the server must look like when its endpoint is STRICT (today: the CSO and the Chief of Staff): the output of secrets.token_hex(32), exactly 64 hex characters.
+# Not applied to the older keys (CAO and the rest): some are legitimately other shapes (the CAO's is documented as secrets.token_urlsafe(32), 43 characters), and tightening them
+# would lock those endpoints out on deploy. Moving them over is a separate decision, made key by key after checking what each deployed value looks like.
+HEX_KEY = re.compile(r"[0-9a-fA-F]{64}")
+PLACEHOLDER_MARKERS = ("your-", "your_", "placeholder", "changeme", "change-me", "change_me", "replace-me", "replace_me")
+
+
+def server_key_problem(value: str | None) -> str | None:
+    """
+    Why a key configured ON THE SERVER is not acceptable for a strict endpoint, or None when it is. Pure. The reason never contains the value (or its length).
+
+    Checked in this order: empty or blank; looks like a placeholder (``your-...``, ``placeholder``, ``changeme``...: the text a copied .env.example would hold); not exactly 64
+    hexadecimal characters. The hex rule already rules every placeholder out; the explicit list is there so the log says WHY. Whitespace is not stripped: a key with a trailing space or
+    newline is a different key from the one a caller sends, so it is reported as malformed (fixed in the host's environment settings), never quietly trimmed.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return "it is empty"
+    lowered = value.lower()
+    if any(marker in lowered for marker in PLACEHOLDER_MARKERS):
+        return "it looks like a placeholder"
+    if not HEX_KEY.fullmatch(value):
+        return "it is not exactly 64 hexadecimal characters"
+    return None
+
+
+def require_internal_key(provided: str | None, key_env: str = KEY_ENV, header: str = CAO_KEY_HEADER, *, strict: bool = False) -> None:
     """
     Raise 503 if the server has no key, 401 if the caller's key is missing or wrong.
 
-    The defaults are the CAO's key and header, so every existing caller is unchanged.
+    The defaults are the CAO's key and header, so every existing caller is unchanged. ``strict=True`` (the CSO and the Chief of Staff) also refuses to run on a server key that is a
+    placeholder or not 64 hex characters (see server_key_problem): 503, exactly as if it were unset, so a caller learns nothing about why, and the key is never compared.
     """
     expected = os.getenv(key_env, "")
     if not expected:
         # Logged (names only, never a key or its length), because a refused call used to leave nothing in Render's logs.
         print(f"KEY CHECK: {key_env} is not set on this server; answering 503", flush=True)
         raise HTTPException(status_code=503, detail=f"Endpoint disabled: {key_env} is not configured.")
+    if strict:
+        problem = server_key_problem(expected)
+        if problem:
+            print(f"KEY CHECK: {key_env} is set but unusable ({problem}); answering 503", flush=True)
+            raise HTTPException(status_code=503, detail=f"Endpoint disabled: {key_env} is not configured.")  # the same words as unset: the caller cannot tell the two apart
     if not provided or not secrets.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         print(f"KEY CHECK: {header} was {'missing' if not provided else 'present but did not match ' + key_env}; answering 401", flush=True)
         raise HTTPException(status_code=401, detail=f"Invalid or missing {header} header.")
@@ -99,8 +133,13 @@ def require_cmo_key(provided: str | None) -> None:
 
 
 def require_cso_key(provided: str | None) -> None:
-    """The CSO endpoint's gate: INTERNAL_CSO_KEY in the X-Internal-CSO-Key header. Fails closed (503) if unset."""
-    require_internal_key(provided, CSO_KEY_ENV, CSO_KEY_HEADER)
+    """The CSO endpoint's gate: INTERNAL_CSO_KEY in the X-Internal-CSO-Key header. STRICT: fails closed (503) if unset, a placeholder, or not 64 hex characters."""
+    require_internal_key(provided, CSO_KEY_ENV, CSO_KEY_HEADER, strict=True)
+
+
+def require_cos_key(provided: str | None) -> None:
+    """The Chief of Staff endpoint's gate: INTERNAL_COS_KEY in the X-Internal-Cos-Key header. STRICT: fails closed (503) if unset, a placeholder, or not 64 hex characters."""
+    require_internal_key(provided, COS_KEY_ENV, COS_KEY_HEADER, strict=True)
 
 
 def require_dr_aqua_key(provided: str | None) -> None:

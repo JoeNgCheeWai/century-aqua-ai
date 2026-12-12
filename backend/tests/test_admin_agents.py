@@ -113,7 +113,7 @@ class KillEndpointTests(AdminAgentsTestCase):
         self.assertEqual(self.pg.state, {})
 
     def test_every_registered_agent_can_be_killed_including_the_public_one(self):
-        for agent in ("cao", "coo", "cto", "cmo", "dr_aqua"):
+        for agent in ("cao", "coo", "cto", "cmo", "cso", "cos", "dr_aqua"):
             self.assertEqual(self.kill(agent).status_code, 200, agent)
             self.assertTrue(registry.is_known(agent))
 

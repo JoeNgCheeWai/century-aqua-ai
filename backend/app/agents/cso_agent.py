@@ -41,6 +41,7 @@ from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
+from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +299,7 @@ async def get_cso_result(
     model_tier: str | None = "sonnet",
     memory: Any = None,
     tools: bool = False,
+    execution_plan: dict | None = None,
 ) -> CSOResult:
     """
     Generate an AI_CSO answer and record it for accountability.
@@ -307,6 +309,10 @@ async def get_cso_result(
     and OFF for an internal call (audit False), because a cross-check verdict must not be steered by remembered notes; True or False forces it. ``model_tier`` is "sonnet" by
     default (the registry's tier for the CSO); None uses CSO_MODEL instead. ``tools`` is accepted for parity with the CAO and COO, defaults to False, and changes nothing:
     the CSO has no tools.
+
+    ``execution_plan`` (optional, the Chief of Staff pilot): the plan POST /api/cso got from the Chief of Staff when ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CSO are
+    on. The CSO has no tools, so there is nothing for the plan to remove; the plan's ONLY effect here is that it is RECORDED in the audit row's telemetry (exec_tools.
+    plan_execution_meta), exactly as the CAO's and COO's endpoints already do. None (the default) leaves the audit row exactly as it always was.
     """
     record = audit is None or bool(audit)
     use_memory = record if memory is None else bool(memory)
@@ -320,6 +326,7 @@ async def get_cso_result(
     messages.append({"role": "user", "content": query})
 
     sources: list = []
+    kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     notes = 0
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     model_id: str | None = None
@@ -328,6 +335,8 @@ async def get_cso_result(
         raw, stop = ENGINEERING_REDIRECT, "end_turn"
     else:
         system, sources = await _build_system_prompt(query, use_rag)
+        if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
+            system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
         if use_memory:
             block, notes = await _memory_block(query, outcome)
             if block:
@@ -355,12 +364,13 @@ async def get_cso_result(
 
         text += "\n\n---\n" + format_sources_note(sources)
 
-    cited = extract_sources(raw, _source_labels(sources))
+    cited = merge_knowledge_sources(extract_sources(raw, _source_labels(sources)), kb_chunks, raw)  # + the knowledge_base documents that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # counts the memory tags this answer cites (never raises, never blocks)
 
     audit_id = None
     if record:
-        audit_id, _ = await audit_module.record_response(AGENT_ID, who, query, text, cited, score=score)
+        plan_meta = exec_tools.plan_execution_meta(AGENT_ID, execution_plan, outcome, model_used=model_id)  # None with no plan: the row is then recorded exactly as before
+        audit_id, _ = await audit_module.record_response(AGENT_ID, who, query, text, cited, score=score, **({"execution_meta": plan_meta} if plan_meta is not None else {}))
     return CSOResult(reply=text, constitutional_score=score.score, needs_review=score.needs_review, findings=score.findings, sources=cited, audit_id=audit_id,
                      format_findings=findings, redirected=redirected, memory_notes=notes, model=model_id)
 

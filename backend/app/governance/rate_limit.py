@@ -121,3 +121,15 @@ dr_aqua_limiter = RollingWindowLimiter(DR_AQUA_MAX_MESSAGES, DR_AQUA_WINDOW_SECO
 CONSOLE_MAX_REQUESTS = 100
 CONSOLE_WINDOW_SECONDS = 60.0
 console_limiter = RollingWindowLimiter(CONSOLE_MAX_REQUESTS, CONSOLE_WINDOW_SECONDS)
+
+# The Chief of Staff's conversation endpoint (app/api/cos.py): at most 30 requests in any 60 seconds for the endpoint as a whole. Every request is a model call (the console's reads are not),
+# so the budget is lower than the console's 100. Taken only AFTER the key is verified and given back when the model fails.
+COS_MAX_REQUESTS = 30
+COS_WINDOW_SECONDS = 60.0
+cos_limiter = RollingWindowLimiter(COS_MAX_REQUESTS, COS_WINDOW_SECONDS)
+
+# The Chief Science Officer's endpoint (app/api/cso.py): the same budget as the CoS, for the same reason (every request is a model call, often with document search on top). Same rules:
+# taken only AFTER the key, the tier gate and the kill switch have passed, and given back when the model fails. A separate limiter, so one agent's chat cannot use up the other's budget.
+CSO_MAX_REQUESTS = 30
+CSO_WINDOW_SECONDS = 60.0
+cso_limiter = RollingWindowLimiter(CSO_MAX_REQUESTS, CSO_WINDOW_SECONDS)
