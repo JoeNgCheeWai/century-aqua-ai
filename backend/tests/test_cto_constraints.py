@@ -216,8 +216,8 @@ class TheCtosCapabilitiesAndRegistryAreUnchangedTests(unittest.TestCase):
         self.assertEqual(spec.capabilities, ())
 
     def test_the_tools_and_the_loop_limits_are_what_they_were(self):
-        offered = [tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, *memory_tools.SPECS]
-        self.assertEqual([t["name"] for t in offered], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "save_memory", "search_memory"])
+        offered = [tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, cto_agent.cto_emergency_tools.SPEC, *memory_tools.SPECS]
+        self.assertEqual([t["name"] for t in offered], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "save_memory", "search_memory"])
         self.assertEqual((cto_agent.MAX_TOOL_ROUNDS, cto_agent.MAX_FILE_READS), (6, 6))
 
 

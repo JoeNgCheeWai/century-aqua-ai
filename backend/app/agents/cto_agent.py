@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 from anthropic import AsyncAnthropic
 
-from app.agents import cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
+from app.agents import cto_emergency_tools, cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
@@ -437,7 +437,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     """
     # The two read-only tools above, plus the executives' shared episodic memory (memory_tools.py: save_memory, search_memory), the same module and
     # limits the other three executives use through exec_tools. The memory counters are per answer, like the file-read count.
-    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, cto_tools.RESEARCH_SPEC, *memory_tools.SPECS]
+    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, cto_tools.RESEARCH_SPEC, cto_emergency_tools.SPEC, *memory_tools.SPECS]
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
     removed: set[str] = set()
@@ -469,6 +469,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     made = 0
     continued = 0
     diagnosed = 0
+    emergency_fetches = 0  # emergency_fetch calls in THIS answer (cto_emergency_tools.MAX_PER_ANSWER)
     response = await _logged_create(client, call="initial", messages=convo, **common)
     for round_no in range(1, max_rounds + 1):
         if response.stop_reason != "tool_use":
@@ -512,9 +513,16 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 # The literature research tool: a READ of the tech_literature library plus one Haiku synthesis (never raises; "no papers" is an answer, not an error).
                 research = await cto_tools.research_tech_literature(**cto_tools.research_args(args))
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": "note" in research, "content": cto_tools.research_result_text(research)})
+            elif getattr(block, "name", None) == cto_emergency_tools.TOOL_NAME:
+                # The emergency triage tool: a bounded READ of curated system data for incident diagnosis. Every call is audited (cto_emergency_fetch), a call past the per-answer limit is refused
+                # (and audited), and it never raises: a refusal or an outage is an answer for the model, flagged as an error.
+                emergency_fetches += 1
+                fetched = (await cto_emergency_tools.refuse_over_limit(args) if emergency_fetches > cto_emergency_tools.MAX_PER_ANSWER
+                           else await cto_emergency_tools.emergency_fetch(**cto_emergency_tools.fetch_args(args)))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not fetched.get("ok"), "content": cto_emergency_tools.result_text(fetched)})
             elif getattr(block, "name", None) != tools.READ_TOOL_NAME:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, save_memory and search_memory exist."})
+                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, emergency_fetch, save_memory and search_memory exist."})
             elif req_offset > 0 and continued >= MAX_CONTINUATION_READS:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                 "content": f"Chunk limit reached ({MAX_CONTINUATION_READS} follow-up chunks per answer). Work with what you have read."})

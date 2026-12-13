@@ -72,7 +72,7 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
     # Code, architecture, security and devops. The most expensive agent to call: the most tool rounds and the largest prompt.
     RegisteredAgent(
         "cto", ("code", "architecture", "debugging", "security", "devops"), "sonnet", "enterprise", 8,
-        tools=("github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", *_MEMORY),
+        tools=("github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", *_MEMORY),
     ),
     # Fish health, pathology, vaccines, biosecurity and the scientific literature. No tools.
     RegisteredAgent("cso", ("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"), "sonnet", "enterprise", 7),
