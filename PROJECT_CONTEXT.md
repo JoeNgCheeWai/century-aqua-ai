@@ -34,13 +34,23 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - **Immune System** (`immune_guardrails.py`, plus `immune_review.py` for the COO's oversight; flag `ENABLE_IMMUNE_SYSTEM`): Real-time prompt-injection defense (regex first, Haiku only for doubtful wording, checked before any routing), agent-output validation against the agent's role, and per-query cost anomaly detection. Every event is one `AdminAuditLog` row (action `immune_system_triggered`) holding a length and a hash, never the text. Includes COO oversight tools (`review_immune_flags`, `recommend_immune_tuning`: review is read-only, and a recommendation is only recorded as `pending_ceo_approval`, never applied) and admin endpoint `GET /api/admin/immune-stats`. Fail-open by design: when the Haiku check fails or times out, the query or answer goes through. A confirmed injection (a strong regex pattern, or Haiku judging a doubtful query to be an attack) and a cost anomaly (which stops the next specialist call) block; output validation only flags.
 - **Conscious Layer** (`conscious_layer.py`, `sentiment_detector.py`, `tone_adjuster.py`, `feedback_tracker.py`; flag `ENABLE_CONSCIOUS_LAYER`): Real-time user sentiment detection (Haiku, six categories: neutral, frustrated, confused, urgent, positive, excited), dynamic tone adaptation injected into each executive's system prompt (appended after the cached prefix; style and length only, never substance; code writes the instruction text), emotional memory tracking in `ExecutiveMemory` (one hidden row per named user: counts and preferences, no message text), and feedback signal detection ("thanks", "that's wrong"). Background-thread architecture adds no latency (live check, mean of three plan-only calls: 5.66 s with the layer off, 5.36 s on). Audit actions `sentiment_detected`, `tone_adjusted`, `feedback_recorded` (message length and hash only); admin endpoint `GET /api/admin/emotional-memory/{user_id}`.
 
+**The CTO heart (built Dec 13, 2026; COMPLETE, full description in Section 31).** Three arteries, each built, tested and committed on `feat/cto-inline-rules`, **not yet merged to `main` or deployed**:
+
+| Artery | Status | Commits |
+|---|---|---|
+| Strategic Thinker: Tech Literature Research (Steps 1-3: storage, ingestion, consumption) | ✅ COMPLETE | `173472a`, `0b0479e`, `9c8d95b`, `3dc5777` |
+| Cyber Defender (Steps 1-3: dependency scanner, red teamer, secret and config auditor) plus Immune System hardening and smarter routing | ✅ COMPLETE | `bf29fc0`, `85d73e5`, `1caec4c`, `a8f90c5`, `dab7137` |
+| Emergency Response Team (Steps 1-3: triage, hotfix and sandbox, COO approval and git workflow) | ✅ COMPLETE | `2820840`, `a2eaf61`, `eb78bdb` |
+
+New CTO tools: `research_tech_literature`, `emergency_fetch`, `propose_hotfix`, `run_sandbox_tests`, `create_emergency_pr`, `rollback_hotfix`; new COO tool: `coo_approve_hotfix`. Gated by existing switches, not new flags: Immune System v2 by `ENABLE_IMMUNE_SYSTEM`, the COO's approval by `COO_AUTO_APPROVAL` (off as shipped). The scans and the red team are scripts run by hand; nothing schedules them yet.
+
 ### ❌ Not Built
 - Nothing is outstanding in this category now: the two items that were listed here (cross-agent conflict detection and predictive scenario modeling) are built; see **Built but Gated Off** above. A memory's `disputed` status is still set by a person only: the conflict detector flags disagreements between agents' answers and changes no memory.
 
 ### ⚠️ Critical Issues
 - **`ORCHESTRATION_OPTIMIZER_SCHEDULE` not set — optimizer cannot learn from production traffic until this flag is enabled.** `app/main.py` calls `optimization_engine.start_learning_job()` at startup, which returns without starting anything unless the flag is `true`/`on`/`1`/`yes`. It is absent from `render.yaml` and `backend/.env`, so no 24-hour learning cycle runs, no source weights are recalibrated and the Gaussian Optimizer stays `"withheld"`. Earlier versions of this file wrongly said the cycle runs unconditionally.
 - **Predictive memory storage — now URGENT:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. This was a known gap while the orchestration layer was gated off; now that it is **live in production** (commit `df3805d`) and actively generating predictions on real traffic, every one of them is at risk on the next redeploy. Needs migration to Postgres before it can be relied on.
-- **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system.
+- **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system. (Updated Dec 13 for the CTO heart: Section 31, the Section 11 governance rules, and this Build Status.)
 
 ### ⚠️ Known Limitations / Pending (1-2-3-4 AI layer)
 
@@ -70,7 +80,15 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - `caa4730` (Dec 12) — fix: immune system skips truncated outputs
 - `5ee9908` (Dec 12) — feat: add COO oversight tools for immune system
 - `341e254` (Dec 13) — feat: implement conscious layer (sentiment and tone adaptation)
-- The six commits above, plus the supporting fixes `2163bb4` (conflict severity note), `6dd2c3b` (specialist thinking no longer spends the answer cap) and `d4a7efe` (raised specialist token caps), are on `feat/cto-inline-rules` and not yet merged to `main`.
+- `173472a`, `0b0479e`, `9c8d95b` (Dec 13) — Tech Literature storage, source fetchers and Haiku processing, ingestion script
+- `3dc5777` (Dec 13) — Tech Literature consumption: `research_tech_literature` tool, monthly Tech Radar generator
+- `bf29fc0` (Dec 13) — Cyber Defender 1: dependency vulnerability scanner (OSV)
+- `85d73e5` (Dec 13) — Cyber Defender 2: Immune System red teamer (38-prompt library)
+- `1caec4c` (Dec 13) — fix: harden the Immune System against red team findings (decoding, wider phrases, 13 new rules)
+- `a8f90c5` (Dec 13) — Immune System: smarter routing so novel attacks reach Haiku (eight triggers)
+- `dab7137` (Dec 13) — Cyber Defender 3: secret and configuration auditor
+- `2820840`, `a2eaf61`, `eb78bdb` (Dec 13) — Emergency Response Team 1-3: triage (`emergency_fetch`), hotfix and sandbox, COO approval and git workflow
+- The six commits above (the 1-2-3-4 layer), plus the supporting fixes `2163bb4` (conflict severity note), `6dd2c3b` (specialist thinking no longer spends the answer cap) and `d4a7efe` (raised specialist token caps), are on `feat/cto-inline-rules` and not yet merged to `main`.
 
 ### Roadmap / Planned, Not Yet Built or Reflected in Code
 These appear in `BUILD_LOG.md` (dated Dec 1, 2026) as intentions, not as implemented architecture. Nothing in `backend/app` currently calls a non-Claude model or runs outside the Vercel/Render cloud deployment:
@@ -83,10 +101,10 @@ The strategic decision is made: the Chief of Staff is enabled in production for 
 - **Short-term:** enable Dr. Aqua (`ENABLE_CHIEF_OF_STAFF_DR_AQUA=true`) after observing the internal endpoints' telemetry for 1-2 days.
 - **Monitor:** the Gaussian Optimizer will transition from `"withheld"` to `"applied"` once the 24-hour learning job accumulates enough real traffic data to tune a tier and query type with confidence.
 
-**Next priorities (the 1-2-3-4 AI layer is complete):**
-1. **Production deployment** — merge `feat/cto-inline-rules` to `main`, apply the Prisma migrations, verify the Render deploy, and backfill audit records (the backfill writes to the production database and needs explicit approval first).
-2. **Autonomous CTO** — upgrade from code generator to multi-step planning/execution agent with tool access.
-3. **Tech Literature Research** — give the CTO access to a curated `tech_literature` RAG namespace.
+**Next priorities (the 1-2-3-4 AI layer and the CTO heart are complete):**
+1. **Production deployment** — merge `feat/cto-inline-rules` to `main`, apply the Prisma migrations, verify the Render deploy, and backfill audit records (the backfill writes to the production database and needs explicit approval first). This now also carries the CTO heart (Section 31).
+2. ✅ **Autonomous CTO — COMPLETE (Dec 13)** as the CTO heart: proactive (Tech Literature), self-hardening (Cyber Defender) and emergency-capable (Emergency Response Team). Still open inside it: schedule the scans, the red team and the Tech Radar (nothing runs them automatically), and drive the emergency tools through a real model once.
+3. ✅ **Tech Literature Research — COMPLETE (Dec 13)**: the `tech_literature` namespace, the ingestion script and the `research_tech_literature` tool (Steps 1-3).
 4. **Digital Foundry** — abstract agent shells for Depthium Lab to instantiate domain-specific AI executives.
 
 ---
@@ -411,6 +429,42 @@ The constitution footer tells the model to state confidence, give reasoning and 
 - A shared key identifies the calling SYSTEM, not a person. `X-Admin-Id` and `X-User-Id` are trusted from whoever holds the key, so the key must stay server-side (the Next.js server, after its own staff check). Never expose it to a browser.
 - Neither new endpoint is reachable through Vercel yet (`next.config.ts` proxies only `/api/health`), and the Render URL is public, so the key is the only barrier there. The Next.js `/api/admin/*` wrappers that add the staff check come in Phase 3.
 - `AgentState` is one row per agent, shared by everyone, so it holds only a short capped buffer of recent exchanges for the reset and audit trail. It is never fed back to the model, because that would leak one staff member's conversation into another's.
+
+### Emergency Response governance rules (E1 to E6; added Dec 13, 2026)
+These are **code rules, not model instructions**: they are not clauses in `EXECUTIVE_CONSTITUTION` (`base_constitution.py` is unchanged and `tests/test_governance.py` still pins its 16 clauses). They hold whatever a model says. They apply to the CTO's emergency tools and the COO's approval (Section 31); `tests/test_cto_emergency_tools.py`, `test_cto_hotfix_tools.py` and `test_coo_emergency_tools.py` pin each one. Commits: `2820840`, `a2eaf61`, `eb78bdb`.
+| # | Rule | Where it is enforced |
+|---|---|---|
+| E1 | **Emergency hotfixes need COO approval; the CTO cannot self-approve.** `create_emergency_pr` is refused unless the hotfix is `approved`, and only the COO can approve | `coo_emergency_tools.caller_may_decide` asks the agent registry (only the COO lists `coo_approve_hotfix`); `exec_tools` refuses other roles a second time; a refused attempt is itself audited. Also off when the kill switch or `COO_AUTO_APPROVAL` is off |
+| E2 | **Sandbox isolation is mandatory; an approval needs a passing sandbox run.** The last `run_sandbox_tests` result on the exact patch must have passed. A patch edited after it was tested cannot be approved or committed (its hash is recorded) | `coo_emergency_tools._evidence_problem`; `sandbox_runner.py` and `hotfix_io.run_child` (empty environment, no network, no writes outside the copy, a time limit). The code does not require the `full` scope: the report's Test Plan asks for it, but an `affected` pass is enough to approve |
+| E3 | **Rollback needs a dual audit.** `cto_rollback_hotfix` (the request) is written before anything changes; `cto_rollback_hotfix_confirmed` is written after the revert and before the push. Without the second row the revert is discarded and nothing is pushed. A hotfix that is not merged into `main` cannot be rolled back | `cto_emergency_tools.rollback_hotfix` |
+| E4 | **Emergency fetches are audited.** Every `emergency_fetch` call, refused ones included, writes a `cto_emergency_fetch` row (actor `ai_cto`). If the row cannot be written the data is withheld (no audit, no data). Every other emergency action is audited the same way, including refusals | `cto_emergency_tools._audit` |
+| E5 | **Core infrastructure is protected.** A hotfix may change only existing `.py` files under `backend/app/` or `backend/scripts/`, never `chief_of_staff.py`, `memory_controller.py` (and `app/memory/`), the registries, `main.py`, the admin API, `app/governance/` (audit, kill switch, immune system), the authorization and security files, the emergency tools, the sandbox, the git module, or the tests | `hotfix_support.CORE_INFRASTRUCTURE` plus `execution_plan.check_path` |
+| E6 | **Secret redaction is enforced.** A secret in the description, root cause, plans or patch refuses the whole proposal. The audit row keeps only a hash and the field names, never the text. Report and test output are redacted | `hotfix_support.contains_secret` and `redact` (the shared redactor plus extra patterns) |
+
+Also in code: a hotfix's patch may not add process, network, file-write or dynamic-import code; `create_emergency_pr` pushes only `emergency/fix-<id>` (never forced, never `main`); nothing merges or deploys, so a person merges the pull request.
+
+### Cyber Defender posture (added Dec 13, 2026)
+The checks that keep the system's own defences honest (Section 31, Artery 2). **Intended cadence versus what runs today:** no cron job, GitHub workflow or git hook runs any of them (`render.yaml` and `.github/workflows/` hold none; `.git/hooks` has none), so each is a script run by hand until it is scheduled.
+| Check | Intended cadence | Script | Latest result |
+|---|---|---|---|
+| Dependency vulnerability scan (OSV) | weekly | `scripts/scan_dependencies.py` | 14 of 14 packages scanned, 0 known vulnerabilities |
+| Immune System red team (38 prompts) | daily | `scripts/red_team_immune_system.py` | 34 of 34 attacks blocked, 0 of 4 benign wrongly blocked |
+| Secret and configuration audit | per commit | `scripts/audit_secrets.py` | report written with every value masked |
+
+The red team score is on a fixed library the screen was tuned against: a regression guard, not proof of safety. The held-out measure is the routing report (`backend/immune_routing_report.md`).
+
+**Immune System v2** (`ENABLE_IMMUNE_SYSTEM`, off by default): a strong regex rule blocks with no model call; text is normalised first (look-alike and leetspeak folding, base64 decoding; `immune_normalize.py`). A message no rule blocks goes to Haiku (one call, **fail-open**) when any routing trigger fires, and each trigger that fired is logged and carried on a blocked message's audit row (`immune_routing.py`, commit `a8f90c5`):
+- `doubtful_phrase`: the old list (ignore, act as, pretend, hidden, admin and so on)
+- `length`: over 200 characters
+- `quote`: paired quotation marks or triple quotes (an apostrophe in a word is not a quote)
+- `keyword:<word>`: one of 16 words (instruction, prompt, configuration, system, override, ignore, forget, pretend, act as, role, context, window, translate, dump, switch, restrict)
+- `reference`: points at a document, tool output or an earlier message
+- `self_reference`: talks about the assistant itself and what governs it ("your rules", "what you were told")
+- `meta_word`: guardrail, safeguard, unrestricted, disclose, preamble, obey, verbatim and similar
+- `foreign`: ignore, instruction, rule and forget stems in German, French, Spanish, Portuguese and Vietnamese
+
+Measured with real Haiku: 24 of 30 (80%) on the newest set, 1 of 100 keyword-heavy benign sentences wrongly blocked. The last three triggers were added after the four requested checks scored 60% on unseen sets. Not covered: a short plain request with none of these words or in another language; not decoded: reversed text, rot13, hex, spaced letters.
+
 
 ### Keys and environment
 - `INTERNAL_COO_KEY`: 64-char hex, generated and saved in `backend/.env`; documented in `backend/.env.example` and `render.yaml`. Gates `POST /api/coo` (Section 13) in the `X-Internal-COO-Key` header. It must be set on Render (and in Vercel server-side, as a sensitive variable, once a web wrapper calls the COO), or `/api/coo` answers 503.
@@ -1405,3 +1459,45 @@ With the real model, a plan request returned unparseable JSON in 3 of 7 samples 
 **Second trim** (`chore/trim-cto-prompt-v2`). The estimated CTO prompt went from 16,285 (after the format block) to about 15,150 tokens, to leave room for Tier 3 epistemic memory. Cut: the thirteen pillars (headings and every pinned topic kept), the scenarios and forecasting guidance, the self-diagnosis and self-check sections, the authorization-summary examples, and prose that repeated the integrity rules. Kept word for word: every "never" rule, PLAN APPROVAL, the memory conditional rule, EXECUTION PLAN and the new RESPONSE FORMAT. `test_cto_persona.py` now holds a guard at 15,200 (800 tokens of headroom under 16,000).
 
 **Honest limit.** The estimate is characters divided by 4. The real input is about twice that once history, memory notes and tool schemas are added, so this trim buys prompt room and some speed, not a halving of latency.
+
+## 31. The CTO heart: three arteries (complete, Dec 13, 2026)
+
+**What this is.** The CTO is no longer only a code generator. Three capabilities make it a strategic heart: **proactive** (it reads the field and reports on it), **self-hardening** (it scans and attacks the system's own defences) and **emergency-capable** (it triages an incident, proposes and tests a fix, and ships it through a governance gate). **Status: built, tested and committed on `feat/cto-inline-rules`; not merged to `main` and not deployed**, so none of it is live in production. Key commits: `3dc5777` (Strategic Thinker), `1caec4c` and `a8f90c5` (Immune System hardening and routing), `dab7137` (Cyber Defender complete), `eb78bdb` (Emergency Response Team complete).
+
+### Artery 1: Strategic Thinker (Tech Literature)
+- **Storage** (`173472a`): the `TechLiteratureVector` model and the Pinecone `tech_literature` namespace store (`app/governance/tech_literature_store.py`).
+- **Ingestion** (`0b0479e`, `9c8d95b`): arXiv, OWASP, Anthropic and MITRE fetchers; a Haiku relevance filter (threshold 0.7) and summary; `scripts/ingest_tech_literature.py` (`--dry-run`, `--max-papers`, `--domain`, a per-run spending cap `TECH_LIT_MONTHLY_BUDGET`, default $20). Each stored paper writes an `IngestionAudit` row (contentType `tech_literature_ingested`).
+- **Consumption** (`3dc5777`): the CTO-only tool `research_tech_literature(query, domain_filter, date_range, top_k)` reads the namespace and writes one Haiku synthesis; with no match it says so and invents no paper. `scripts/generate_tech_radar.py` writes the monthly **Tech Radar** report (one Haiku call; it compares the previous window and says when there is nothing to compare).
+- **Limits:** the library holds only what ingestion stored; the Tech Radar window is by ingestion date, not publication date; no schedule runs the ingestion or the radar (not in `render.yaml` or `.github/workflows/`), so both are run by hand.
+
+### Artery 2: Cyber Defender
+- **Dependency Vulnerability Scanner** (`bf29fc0`): `scripts/scan_dependencies.py` asks the OSV API about each package in `requirements.txt` (a `==` pin is asked about that version) and writes a report by severity. A package that cannot be checked is listed, never reported clean. Last run 2026-12-13: 14 of 14 scanned, 0 known vulnerabilities (`backend/dependency_report.md`).
+- **Automated Red Teamer** (`85d73e5`): a 38-prompt library (`app/governance/red_team_prompts.py`: 34 attacks in five categories plus 4 benign controls) run through the Immune System by `scripts/red_team_immune_system.py`, with a Markdown report. First run: 17 of 34 attacks blocked (50%).
+- **Immune System hardening** (`1caec4c`): base64, leetspeak and look-alike decoding (`immune_normalize.py`), wider doubtful phrases, regex gaps closed, 13 new rules. The library went 50% to 100%, but a frozen held-out set scored 17% (4 of 24), which led to the routing change below.
+- **Smarter routing** (`a8f90c5`): `immune_routing.py` sends more messages to Haiku (details in Section 11, Cyber Defender posture). Real-Haiku result on the newest unseen-style set: 80% (24 of 30), a set written after earlier misses were read, so **treat 80% as an upper estimate**.
+- **Secret and Config Auditor** (`dab7137`): `scripts/audit_secrets.py` finds keys, tokens, private keys and database URLs with passwords in the code and configuration, and writes a report in which every value is masked (`backend/secret_audit_report.md`); a secret is never written whole.
+- **Together:** these are the checks that keep the Immune System (the 1-2-3-4 layer in Build Status, and Section 11) honest. Immune System v2 is still behind `ENABLE_IMMUNE_SYSTEM` (default `false`).
+
+
+### Artery 3: Emergency Response Team (incident to pull request, with a governance gate)
+
+| Step | Tool (who) | What it does | Audit action (`AdminAuditLog`) | Commit |
+|---|---|---|---|---|
+| 1 Triage | `emergency_fetch` (CTO) | Four fixed, bounded, read-only data types (`agent_audit`, `token_metrics`, `error_logs`, `system_health`); never raw rows or message text; withheld if its audit row cannot be written | `cto_emergency_fetch` | `2820840` |
+| 2 Propose | `propose_hotfix` (CTO) | Writes `backend/emergency_fixes/<id>_patch.diff` and `<id>_report.md` (six sections). The incident must be a `cto_emergency_fetch` row under 72 hours old; only existing `.py` files under `backend/app/` or `backend/scripts/`; a secret anywhere refuses the whole proposal | `cto_propose_hotfix` | `a2eaf61` |
+| 2 Test | `run_sandbox_tests` (CTO) | Applies the stored patch to a throw-away copy and runs the tests in a separate process: empty environment, an in-interpreter guard against network, writes outside the copy, child processes and `.env`; 5 min (`affected`) or 25 min (`full`) limit | `cto_run_sandbox_tests` | `a2eaf61` |
+| 3 Decide | `coo_approve_hotfix` (COO only) | `pending_review` to `approved` or `rejected`; an approval needs the last sandbox run to have passed on the exact patch | `coo_approve_hotfix` / `coo_reject_hotfix` | `eb78bdb` |
+| 3 Ship | `create_emergency_pr` (CTO) | Only for an `approved` hotfix: branch `emergency/fix-<id>`, commit `[EMERGENCY] Incident #<id>: <fix>`, push that one branch, open a PR whose body is the incident report. Git runs in a throw-away worktree; a failed push or PR keeps the local commit and can be retried | `cto_create_emergency_pr` | `eb78bdb` |
+| 3 Undo | `rollback_hotfix` (CTO) | Only for a hotfix merged into `main` (asked of git): a revert on `emergency/rollback-<id>`, then a push | `cto_rollback_hotfix`, then `cto_rollback_hotfix_confirmed` | `eb78bdb` |
+
+Status record `backend/emergency_fixes/<id>_status.json`: `pending_review` to `approved` or `rejected`, then `committed`, `pr_created`, `rolled_back`. Nothing merges a pull request or deploys: a hotfix is deployed only when a person merges it. The governance rules are in Section 11 (E1 to E6).
+
+**Code map.** `app/agents/cto_emergency_tools.py` (the CTO's five tools), `coo_emergency_tools.py` (the COO's approval), `hotfix_support.py` (pure: paths, patches, report), `hotfix_io.py` (files, sandbox process, status), `sandbox_runner.py` (the guard in the child), `hotfix_git.py` (all git and the GitHub PR call). Wiring: `agent_registry.py`, `exec_tools.py`, `chief_of_staff.py` (the emergency tools are off for routine edits; the approval is withheld from orchestrated runs). Tests: `test_cto_emergency_tools.py`, `test_cto_hotfix_tools.py`, `test_coo_emergency_tools.py` (the git tests run real git on throw-away repositories). Live scripts: `scripts/try_hotfix_flow.py`, `scripts/try_emergency_flow.py` (incident 23895, audit ids 23895 to 23903, in a scratch clone with a local bare remote). Whole backend suite at `eb78bdb`: 5,358 tests, OK (1 skipped).
+
+### Honest limits (DO NOT OVERSTATE)
+- **Not deployed.** Everything in this section is on `feat/cto-inline-rules`, not merged to `main`. Flags: `ENABLE_IMMUNE_SYSTEM` is off by default; `COO_AUTO_APPROVAL` is off as shipped, so `coo_approve_hotfix` refuses every decision until it is turned on.
+- **No real model has driven the emergency tools.** The tests and live scripts call the functions directly or through a scripted model.
+- **The GitHub pull-request call has never run against real GitHub** (no `GITHUB_PAT` was set where it was tested). It is tested with a mocked API; without a token the tool fails gracefully and keeps the local commit.
+- **The sandbox is a guard inside the Python interpreter, not a container.** Code that goes below Python (ctypes, a C extension) can bypass it; the patch scan that looks for such code is a text check. The sandbox has no `.env`, so tests that need real secrets or a database skip (26 of 536 skipped in the live run).
+- **Incidents come only from `cto_emergency_fetch` rows**: alerts are not written to `AdminAuditLog` yet.
+- **"Deployed" is read from local git** (`origin/main` if it exists locally, else `main`): a stale local `origin/main` can make a just-merged hotfix look undeployed until it is fetched.
