@@ -68,6 +68,12 @@ INCIDENT_ACTIONS = ("cto_emergency_fetch",)  # an incident is opened by the CTO'
 INCIDENT_MAX_AGE_HOURS = 72  # a hotfix must answer a RECENT incident, not a stale one
 MAX_HOTFIX_PER_ANSWER, MAX_SANDBOX_PER_ANSWER = 2, 2
 
+# STEP 3: THE GIT WORKFLOW (the section at the very end of this module). Two more tools, both audited on every call; git itself lives in hotfix_git.py.
+PR_TOOL_NAME, ROLLBACK_TOOL_NAME = "create_emergency_pr", "rollback_hotfix"
+PR_ACTION, ROLLBACK_ACTION, ROLLBACK_CONFIRMED_ACTION = "cto_create_emergency_pr", "cto_rollback_hotfix", "cto_rollback_hotfix_confirmed"
+PR_TARGET, ROLLBACK_TARGET = "HotfixPullRequest", "HotfixRollback"
+MAX_PR_PER_ANSWER, MAX_ROLLBACK_PER_ANSWER = 1, 1
+
 SPEC: dict[str, Any] = {
     "name": TOOL_NAME,
     "description": (
@@ -303,20 +309,20 @@ def _loggable(filters: Any) -> Any:
     return None if filters is None else _clip(filters)
 
 
-def _write_audit_sync(details: dict[str, Any], target_id: str, action: str, target_type: str) -> int:
+def _write_audit_sync(details: dict[str, Any], target_id: str, action: str, target_type: str, actor: str = AUDIT_ACTOR) -> int:
     with db.transaction() as conn:
         cur = conn.cursor()
         cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb)) RETURNING "id"',
-                    (AUDIT_ACTOR, action, target_type, _clip(target_id, 60), db.json_param(details)))
+                    (actor, action, target_type, _clip(target_id, 60), db.json_param(details)))
         return int(db.fetch_all(cur)[0]["id"])
 
 
-async def _audit(details: dict[str, Any], target_id: str, action: str = AUDIT_ACTION, target_type: str = AUDIT_TARGET) -> int | None:
-    """Write one audit row (``cto_emergency_fetch`` unless another action is given). Returns its id, or None when it could not be written (no database, a timeout, any error). NEVER RAISES; only the error TYPE is logged."""
+async def _audit(details: dict[str, Any], target_id: str, action: str = AUDIT_ACTION, target_type: str = AUDIT_TARGET, actor: str = AUDIT_ACTOR) -> int | None:
+    """Write one audit row (``cto_emergency_fetch`` by ai_cto unless another action or actor is given: the COO's approval uses ai_coo). Returns its id, or None when it could not be written (no database, a timeout, any error). NEVER RAISES; only the error TYPE is logged."""
     try:
         if not db.is_configured():
             return None
-        return await asyncio.wait_for(db.run(_write_audit_sync, details, target_id, action, target_type), timeout=AUDIT_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(db.run(_write_audit_sync, details, target_id, action, target_type, actor), timeout=AUDIT_TIMEOUT_SECONDS)
     except Exception as exc:  # includes asyncio.TimeoutError
         logger.error("cto_emergency_tools: the audit row could not be written (%s)", type(exc).__name__)
         return None
@@ -434,7 +440,8 @@ SANDBOX_SPEC: dict[str, Any] = {
         "required": ["incident_id"],
     },
 }
-STATUS_PENDING = "pending_review"
+STATUS_PENDING, STATUS_APPROVED, STATUS_REJECTED = "pending_review", "approved", "rejected"
+STATUS_COMMITTED, STATUS_PR_OPENED, STATUS_ROLLED_BACK = "committed", "pr_created", "rolled_back"  # Step 3: after the COO's approval (see create_emergency_pr / rollback_hotfix below)
 
 
 def _incident_number(raw: Any) -> str:
@@ -545,6 +552,9 @@ async def propose_hotfix(incident_id: str, fix_description: str, affected_files:
                 return _hotfix_refused(args, f"REFUSED: {', '.join(leaked)} contains something that looks like a secret (a key, a token or a password). Remove it and send the proposal again. Nothing was written.",
                                        audit_id, "secret_detected")
             incident = await _load_incident(number, moment)
+            existing = hio.hotfix_state(number)
+            if existing and existing.get("status") not in (STATUS_PENDING, STATUS_REJECTED):  # an approved or committed hotfix is a governance record: it is never overwritten
+                raise hs.HotfixError(f"incident {number} already has a hotfix with status {existing.get('status')}: it can no longer be replaced")
             affected = hs.clean_affected(affected_files)
             paths = [p for p, _ in affected]
             sources = hio.read_sources(paths)
@@ -565,10 +575,12 @@ async def propose_hotfix(incident_id: str, fix_description: str, affected_files:
                                  patch_path=hio.display(patch_file), diff_sha=sha, created=moment.strftime("%Y-%m-%d %H:%M UTC"))
         hio.write_text(patch_file, diff)
         hio.write_text(report_file, report)
+        hio.write_status(number, {"incident_id": number, "status": STATUS_PENDING, "diff_sha": sha, "affected_files": paths, "created_at": stamp,
+                                  "history": [{"status": STATUS_PENDING, "by": AUDIT_ACTOR, "at": stamp}]})
         audit_id = await _audit({"incident_id": number, "outcome": "ok", "status": STATUS_PENDING, "affected_files": paths, "patch_path": hio.display(patch_file), "report_path": hio.display(report_file),
                                  "diff_sha256": sha, "patch_chars": len(diff), "stats": {p: list(v) for p, v in stats.items()}, "requested_at": stamp}, number, HOTFIX_ACTION, HOTFIX_TARGET)
         if audit_id is None:
-            hio.remove_files(patch_file, report_file)  # no audit, no hotfix: the proposal is withdrawn
+            hio.remove_files(patch_file, report_file, hio.status_path(number))  # no audit, no hotfix: the proposal is withdrawn
             return _hotfix_refused(args, "The audit row could not be written, so the proposal was withdrawn and nothing was kept (no audit, no hotfix). Try again in a moment.", None, "audit_unavailable")
         return {"ok": True, "incident_id": number, "status": STATUS_PENDING, "patch_path": hio.display(patch_file), "report_path": hio.display(report_file), "affected_files": paths,
                 "stats": {p: list(v) for p, v in stats.items()}, "diff_sha256": sha, "test_modules": modules, "test_modules_capped": capped, "audit_id": audit_id,
@@ -680,6 +692,7 @@ async def _finish_run(number: str, scope: str, modules: list[str], child: dict[s
     except (OSError, hs.HotfixError):
         results_file = None
     ran = modules if scope == "affected" else ["full suite"]
+    hio.note_sandbox(number, {"scope": scope, "passed_all": bool(passed_all), "total": parsed["total"], "failed": parsed["failed"], "errors": parsed["errors"], "patch_sha": hio.patch_sha(number), "at": stamp})
     audit_id = await _audit({"incident_id": number, "test_scope": scope, "outcome": "ok" if child["started"] else "error", "verdict": verdict, "total": parsed["total"], "passed": parsed["passed"],
                              "failed": parsed["failed"], "errors": parsed["errors"], "timed_out": child["timed_out"], "exit_code": child["exit_code"], "seconds": child["seconds"], "tests_run": ran,
                              "requested_at": stamp}, number, SANDBOX_ACTION, SANDBOX_TARGET)
@@ -710,3 +723,209 @@ async def refuse_hotfix_over_limit(tool: str, args: dict[str, Any], *, now: date
                              "requested_at": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")}, _clip(args.get("incident_id"), 30), action, target)
     message = f"{tool} limit reached ({limit} per answer). Work with what you have and tell the CEO what is still untested."
     return (_hotfix_refused if hotfix else _sandbox_refused)(args, message, audit_id, "limit_reached")
+
+
+# ================================================================================================ STEP 3: the git workflow (after the COO's approval)
+PR_SPEC: dict[str, Any] = {
+    "name": PR_TOOL_NAME,
+    "description": (
+        "Turn a hotfix the COO has APPROVED into a git branch (emergency/fix-<incident_id>), a commit and, when GitHub is configured, a pull request whose body is the incident report. "
+        "Refused unless the hotfix status is 'approved' (the COO's decision: you cannot approve your own). It pushes only that branch, never merges and never deploys: a person reviews and merges "
+        "the pull request. If the push or the pull request fails, the local commit is kept and the result says what to retry. incident_id is the one you gave propose_hotfix."
+    ),
+    "input_schema": {"type": "object", "properties": {"incident_id": {"type": "string", "description": "The incident id of an APPROVED hotfix."}}, "required": ["incident_id"]},
+}
+ROLLBACK_SPEC: dict[str, Any] = {
+    "name": ROLLBACK_TOOL_NAME,
+    "description": (
+        "HIGH RISK. Undo a hotfix that is DEPLOYED (its commit is merged into main): it makes a revert commit on a new branch emergency/rollback-<incident_id>, pushes that branch and writes TWO audit rows "
+        "(the request and its confirmation). Refused for a hotfix that was never merged (nothing is deployed: close the pull request instead). The revert is a proposal too: a person merges it. "
+        "Use it only when a deployed hotfix is making things worse, and say why to the CEO."
+    ),
+    "input_schema": {"type": "object", "properties": {"incident_id": {"type": "string", "description": "The incident id of a deployed hotfix."}}, "required": ["incident_id"]},
+}
+
+
+def _git_refused(tool: str, args: dict[str, Any], message: str, audit_id: int | None, error: str = "refused") -> dict[str, Any]:
+    return {"ok": False, "incident_id": _clip(args.get("incident_id"), 30), "status": "refused", "error": error, "message": message, "audit_id": audit_id, "tool": tool}
+
+
+async def _git_gate(number: str, wanted: tuple[str, ...], what: str) -> dict[str, Any]:
+    """The hotfix's status record if it is in one of ``wanted``, else HotfixError saying why not. Also refuses a patch changed since it was proposed, and a kill-switched CTO."""
+    off = await memory_tools_switched_off("cto")
+    if off:
+        raise hs.HotfixError(f"the CTO is switched off or its state cannot be read ({off[:120]}), so {what} is refused")
+    state = hio.hotfix_state(number)
+    if state is None:
+        raise hs.HotfixError(f"there is no hotfix for incident {number} in emergency_fixes/: call propose_hotfix first")
+    if state.get("status") not in wanted:
+        raise hs.HotfixError(f"the hotfix for incident {number} is {state.get('status')}; {what} needs it to be {' or '.join(wanted)}" + (" (the COO decides: call coo_approve_hotfix)" if STATUS_APPROVED in wanted else ""))
+    if state.get("patch_changed"):
+        raise hs.HotfixError("the patch file was changed after the CTO proposed it: it is not the patch the COO approved")
+    return state
+
+
+async def memory_tools_switched_off(role: str) -> str | None:
+    """The kill-switch check, the same one memory_tools uses (None = the agent is on). Imported lazily: memory_tools is heavy and this module stays light."""
+    from app.agents import memory_tools
+
+    return await memory_tools.switched_off(role)
+
+
+def _read_report(number: str) -> str:
+    try:
+        return hio.report_path(number).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise hs.HotfixError(f"the incident report for incident {number} could not be read") from None
+
+
+async def _commit_step(number: str, state: dict[str, Any], report: str, stamp: str) -> dict[str, Any]:
+    """The branch and commit for an APPROVED hotfix (or, for a retry of a hotfix already ``committed``, the record of the commit it has). Raises HotfixError or GitError."""
+    from app.agents import hotfix_git as hg
+
+    if state.get("status") == STATUS_COMMITTED and state.get("commit_hash"):
+        return {"branch": state.get("branch"), "commit_hash": state.get("commit_hash"), "reused": True}
+    subject = hg.subject_for(number, hs.fix_description_from_report(report))
+    body = f"Approved by {state.get('decided_by') or 'the COO'} at {state.get('decided_at') or 'unknown time'}.\nComments: {state.get('comments') or 'none'}\nPatch sha256: {state.get('diff_sha')}\nReport: backend/emergency_fixes/{number}_report.md"
+    made = await asyncio.to_thread(hg.commit_patch, number, hio.patch_path(number), subject, body)
+    hio.advance_status(number, STATUS_COMMITTED, AUDIT_ACTOR, stamp, branch=made["branch"], commit_hash=made["commit_hash"], base_commit=made["base_commit"], subject=subject)
+    return made
+
+
+async def _publish_step(number: str, branch: str, report: str, stamp: str) -> dict[str, Any]:
+    """Push the branch, then open the PR. Each step's outcome is a plain dict; a failure is reported, never raised, and the local commit is NEVER reverted (the CTO or a person can retry)."""
+    from app.agents import hotfix_git as hg
+
+    out: dict[str, Any] = {"pushed": False, "push_error": None, "pr_url": None, "pr_number": None, "pr_error": None}
+    pushed = await asyncio.to_thread(hg.push_branch, branch)
+    out["pushed"], out["push_error"] = pushed.ok, None if pushed.ok else (pushed.err or pushed.out or "the push failed")[:300]
+    if not pushed.ok:
+        out["pr_error"] = "not attempted: the branch is not on the remote"
+        return out
+    try:
+        pr = await asyncio.to_thread(hg.open_pr, branch, f"[EMERGENCY] Fix for Incident #{number}", report)
+        out["pr_url"], out["pr_number"] = pr["pr_url"], pr["pr_number"]
+        hio.advance_status(number, STATUS_PR_OPENED, AUDIT_ACTOR, stamp, pr_url=pr["pr_url"], pr_number=pr["pr_number"])
+    except hg.GitError as exc:
+        out["pr_error"] = hs.redact(str(exc))[:300]
+    return out
+
+
+async def create_emergency_pr(incident_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """
+    The CTO's create_emergency_pr tool. For a hotfix the COO APPROVED: branch ``emergency/fix-<id>``, apply the stored patch, commit ``[EMERGENCY] Incident #<id>: <fix description>``, push that one
+    branch, open a pull request (title ``[EMERGENCY] Fix for Incident #<id>``, body the incident report). Returns {ok, incident_id, status, branch, commit_hash, pushed, pr_url, pr_error, push_error,
+    audit_id, message}. NEVER RAISES. Refused (and audited) unless the status is ``approved`` (or ``committed``, a retry after a failed push or PR).
+
+    SAFETY: a failed push or PR is LOGGED and reported but the local commit is NOT reverted; the next call retries from the commit. Nothing is merged or deployed. The patch is applied in a throw-away
+    worktree, never to the checkout the server runs from. The audit row (action cto_create_emergency_pr) records the branch, the commit, what was pushed and the PR URL.
+    """
+    moment = now or datetime.now(timezone.utc)
+    stamp, args = moment.isoformat(timespec="seconds"), {"incident_id": incident_id}
+    number: str = _clip(incident_id, 30)
+    try:
+        try:
+            number = _incident_number(incident_id)
+            state = await _git_gate(number, (STATUS_APPROVED, STATUS_COMMITTED), "opening a pull request")
+            report = _read_report(number)
+            made = await _commit_step(number, state, report, stamp)
+        except hs.HotfixError as exc:
+            audit_id = await _audit({"incident_id": number, "outcome": "refused", "reason": hs.redact(str(exc))[:300], "requested_at": stamp}, number, PR_ACTION, PR_TARGET)
+            return _git_refused(PR_TOOL_NAME, args, hs.redact(str(exc)), audit_id)
+        except Exception as exc:  # GitError (imported lazily, so it is matched by name) and anything unexpected
+            if type(exc).__name__ != "GitError":
+                raise
+            reason = hs.redact(str(exc))[:300]
+            audit_id = await _audit({"incident_id": number, "outcome": "error", "stage": "commit", "reason": reason, "requested_at": stamp}, number, PR_ACTION, PR_TARGET)
+            return _git_refused(PR_TOOL_NAME, args, f"The commit could not be made: {reason}. Nothing was pushed.", audit_id, "git_failed")
+        published = await _publish_step(number, made["branch"], report, stamp)
+        details = {"incident_id": number, "outcome": "ok" if published["pushed"] and published["pr_url"] else "partial", "branch": made["branch"], "commit_hash": made["commit_hash"],
+                   "pushed": published["pushed"], "pr_url": published["pr_url"], "pr_number": published["pr_number"], "push_error": published["push_error"], "pr_error": published["pr_error"],
+                   "commit_reused": bool(made.get("reused")), "requested_at": stamp}
+        audit_id = await _audit(details, number, PR_ACTION, PR_TARGET)
+        done = published["pushed"] and published["pr_url"]
+        message = ("The branch is pushed and the pull request is open: a person reviews and merges it. Nothing is deployed." if done else
+                   "The commit is made and kept locally, but the push or the pull request did not complete (see push_error and pr_error). Call create_emergency_pr again to retry, or push by hand.")
+        return {"ok": True, "incident_id": number, "status": hio.hotfix_state(number).get("status") if hio.hotfix_state(number) else STATUS_COMMITTED, "branch": made["branch"], "commit_hash": made["commit_hash"],
+                "pushed": published["pushed"], "pr_url": published["pr_url"], "pr_number": published["pr_number"], "push_error": published["push_error"], "pr_error": published["pr_error"],
+                "audit_id": audit_id, "message": message, **({"note": "The audit row could not be written."} if audit_id is None else {})}
+    except Exception as exc:  # a tool must never take the app down
+        logger.error("cto_emergency_tools: create_emergency_pr failed unexpectedly (%s)", type(exc).__name__)
+        return _git_refused(PR_TOOL_NAME, args, f"The pull request step failed unexpectedly ({type(exc).__name__}). Nothing was deployed; the local branch, if any, is kept.", None, "unavailable")
+
+
+async def _rollback_refuse(args: dict[str, Any], number: str, message: str, stamp: str, error: str = "refused", stage: str = "check") -> dict[str, Any]:
+    audit_id = await _audit({"incident_id": number, "outcome": "refused" if error == "refused" else "error", "stage": stage, "reason": hs.redact(message)[:300], "requested_at": stamp}, number, ROLLBACK_ACTION, ROLLBACK_TARGET)
+    return _git_refused(ROLLBACK_TOOL_NAME, args, hs.redact(message), audit_id, error)
+
+
+async def _rollback_check(number: str) -> str:
+    """The hotfix commit hash if it can be rolled back (a COMMITTED or PR-opened hotfix whose commit is in git's log AND in the default branch's history), else HotfixError saying why not."""
+    from app.agents import hotfix_git as hg
+
+    state = await _git_gate(number, (STATUS_COMMITTED, STATUS_PR_OPENED), "a rollback")
+    commit = str(state.get("commit_hash") or "")
+    if not await asyncio.to_thread(hg.commit_exists, commit):
+        raise hs.HotfixError(f"the hotfix commit for incident {number} is not in this repository's git log: there is nothing to revert")
+    if not await asyncio.to_thread(hg.is_deployed, commit):
+        raise hs.HotfixError(f"the hotfix for incident {number} is not deployed: its commit {commit[:10]} is not in the history of the default branch (the pull request was not merged). Nothing to roll back; close the pull request instead")
+    return commit
+
+
+async def rollback_hotfix(incident_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """
+    The CTO's rollback_hotfix tool (HIGH RISK). Undo a hotfix that is DEPLOYED: its commit is in the history of the default branch (asked of git, not trusted from a file). Returns {ok, incident_id,
+    status: "rolled_back", branch, revert_commit_hash, pushed, push_error, audit_id, confirmation_audit_id, message}, or a refusal. NEVER RAISES.
+
+    TWO AUDIT ROWS, in this order, and the second is a GATE: (1) ``cto_rollback_hotfix`` is written BEFORE anything changes (the request; no row, no rollback); (2) the revert is made on a new branch
+    ``emergency/rollback-<id>`` in a throw-away worktree; (3) ``cto_rollback_hotfix_confirmed`` is written with the revert commit's hash. Only then is the branch PUSHED. If the second row cannot be
+    written the revert branch is deleted again and nothing is pushed. A hotfix whose commit is not in the default branch is refused as not deployed. The revert is a proposal a person merges.
+    """
+    from app.agents import hotfix_git as hg
+
+    moment = now or datetime.now(timezone.utc)
+    stamp, args = moment.isoformat(timespec="seconds"), {"incident_id": incident_id}
+    number: str = _clip(incident_id, 30)
+    try:
+        try:
+            number = _incident_number(incident_id)
+            commit = await _rollback_check(number)
+        except hs.HotfixError as exc:
+            return await _rollback_refuse(args, number, str(exc), stamp)
+        first = await _audit({"incident_id": number, "outcome": "requested", "commit_hash": commit, "requested_at": stamp}, number, ROLLBACK_ACTION, ROLLBACK_TARGET)
+        if first is None:
+            return _git_refused(ROLLBACK_TOOL_NAME, args, "The audit row for the rollback request could not be written, so nothing was changed (no audit, no rollback).", None, "audit_unavailable")
+        try:
+            made = await asyncio.to_thread(hg.revert_commit, number, commit, f"[EMERGENCY] Rollback of Incident #{number}: revert {commit[:10]}")
+        except hg.GitError as exc:
+            return await _rollback_refuse(args, number, f"The revert failed: {exc}. Nothing was pushed.", stamp, "git_failed", "revert")
+        confirmed = await _audit({"incident_id": number, "outcome": "confirmed", "commit_hash": commit, "revert_commit_hash": made["revert_commit_hash"], "branch": made["branch"],
+                                  "request_audit_id": first, "intentional": True, "requested_at": stamp}, number, ROLLBACK_CONFIRMED_ACTION, ROLLBACK_TARGET)
+        if confirmed is None:
+            await asyncio.to_thread(hg.git, ["branch", "-D", made["branch"]], hg.root())  # no confirmation, no rollback: the revert is discarded and nothing is pushed
+            return _git_refused(ROLLBACK_TOOL_NAME, args, "The confirmation audit row could not be written, so the revert was discarded and nothing was pushed (a rollback needs both rows).", first, "audit_unavailable")
+        pushed = await asyncio.to_thread(hg.push_branch, made["branch"])
+        push_error = None if pushed.ok else (pushed.err or pushed.out or "the push failed")[:300]
+        hio.advance_status(number, STATUS_ROLLED_BACK, AUDIT_ACTOR, stamp, rollback_branch=made["branch"], revert_commit_hash=made["revert_commit_hash"], rollback_pushed=pushed.ok)
+        message = ("The revert is on its own branch and pushed: a person merges it to complete the rollback." if pushed.ok else
+                   "The revert is made and kept locally, but the push failed (see push_error). Push the branch by hand or ask for a retry.")
+        return {"ok": True, "incident_id": number, "status": STATUS_ROLLED_BACK, "branch": made["branch"], "revert_commit_hash": made["revert_commit_hash"], "pushed": pushed.ok,
+                "push_error": push_error, "audit_id": first, "confirmation_audit_id": confirmed, "message": message}
+    except Exception as exc:  # a tool must never take the app down
+        logger.error("cto_emergency_tools: rollback_hotfix failed unexpectedly (%s)", type(exc).__name__)
+        return _git_refused(ROLLBACK_TOOL_NAME, args, f"The rollback failed unexpectedly ({type(exc).__name__}). Check the audit log and the repository.", None, "unavailable")
+
+
+def git_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments for create_emergency_pr or rollback_hotfix from what the model sent (only incident_id)."""
+    return {"incident_id": args.get("incident_id") if isinstance(args, dict) else None}
+
+
+async def refuse_git_over_limit(tool: str, args: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """The answer to a create_emergency_pr or rollback_hotfix call past its per-answer limit: nothing runs, but it IS audited. NEVER RAISES."""
+    args = args if isinstance(args, dict) else {}
+    pr = tool == PR_TOOL_NAME
+    action, target, limit = (PR_ACTION, PR_TARGET, MAX_PR_PER_ANSWER) if pr else (ROLLBACK_ACTION, ROLLBACK_TARGET, MAX_ROLLBACK_PER_ANSWER)
+    audit_id = await _audit({"incident_id": _clip(args.get("incident_id"), 30), "outcome": "refused", "reason": f"per-answer limit of {limit} call reached",
+                             "requested_at": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")}, _clip(args.get("incident_id"), 30), action, target)
+    return _git_refused(tool, args, f"{tool} limit reached ({limit} per answer). Tell the CEO what is still outstanding.", audit_id, "limit_reached")

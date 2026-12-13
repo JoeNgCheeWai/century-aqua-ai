@@ -152,7 +152,7 @@ class TheRegistryAgreesWithTheLiveSystemTests(unittest.TestCase):
             self.assertEqual(list(reg.get_agent(role).tools), exec_tools.tool_names(role), role)
         # The CMO offers generate_image first (cmo_agent adds it itself; tests/test_cmo_endpoint_tools.py pins the order), then exec_tools' list.
         self.assertEqual(list(reg.get_agent("cmo").tools), ["generate_image", *exec_tools.tool_names("cmo")])
-        offered = [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, cto_agent.cto_emergency_tools.SPEC, cto_agent.cto_emergency_tools.HOTFIX_SPEC, cto_agent.cto_emergency_tools.SANDBOX_SPEC, *cto_agent.memory_tools.SPECS]
+        offered = [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, cto_agent.cto_emergency_tools.SPEC, cto_agent.cto_emergency_tools.HOTFIX_SPEC, cto_agent.cto_emergency_tools.SANDBOX_SPEC, cto_agent.cto_emergency_tools.PR_SPEC, cto_agent.cto_emergency_tools.ROLLBACK_SPEC, *cto_agent.memory_tools.SPECS]
         self.assertEqual(list(reg.get_agent("cto").tools), [t["name"] for t in offered])
         self.assertEqual(reg.get_agent("dr_aqua").tools, ())
         self.assertEqual(reg.get_agent("cso").tools, ())  # "the CSO has no tools" (cso_agent.py)
@@ -508,7 +508,7 @@ class NothingElseIsTouchedTests(unittest.TestCase):
         # The CTO PILOT (tests/test_cto_cos_integration.py) wired it into POST /api/cto. The GREAT WIRING (tests/test_api_wiring.py) added ONE more importer, the gateway the CAO, COO and
         # CMO endpoints share (app/api/cos_gateway.py). The BOARDROOM (app/api/boardroom.py, the async Tier 4 path) is the third: it runs the whole plan with execute=True. Nothing else may
         # import it: no agent file, no other endpoint (the CSO, Dr. Aqua and the chat have no plan).
-        self.assertEqual(sorted(importers), sorted(["app/api/cto.py".replace("/", os.sep), "app/api/cos_gateway.py".replace("/", os.sep), "app/api/boardroom.py".replace("/", os.sep)]),
+        self.assertEqual(sorted(importers), sorted(["app/agents/coo_emergency_tools.py".replace("/", os.sep), "app/api/cto.py".replace("/", os.sep), "app/api/cos_gateway.py".replace("/", os.sep), "app/api/boardroom.py".replace("/", os.sep)]),
                          "only the CTO endpoint, the CAO/COO/CMO gateway and the Boardroom may use the Chief of Staff")
         source = (BACKEND_DIR / "app" / "orchestration" / "chief_of_staff.py").read_text(encoding="utf-8")
         for name in ("cto_agent", "cao_agent", "coo_agent", "cmo_agent", "cso_agent", "load_answer_function", "get_cto_answer"):

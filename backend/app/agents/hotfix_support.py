@@ -29,7 +29,8 @@ CORE_INFRASTRUCTURE = (
     "backend/app/orchestration/chief_of_staff.py", "backend/app/orchestration/memory_controller.py", "backend/app/orchestration/agent_registry.py", "backend/app/orchestration/llm_executor.py",
     "backend/app/orchestration/optimization_engine.py", "backend/app/memory/", "backend/app/agents/registry.py", "backend/app/agents/memory_tools.py", "backend/app/agents/exec_tools.py",
     "backend/app/agents/llm_cache.py", "backend/app/agents/model_tiers.py", "backend/app/agents/guard_rules.py", "backend/app/agents/dr_aqua_guards.py", "backend/app/agents/cto_emergency_tools.py",
-    "backend/app/agents/hotfix_support.py", "backend/app/agents/hotfix_io.py", "backend/app/agents/sandbox_runner.py", "backend/app/agents/sandbox_guard.py", "backend/app/main.py", "backend/app/api/admin/",
+    "backend/app/agents/hotfix_support.py", "backend/app/agents/hotfix_io.py", "backend/app/agents/sandbox_runner.py", "backend/app/agents/sandbox_guard.py", "backend/app/agents/hotfix_git.py", "backend/app/agents/coo_emergency_tools.py",
+    "backend/app/agents/coo_tools.py", "backend/app/main.py", "backend/app/api/admin/",
 )
 MAX_FILES = 5
 MAX_PATCH_CHARS = 60_000
@@ -396,6 +397,12 @@ def build_report(incident: Mapping[str, Any], fix_description: str, affected: Se
              "## Rollback Plan", "", _para(rollback) if rollback else default_rollback, "",
              "---", f"Patch: `{patch_path}` (sha256 {diff_sha}). The CTO proposes; a person decides. Nothing here has been applied to the real code.", ""]
     return "\n".join(parts)
+
+
+def fix_description_from_report(report: str) -> str:
+    """The text of the report's ``## Proposed Fix`` section on one line (what the commit subject says), or "" when the section is missing or empty. Pure."""
+    match = re.search(r"(?ms)^## Proposed Fix\s*\n(.*?)(?=^## |\Z)", report or "")
+    return " ".join(match.group(1).split()) if match else ""
 
 
 def report_has_all_sections(report: str) -> list[str]:

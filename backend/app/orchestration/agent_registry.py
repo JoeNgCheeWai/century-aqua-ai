@@ -62,7 +62,7 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
         "coo", ("operations", "cost", "logistics", "compliance", "finance"), "haiku", "pro", 3,
         tools=("read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", "review_executive_task",
                "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report", "promote_memory", "consolidate_memories", "review_immune_flags",
-               "recommend_immune_tuning", *_MEMORY),
+               "recommend_immune_tuning", "coo_approve_hotfix", *_MEMORY),
     ),
     # Marketing, brand and media. generate_image costs money per call.
     RegisteredAgent(
@@ -72,7 +72,7 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
     # Code, architecture, security and devops. The most expensive agent to call: the most tool rounds and the largest prompt.
     RegisteredAgent(
         "cto", ("code", "architecture", "debugging", "security", "devops"), "sonnet", "enterprise", 8,
-        tools=("github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", *_MEMORY),
+        tools=("github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix", *_MEMORY),
     ),
     # Fish health, pathology, vaccines, biosecurity and the scientific literature. No tools.
     RegisteredAgent("cso", ("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"), "sonnet", "enterprise", 7),

@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
-from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
+from app.agents import coo_emergency_tools, coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
 from app.orchestration import scenario_modeler
@@ -80,6 +80,7 @@ class ExecOutcome:
     coo_decisions: int = 0
     ceo_notifications: int = 0
     audit_queries: int = 0
+    hotfix_decisions: int = 0  # coo_approve_hotfix (coo_emergency_tools.py): how many hotfix decisions the COO made this answer, so code can bound it
     memory_promotions: int = 0  # promote_memory (coo_tools.py): how many memories the COO promoted from probation this answer, so code can bound it
     memory_consolidations: int = 0  # consolidate_memories (coo_tools.py): how many consolidation runs the COO made this answer, so code can bound it
     # submit_plan_for_approval (cto_tools.py) for the CAO and the CMO: the validated request it STAGED. The agent stores it with the answer, because the
@@ -156,6 +157,7 @@ SPECS: dict[str, list[dict[str, Any]]] = {
               "Use it immediately when asked why; never offer to investigate.", _audit_id_prop()),
         knowledge_queue.TOOL_SPEC,  # writes the queue and the knowledge base: COO only, switched off by default, bounded
         *coo_tools.SPECS,  # SOLE APPROVER (COO only): review_executive_task, notify_ceo_of_critical_decision, get_all_audit_logs, generate_audit_report. Never in another role's list.
+        coo_emergency_tools.SPEC,  # the governance gate of the Emergency Response Team: approve or reject the CTO's hotfix (COO only)
     ],
     "cmo": [
         _spec("read_brand_file",
@@ -344,6 +346,11 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             await knowledge_queue._log({"action": target.split(":")[-1], "request_id": None if args.get("action") == "list" else (rows if isinstance(rows, int) else args.get("request_id")), "ok": ok,
                                         "note": f"requester={args.get('requester')}" if args.get("action") == "add" else ""})
             outcome.reads.append(entry)
+            return _result(block, text, not ok)
+        if name in coo_emergency_tools.TOOL_NAMES:  # the COO's hotfix approval (Step 3 of the Emergency Response Team). Another role is refused here, and the tool asks the agent registry a second time.
+            if name not in tool_names(role):
+                return _result(block, f"{name} is not one of your tools", True)
+            text, ok, target, rows = await coo_emergency_tools.handle(role, args, outcome)
             return _result(block, text, not ok)
         if name in coo_tools.TOOL_NAMES:  # the COO's approval authority. Another role is refused here, and coo_tools.handle refuses it a second time.
             if name not in tool_names(role):

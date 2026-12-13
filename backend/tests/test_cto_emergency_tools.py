@@ -616,5 +616,408 @@ class InTheCtoLoopTests(unittest.TestCase):
         self.assertIn("emergency_fetch", cos._tools_policy("analytical", "cto")[0])
 
 
+# ================================================================================================ STEP 3: create_emergency_pr and rollback_hotfix
+# These run REAL git against a throw-away repository (and a throw-away bare "remote") in a temp directory: the commit, the worktree and the revert are the real thing, so a mock cannot hide a bug.
+# Only the GitHub API is mocked (hotfix_git.open_pr). Skipped when git is not installed. Nothing here touches the real repository, its branches or the network.
+import os  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+from app.agents import coo_emergency_tools as coo  # noqa: E402
+from app.agents import hotfix_git as hg  # noqa: E402
+from app.agents import hotfix_io as hio  # noqa: E402
+from app.agents import memory_tools, operational_approval as oa  # noqa: E402
+from tests.test_cto_hotfix_tools import GOOD_PATCH, TARGET, HotfixTestCase  # noqa: E402
+from tests.test_cto_hotfix_tools import NOW as HOTFIX_NOW  # noqa: E402
+
+GIT_OK = shutil.which("git") is not None
+
+
+def sh(args, cwd):
+    done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", check=False)
+    return done.stdout.strip() + done.stderr.strip()
+
+
+@unittest.skipUnless(GIT_OK, "git is not installed")
+class GitCase(HotfixTestCase):
+    """The mini repository from the Step 2 tests, made a real git repository on ``main`` with a real bare ``origin``; the COO and kill switches patched; GitHub's API mocked."""
+
+    def setUp(self):
+        super().setUp()
+        repo = self.repo.repo
+        self.remote = self.repo.tmp / "origin.git"
+        sh(["init", "--bare", "-b", "main", str(self.remote)], self.repo.tmp)
+        sh(["init", "-b", "main"], repo)
+        for key, value in (("user.name", "Test"), ("user.email", "t@example.com"), ("core.autocrlf", "false"), ("commit.gpgsign", "false")):
+            sh(["config", key, value], repo)
+        (repo / ".gitignore").write_text("backend/emergency_fixes/\nbackend/.env\n", encoding="utf-8")
+        sh(["add", "-A"], repo)
+        sh(["commit", "-m", "initial"], repo)
+        sh(["remote", "add", "origin", str(self.remote)], repo)
+        sh(["push", "origin", "main"], repo)
+        self.base = sh(["rev-parse", "HEAD"], repo)
+        self.pr = mock.Mock(return_value={"pr_url": "https://github.com/o/r/pull/7", "pr_number": 7})
+        for patcher in (mock.patch.object(oa, "enabled", return_value=True), mock.patch.object(memory_tools, "switched_off", mock.AsyncMock(return_value=None)),
+                        mock.patch.object(hg, "open_pr", self.pr)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def approved(self, approve=True):
+        self.assertTrue(self.propose()["ok"])
+        self.assertTrue(self.sandbox()["passed_all"])
+        result = run(coo.coo_approve_hotfix("22820", approve, "reviewed", now=HOTFIX_NOW))
+        self.assertTrue(result["ok"], result)
+
+    def ship(self, incident="22820"):
+        return run(et.create_emergency_pr(incident, now=HOTFIX_NOW))
+
+    def rollback(self, incident="22820"):
+        return run(et.rollback_hotfix(incident, now=HOTFIX_NOW))
+
+    def git(self, *args):
+        return sh(list(args), self.repo.repo)
+
+    def merge_fix(self):
+        """What a person does with the pull request: merge the emergency branch into main."""
+        self.git("merge", "--no-ff", "-m", "merge pr", "emergency/fix-22820")
+
+
+class CreateEmergencyPrTests(GitCase):
+    def test_an_approved_hotfix_gets_a_branch_a_commit_a_push_and_a_pull_request(self):
+        self.approved()
+        result = self.ship()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["incident_id"], result["branch"], result["pushed"], result["pr_url"]), ("22820", "emergency/fix-22820", True, "https://github.com/o/r/pull/7"))
+        self.assertRegex(result["commit_hash"], r"^[0-9a-f]{40}$")
+        self.assertEqual(self.git("rev-parse", "emergency/fix-22820"), result["commit_hash"])  # the branch exists locally and points at the commit
+        self.assertEqual(self.git("log", "-1", "--format=%s", "emergency/fix-22820"), "[EMERGENCY] Incident #22820: Fix the greeting typo.")
+        self.assertIn("22820", sh(["ls-remote", "--heads", str(self.remote)], self.repo.tmp))  # pushed to the remote
+        self.assertIn('+    return "hello " + name', self.git("show", "emergency/fix-22820", "--", TARGET))
+        self.assertEqual(hio.read_status("22820")["status"], "pr_created")
+
+    def test_the_pr_title_and_body_are_the_incident_report(self):
+        self.approved()
+        self.ship()
+        branch, title, body = self.pr.call_args.args
+        self.assertEqual((branch, title), ("emergency/fix-22820", "[EMERGENCY] Fix for Incident #22820"))
+        self.assertEqual(body, (self.repo.fixes / "22820_report.md").read_text(encoding="utf-8"))
+        self.assertEqual(hs_missing(body), [])
+
+    def test_the_real_working_tree_and_current_branch_are_never_touched(self):
+        self.approved()
+        (self.repo.repo / "backend" / "uncommitted.txt").write_text("my work in progress", encoding="utf-8")
+        self.ship()
+        self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)  # main did not move
+        self.assertIn('"helo "', self.real_text())  # the real file still has the typo: the patch was applied in a throw-away worktree
+        self.assertEqual((self.repo.repo / "backend" / "uncommitted.txt").read_text(encoding="utf-8"), "my work in progress")
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)  # the worktree is gone
+
+    def test_one_audit_row_records_the_branch_commit_and_pr_url(self):
+        self.approved()
+        result = self.ship()
+        rows = self.db.audits("cto_create_emergency_pr")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["actorId"], rows[0]["targetType"], rows[0]["targetId"]), ("ai_cto", "HotfixPullRequest", "22820"))
+        details = rows[0]["details"]
+        self.assertEqual((details["outcome"], details["branch"], details["commit_hash"], details["pr_url"], details["pushed"]), ("ok", "emergency/fix-22820", result["commit_hash"], "https://github.com/o/r/pull/7", True))
+        self.assertEqual(result["audit_id"], rows[0]["id"])
+
+    def test_a_pending_a_rejected_and_a_missing_hotfix_are_refused_and_nothing_is_created(self):
+        self.assertTrue(self.propose()["ok"])  # pending_review, not approved
+        for label, setup in (("pending", lambda: None), ("rejected", lambda: run(coo.coo_approve_hotfix("22820", False, "no", now=HOTFIX_NOW)))):
+            setup()
+            with self.subTest(label):
+                result = self.ship()
+                self.assertEqual((result["ok"], result["status"], result["error"]), (False, "refused", "refused"))
+                self.assertIn("needs it to be approved", result["message"])
+                self.assertEqual(self.git("branch", "--list", "emergency/*"), "")
+        missing = self.ship("99999")
+        self.assertIn("no hotfix for incident 99999", missing["message"])
+        for bad in ("abc", "", None, "../x"):
+            self.assertFalse(self.ship(bad)["ok"], bad)
+        self.assertEqual(self.pr.call_count, 0)
+        self.assertEqual(self.git("branch", "--list", "emergency/*"), "")
+        self.assertTrue(all(r["details"]["outcome"] == "refused" for r in self.db.audits("cto_create_emergency_pr")))
+        self.assertEqual(len(self.db.audits("cto_create_emergency_pr")), 7)  # every refusal is audited
+
+    def test_a_patch_edited_after_approval_is_refused(self):
+        self.approved()
+        patch = hio.patch_path("22820")
+        patch.write_text(patch.read_text(encoding="utf-8").replace("hello", "hullo"), encoding="utf-8")
+        result = self.ship()
+        self.assertFalse(result["ok"])
+        self.assertIn("not the patch the COO approved", result["message"])
+        self.assertEqual(self.git("branch", "--list", "emergency/*"), "")
+
+    def test_a_killed_cto_cannot_open_a_pull_request(self):
+        self.approved()
+        with mock.patch.object(memory_tools, "switched_off", mock.AsyncMock(return_value="Memory is unavailable: this agent is switched off (kill switch).")):
+            result = self.ship()
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.git("branch", "--list", "emergency/*"), "")
+
+
+def hs_missing(report):
+    from app.agents import hotfix_support as hs
+
+    return hs.report_has_all_sections(report)
+
+
+class GitFailureTests(GitCase):
+    """A failed push or PR is logged and reported; the local commit is NOT reverted; the CTO can retry."""
+
+    def break_remote(self):
+        sh(["remote", "set-url", "origin", str(self.repo.tmp / "does-not-exist.git")], self.repo.repo)
+
+    def test_a_failed_push_is_logged_and_the_local_commit_is_kept(self):
+        self.approved()
+        self.break_remote()
+        result = self.ship()
+        self.assertTrue(result["ok"], result)  # the commit part succeeded
+        self.assertEqual((result["pushed"], result["pr_url"]), (False, None))
+        self.assertTrue(result["push_error"])
+        self.assertIn("not attempted", result["pr_error"])
+        self.assertEqual(self.git("rev-parse", "emergency/fix-22820"), result["commit_hash"])  # NOT reverted
+        self.assertEqual(self.git("log", "-1", "--format=%s", "emergency/fix-22820"), "[EMERGENCY] Incident #22820: Fix the greeting typo.")
+        self.assertEqual(self.pr.call_count, 0)
+        row = self.db.audits("cto_create_emergency_pr")[0]["details"]
+        self.assertEqual((row["outcome"], row["pushed"], row["commit_hash"]), ("partial", False, result["commit_hash"]))
+        self.assertTrue(row["push_error"])  # the error is on the audit record
+        self.assertEqual(hio.read_status("22820")["status"], "committed")
+
+    def test_a_retry_after_a_failed_push_reuses_the_commit_and_completes(self):
+        self.approved()
+        good_url = sh(["remote", "get-url", "origin"], self.repo.repo)
+        self.break_remote()
+        first = self.ship()
+        sh(["remote", "set-url", "origin", good_url], self.repo.repo)
+        second = self.ship()
+        self.assertTrue(second["ok"], second)
+        self.assertEqual((second["commit_hash"], second["pushed"], second["pr_url"]), (first["commit_hash"], True, "https://github.com/o/r/pull/7"))
+        self.assertEqual(self.git("branch", "--list", "emergency/*").count("emergency/"), 1)  # still ONE branch and ONE commit
+        self.assertEqual([r["details"]["outcome"] for r in self.db.audits("cto_create_emergency_pr")], ["partial", "ok"])
+        self.assertTrue(self.db.audits("cto_create_emergency_pr")[1]["details"]["commit_reused"])
+
+    def test_a_failed_pr_after_a_good_push_keeps_the_branch_and_the_commit(self):
+        self.approved()
+        self.pr.side_effect = hg.GitError("GITHUB_PAT is not set on this server, so no pull request was opened")
+        result = self.ship()
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["pushed"], result["pr_url"]), (True, None))
+        self.assertIn("GITHUB_PAT is not set", result["pr_error"])
+        self.assertEqual(self.git("rev-parse", "emergency/fix-22820"), result["commit_hash"])
+        row = self.db.audits("cto_create_emergency_pr")[0]["details"]
+        self.assertEqual((row["outcome"], row["pushed"], row["pr_url"]), ("partial", True, None))
+        self.assertIn("GITHUB_PAT", row["pr_error"])
+        self.assertEqual(hio.read_status("22820")["status"], "committed")
+
+    def test_no_remote_at_all_still_commits_locally_and_says_so(self):
+        self.approved()
+        sh(["remote", "remove", "origin"], self.repo.repo)
+        result = self.ship()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["pushed"])
+        self.assertIn("no git remote", result["push_error"])
+        self.assertTrue(self.git("rev-parse", "emergency/fix-22820"))
+
+    def test_a_patch_that_no_longer_fits_the_code_is_refused_and_leaves_no_branch(self):
+        self.approved()
+        widget = self.repo.real(TARGET)
+        widget.write_bytes(widget.read_bytes().replace(b"helo", b"hola"))
+        self.git("commit", "-am", "someone fixed it differently")
+        result = self.ship()
+        self.assertEqual((result["ok"], result["error"]), (False, "git_failed"))
+        self.assertIn("no longer fits", result["message"])
+        self.assertEqual(self.git("branch", "--list", "emergency/*"), "")  # nothing left behind to block a retry
+        self.assertEqual(self.db.audits("cto_create_emergency_pr")[0]["details"]["outcome"], "error")
+
+    def test_the_second_call_for_the_same_incident_after_a_pr_does_not_open_a_second_one(self):
+        self.approved()
+        self.assertTrue(self.ship()["pr_url"])
+        again = self.ship()
+        self.assertFalse(again["ok"])
+        self.assertIn("pr_created", again["message"])
+        self.assertEqual(self.pr.call_count, 1)
+
+    def test_only_an_emergency_branch_can_be_pushed_and_never_forced(self):
+        for branch in ("main", "master", "emergency/fix-abc", "feature/x", "emergency/fix-1; rm", "--force"):
+            with self.subTest(branch=branch):
+                self.assertFalse(hg.push_branch(branch).ok)
+        source = Path(hg.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("--force", source.replace('"--force"]', "").replace("worktree\", \"remove\", \"--force\"", ""))  # only the worktree removal is forced, never a push
+        self.assertNotIn("push\", \"-f", source)
+        self.assertNotIn("merge\"", source)
+
+
+class RollbackHotfixTests(GitCase):
+    def deployed(self):
+        """An approved hotfix, its pull request opened, and a person merging it into main (that is the only thing that deploys)."""
+        self.approved()
+        self.assertTrue(self.ship()["ok"])
+        self.merge_fix()
+        self.git("push", "origin", "main")
+
+    def test_a_deployed_hotfix_is_reverted_on_a_new_branch_and_the_push_is_attempted(self):
+        self.deployed()
+        merged = self.git("rev-parse", "HEAD")
+        result = self.rollback()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((result["incident_id"], result["status"], result["branch"], result["pushed"]), ("22820", "rolled_back", "emergency/rollback-22820", True))
+        self.assertRegex(result["revert_commit_hash"], r"^[0-9a-f]{40}$")
+        self.assertEqual(self.git("rev-parse", "emergency/rollback-22820"), result["revert_commit_hash"])
+        self.assertIn('-    return "hello " + name', self.git("show", "emergency/rollback-22820", "--", TARGET))  # the fix is undone on the branch
+        self.assertIn("rollback-22820", sh(["ls-remote", "--heads", str(self.remote)], self.repo.tmp))  # the push happened
+        self.assertEqual(self.git("rev-parse", "HEAD"), merged)  # main itself was not touched: the revert is a proposal a person merges
+        self.assertEqual(hio.read_status("22820")["status"], "rolled_back")
+
+    def test_two_audit_rows_are_written_request_first_then_the_confirmation(self):
+        self.deployed()
+        result = self.rollback()
+        first, second = self.db.audits("cto_rollback_hotfix"), self.db.audits("cto_rollback_hotfix_confirmed")
+        self.assertEqual((len(first), len(second)), (1, 1))
+        self.assertLess(first[0]["id"], second[0]["id"])
+        self.assertEqual((first[0]["actorId"], first[0]["details"]["outcome"]), ("ai_cto", "requested"))
+        self.assertEqual((second[0]["details"]["outcome"], second[0]["details"]["revert_commit_hash"], second[0]["details"]["request_audit_id"], second[0]["details"]["intentional"]),
+                         ("confirmed", result["revert_commit_hash"], first[0]["id"], True))
+        self.assertEqual((result["audit_id"], result["confirmation_audit_id"]), (first[0]["id"], second[0]["id"]))
+
+    def test_a_hotfix_that_was_never_merged_is_not_deployed_and_is_refused(self):
+        self.approved()
+        self.assertTrue(self.ship()["ok"])  # a commit and a pull request exist, but nobody merged it
+        result = self.rollback()
+        self.assertEqual((result["ok"], result["status"]), (False, "refused"))
+        self.assertIn("not deployed", result["message"])
+        self.assertEqual(self.git("branch", "--list", "emergency/rollback-*"), "")
+        self.assertEqual(self.db.audits("cto_rollback_hotfix_confirmed"), [])
+        self.assertEqual(self.db.audits("cto_rollback_hotfix")[0]["details"]["outcome"], "refused")
+
+    def test_pending_rejected_missing_and_unknown_hotfixes_are_refused(self):
+        self.assertTrue(self.propose()["ok"])
+        self.assertIn("is pending_review", self.rollback()["message"])
+        run(coo.coo_approve_hotfix("22820", False, "no", now=HOTFIX_NOW))
+        self.assertFalse(self.rollback()["ok"])
+        self.assertIn("no hotfix for incident 99999", self.rollback("99999")["message"])
+        for bad in ("abc", "", None):
+            self.assertFalse(self.rollback(bad)["ok"], bad)
+        self.assertEqual(self.db.audits("cto_rollback_hotfix_confirmed"), [])
+        self.assertEqual(self.git("branch", "--list", "emergency/rollback-*"), "")
+
+    def test_a_commit_that_is_not_in_the_git_log_is_refused(self):
+        self.deployed()
+        hio.write_status("22820", {**hio.read_status("22820"), "commit_hash": "0" * 40})
+        result = self.rollback()
+        self.assertFalse(result["ok"])
+        self.assertIn("not in this repository's git log", result["message"])
+
+    def test_no_request_row_no_rollback(self):
+        self.deployed()
+        self.db.fail_insert = True
+        result = self.rollback()
+        self.assertEqual((result["ok"], result["error"]), (False, "audit_unavailable"))
+        self.assertEqual(self.git("branch", "--list", "emergency/rollback-*"), "")
+        self.assertEqual(hio.read_status("22820")["status"], "pr_created")
+
+    def test_no_confirmation_row_means_the_revert_is_discarded_and_nothing_is_pushed(self):
+        self.deployed()
+        real_audit, calls = et._audit, []
+
+        async def flaky(details, target_id, action=et.AUDIT_ACTION, target_type=et.AUDIT_TARGET, actor=et.AUDIT_ACTOR):
+            calls.append(action)
+            return None if action == "cto_rollback_hotfix_confirmed" else await real_audit(details, target_id, action, target_type, actor)
+
+        with mock.patch.object(et, "_audit", flaky):
+            result = self.rollback()
+        self.assertEqual((result["ok"], result["error"]), (False, "audit_unavailable"))
+        self.assertEqual(calls, ["cto_rollback_hotfix", "cto_rollback_hotfix_confirmed"])
+        self.assertEqual(self.git("branch", "--list", "emergency/rollback-*"), "")
+        self.assertNotIn("rollback", sh(["ls-remote", "--heads", str(self.remote)], self.repo.tmp))
+        self.assertEqual(hio.read_status("22820")["status"], "pr_created")
+
+    def test_a_failed_push_of_the_revert_is_reported_and_the_local_revert_is_kept(self):
+        self.deployed()
+        sh(["remote", "set-url", "origin", str(self.repo.tmp / "gone.git")], self.repo.repo)
+        result = self.rollback()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["pushed"])
+        self.assertTrue(result["push_error"])
+        self.assertEqual(self.git("rev-parse", "emergency/rollback-22820"), result["revert_commit_hash"])
+        self.assertEqual(len(self.db.audits("cto_rollback_hotfix_confirmed")), 1)
+
+    def test_a_conflicting_revert_is_refused_cleanly(self):
+        self.deployed()
+        widget = self.repo.real(TARGET)
+        widget.write_bytes(widget.read_bytes().replace(b"hello", b"howdy"))
+        self.git("commit", "-am", "later change on the same line")
+        self.git("push", "origin", "main")  # the revert is made from what is deployed (origin/main), so the later change has to be there
+        result = self.rollback()
+        self.assertEqual((result["ok"], result["error"]), (False, "git_failed"))
+        self.assertIn("revert failed", result["message"])
+        self.assertEqual(self.git("branch", "--list", "emergency/rollback-*"), "")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")  # the repository is clean
+        self.assertEqual(self.db.audits("cto_rollback_hotfix_confirmed"), [])
+
+    def test_a_second_rollback_for_the_same_incident_is_refused(self):
+        self.deployed()
+        self.assertTrue(self.rollback()["ok"])
+        again = self.rollback()
+        self.assertFalse(again["ok"])
+        self.assertIn("rolled_back", again["message"])
+
+
+class StepThreeInTheCtoLoopTests(GitCase):
+    """The CTO's tool loop with a scripted model: both new tools are offered, routed, limited, audited, and refused until the COO has approved."""
+
+    def call(self, name, tool_id="tu_g", **args):
+        return SimpleNamespace(content=[SimpleNamespace(type="tool_use", id=tool_id, name=name, input=args)], stop_reason="tool_use")
+
+    def ask(self, replies):
+        client = ScriptedClient([*replies, text_reply(answer({}))])
+        with mock.patch.object(cto_agent, "_client", client), contextlib.redirect_stdout(io.StringIO()):
+            run(cto_agent.get_cto_result("The COO answers look stuck: ship the fix", use_rag=False, audit=False))
+        return client
+
+    def results(self, client):
+        out = []
+        for call in client.calls[1:]:
+            last = call["messages"][-1]["content"]
+            if isinstance(last, list):
+                out += [(b["is_error"], json.loads(b["content"])) for b in last if isinstance(b, dict) and str(b.get("tool_use_id", "")).startswith("tu_g")]
+        return out
+
+    def test_the_tool_specs_are_documented_and_only_take_an_incident_id(self):
+        self.assertEqual([et.PR_SPEC["name"], et.ROLLBACK_SPEC["name"]], ["create_emergency_pr", "rollback_hotfix"])
+        for spec in (et.PR_SPEC, et.ROLLBACK_SPEC):
+            self.assertEqual(spec["input_schema"]["required"], ["incident_id"])
+            self.assertEqual(list(spec["input_schema"]["properties"]), ["incident_id"])
+        self.assertIn("HIGH RISK", et.ROLLBACK_SPEC["description"])
+
+    def test_the_cto_cannot_get_a_pr_for_an_unapproved_hotfix_through_the_loop(self):
+        self.assertTrue(self.propose()["ok"])
+        (is_error, result), = self.results(self.ask([self.call("create_emergency_pr", incident_id="22820")]))
+        self.assertTrue(is_error)
+        self.assertEqual(result["status"], "refused")
+        self.assertEqual(self.git("branch", "--list", "emergency/*"), "")
+        self.assertEqual(self.pr.call_count, 0)
+
+    def test_an_approved_hotfix_goes_through_the_loop_and_a_second_call_is_limited(self):
+        self.approved()
+        two = SimpleNamespace(content=[SimpleNamespace(type="tool_use", id=f"tu_g{n}", name="create_emergency_pr", input={"incident_id": "22820"}) for n in range(2)], stop_reason="tool_use")
+        results = [r for _, r in self.results(self.ask([two]))]
+        self.assertEqual([r.get("ok") for r in results], [True, False])
+        self.assertEqual(results[1]["error"], "limit_reached")
+        self.assertEqual([r["details"]["outcome"] for r in self.db.audits("cto_create_emergency_pr")], ["ok", "refused"])  # the limited call is audited too
+
+    def test_a_call_with_no_arguments_is_answered_not_crashed(self):
+        client = self.ask([self.call("create_emergency_pr"), self.call("rollback_hotfix", tool_id="tu_g2")])
+        self.assertTrue(all(is_error for is_error, _ in self.results(client)))
+
+    def test_routine_edits_do_not_get_the_new_tools_and_the_approval_is_never_an_orchestrated_side_effect(self):
+        from app.orchestration import chief_of_staff as cos
+
+        for name in ("create_emergency_pr", "rollback_hotfix"):
+            self.assertIn(name, cos._DISABLED_FOR_ROUTINE)
+        self.assertIn("coo_approve_hotfix", cos.WITHHELD_IN_ORCHESTRATED_RUNS)
+
 if __name__ == "__main__":
     unittest.main()

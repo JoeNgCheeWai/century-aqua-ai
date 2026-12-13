@@ -16,6 +16,7 @@ a test that needs a real .env or a real database cannot pass in it: it fails or 
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -113,14 +114,78 @@ def list_tests() -> tuple[list[str], dict[str, str]]:
     return names, texts
 
 
-def write_text(path: Path, text: str) -> None:
-    """Write ``text`` to ``path`` (inside fixes_dir only: anything else raises) via a temporary file and an atomic replace. An existing file is kept as ``<name>.rev<N>`` first."""
+def status_path(incident: str) -> Path:
+    return fixes_dir() / f"{incident}_status.json"
+
+
+def read_status(incident: str) -> dict[str, Any] | None:
+    """The hotfix's status record (``<id>_status.json``), or None when there is none or it is unreadable. A proposal from before Step 3 has no record: the caller treats it as pending_review."""
+    try:
+        data = json.loads(status_path(incident).read_bytes().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_status(incident: str, record: Mapping[str, Any]) -> None:
+    """Replace the status record (atomically, inside fixes_dir only). No ``.rev`` copy: the record carries its own history."""
+    write_text(status_path(incident), json.dumps(record, indent=2, sort_keys=True, default=str) + "\n", keep_previous=False)
+
+
+def patch_sha(incident: str) -> str | None:
+    """The short hash (hotfix_support.sha16) of the stored patch file, or None when there is none. It is what propose_hotfix recorded, so a patch edited afterwards is detected."""
+    try:
+        return hs.sha16(patch_path(incident).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def hotfix_state(incident: str) -> dict[str, Any] | None:
+    """
+    The hotfix for ``incident`` as one dict {status, history, ...}, or None when there is no patch and report for it. A proposal made before Step 3 has no status record: it is pending_review.
+    ``patch_changed`` is True when the patch file no longer matches the hash recorded at proposal time (it must not be approved or committed then).
+    """
+    if not (patch_path(incident).is_file() and report_path(incident).is_file()):
+        return None
+    record = read_status(incident) or {"incident_id": incident, "status": "pending_review", "history": [], "legacy": True}
+    recorded = record.get("diff_sha")
+    return {**record, "patch_changed": bool(recorded) and recorded != patch_sha(incident)}
+
+
+def advance_status(incident: str, status: str, by: str, at: str, **fields: Any) -> dict[str, Any]:
+    """
+    Move the hotfix to ``status`` (a history entry is appended, ``fields`` are merged into the record) and return the record as it was BEFORE, so the caller can ``write_status`` it back when
+    the audit row cannot be written (no audit, no change). Raises HotfixError when there is no hotfix. A proposal from before Step 3 gets a proper record here (its diff hash is taken from the file).
+    """
+    state = hotfix_state(incident)
+    if state is None:
+        raise hs.HotfixError(f"there is no hotfix for incident {incident}")
+    before = {k: v for k, v in state.items() if k not in ("patch_changed", "legacy")}
+    before.setdefault("diff_sha", patch_sha(incident))
+    write_status(incident, {**before, **fields, "status": status, "history": [*before.get("history", []), {"status": status, "by": by, "at": at}]})
+    return before
+
+
+def note_sandbox(incident: str, result: Mapping[str, Any]) -> None:
+    """Record the LAST sandbox run on the hotfix (scope, verdict, the hash of the patch that was tested) without changing its status. The COO's approval reads it. Never raises."""
+    try:
+        state = hotfix_state(incident)
+        if state is not None:
+            record = {k: v for k, v in state.items() if k not in ("patch_changed", "legacy")}
+            record.setdefault("diff_sha", patch_sha(incident))
+            write_status(incident, {**record, "sandbox": dict(result)})
+    except (OSError, hs.HotfixError):
+        return
+
+
+def write_text(path: Path, text: str, keep_previous: bool = True) -> None:
+    """Write ``text`` to ``path`` (inside fixes_dir only: anything else raises) via a temporary file and an atomic replace. An existing file is kept as ``<name>.rev<N>`` first (unless ``keep_previous`` is False)."""
     folder = fixes_dir().resolve()
     target = path.resolve()
     if target.parent != folder:
         raise hs.HotfixError("refusing to write outside the emergency_fixes directory")
     folder.mkdir(parents=True, exist_ok=True)
-    if target.exists():
+    if target.exists() and keep_previous:
         number = 1
         while target.with_name(f"{target.name}.rev{number}").exists():
             number += 1

@@ -308,7 +308,7 @@ class ProposeHotfixTests(HotfixTestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual((result["incident_id"], result["status"], result["affected_files"]), ("22820", "pending_review", [TARGET]))
         self.assertEqual((result["patch_path"], result["report_path"]), ("backend/emergency_fixes/22820_patch.diff", "backend/emergency_fixes/22820_report.md"))
-        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md"])  # no stray .tmp file
+        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md", "22820_status.json"])  # no stray .tmp file
         patch = (self.repo.fixes / "22820_patch.diff").read_text(encoding="utf-8")
         self.assertIn('-    return "helo " + name', patch)
         self.assertIn('+    return "hello " + name', patch)
@@ -422,7 +422,7 @@ class ProposeHotfixSecretAndFailureTests(HotfixTestCase):
     def test_a_second_proposal_for_the_same_incident_keeps_the_first_as_a_revision(self):
         self.assertTrue(self.propose()["ok"])
         self.assertTrue(self.propose(patch_content=GOOD_PATCH.replace("hello", "hullo"))["ok"])
-        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_patch.diff.rev1", "22820_report.md", "22820_report.md.rev1"])
+        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_patch.diff.rev1", "22820_report.md", "22820_report.md.rev1", "22820_status.json"])
         self.assertIn("hullo", (self.repo.fixes / "22820_patch.diff").read_text(encoding="utf-8"))
         self.assertIn("hello", (self.repo.fixes / "22820_patch.diff.rev1").read_text(encoding="utf-8"))
 
@@ -473,7 +473,7 @@ class RunSandboxTestsTests(HotfixTestCase):
     def test_the_sandbox_copy_is_deleted_afterwards_and_the_results_file_is_kept(self):
         self.proposed()
         result = self.sandbox()
-        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md", "22820_test_results.txt"])
+        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md", "22820_status.json", "22820_test_results.txt"])
         self.assertEqual(result["results_path"], "backend/emergency_fixes/22820_test_results.txt")
         self.assertIn("verdict: PASSED", (self.repo.fixes / "22820_test_results.txt").read_text(encoding="utf-8"))
 
@@ -543,7 +543,7 @@ class SandboxEdgeTests(HotfixTestCase):
         self.assertFalse(result["passed_all"])
         self.assertIn("TIMED OUT", result["verdict"])
         self.assertEqual(self.db.audits("cto_run_sandbox_tests")[0]["details"]["timed_out"], True)
-        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md", "22820_test_results.txt"])  # the copy is gone even after a kill
+        self.assertEqual(self.repo.fixes_listing(), ["22820_patch.diff", "22820_report.md", "22820_status.json", "22820_test_results.txt"])  # the copy is gone even after a kill
 
     def test_a_crashing_test_process_is_reported_as_no_result_not_a_pass(self):
         self.proposed()
@@ -820,7 +820,7 @@ class InTheCtoLoopTests(HotfixTestCase):
 
     def test_the_cto_has_no_tool_that_deploys_commits_or_pushes_and_the_code_cannot_reach_the_network_or_git(self):
         names = {t["name"] for t in (cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC,
-                                     et.SPEC, et.HOTFIX_SPEC, et.SANDBOX_SPEC, *cto_agent.memory_tools.SPECS)}
+                                     et.SPEC, et.HOTFIX_SPEC, et.SANDBOX_SPEC, cto_agent.cto_emergency_tools.PR_SPEC, cto_agent.cto_emergency_tools.ROLLBACK_SPEC, *cto_agent.memory_tools.SPECS)}
         forbidden = {"deploy", "push", "commit", "merge", "apply", "release"}
         self.assertFalse({n for n in names if forbidden & set(n.split("_"))})  # whole words: "emergency" contains "merge" but is not one
         for module in (et, hio, hs):

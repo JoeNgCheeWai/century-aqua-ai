@@ -23,10 +23,26 @@ This directory is for **CTO-generated emergency hotfixes only**. Nothing else be
 - Never the guardrails or core infrastructure: governance (audit, kill switch, immune system), the Chief of Staff, the memory controllers, the agent registries, `main.py`, the authorization and security files, the emergency tools themselves, tests, CI, deployment files and anything that holds a secret.
 - No secret may appear anywhere in a patch or a description. A patch that contains one is refused and the refusal is audited (without the secret).
 
+## The approval gate and the git workflow (Step 3)
+
+Each hotfix also has `N_status.json` (its status and history). The flow, every step audited in `AdminAuditLog`:
+
+| Step | Tool (who) | Audit action | Result |
+|---|---|---|---|
+| propose | `propose_hotfix` (CTO) | `cto_propose_hotfix` | `pending_review` |
+| test | `run_sandbox_tests` (CTO) | `cto_run_sandbox_tests` | the verdict is stored on the status |
+| decide | `coo_approve_hotfix` (COO only) | `coo_approve_hotfix` / `coo_reject_hotfix` | `approved` / `rejected` |
+| branch and PR | `create_emergency_pr` (CTO) | `cto_create_emergency_pr` | branch `emergency/fix-N`, a commit, a push, a pull request; status `committed`, then `pr_created` |
+| undo | `rollback_hotfix` (CTO) | `cto_rollback_hotfix` then `cto_rollback_hotfix_confirmed` | branch `emergency/rollback-N`; status `rolled_back` |
+
+- An approval needs the sandbox to have passed on the exact patch (its hash is recorded). Only the COO can approve; the CTO cannot approve its own hotfix.
+- `create_emergency_pr` is refused unless the status is `approved`. It works in a throw-away git worktree, so the checkout the server runs from and its uncommitted files are never touched. If the push or the pull request fails, the local commit is kept and the error is recorded; call it again to retry.
+- Nothing here merges or deploys. A hotfix is *deployed* only when a person merges the pull request. `rollback_hotfix` is refused for a hotfix that is not merged, and its revert is a proposal on its own branch that a person merges too.
+
 ## Rolling back
 
-Nothing is deployed from here, so the first rollback is to delete the files. If a patch was applied later: `git apply -R backend/emergency_fixes/N_patch.diff` from the repository root, or `git revert` the commit that applied it.
+Before a merge nothing is deployed: close the pull request and delete the branch. After a merge, call `rollback_hotfix` (or `git revert` the commit by hand). A patch that was only ever proposed can be undone by deleting its files.
 
 ## Git
 
-The contents of this directory are ignored by git for now (see `.gitignore`); this README is the one tracked file. The git workflow for approved hotfixes is a later step.
+The contents of this directory are ignored by git (see `.gitignore`); this README is the one tracked file. The branches the tools create are the only git objects they add; they never write to `main`.

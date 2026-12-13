@@ -437,7 +437,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     """
     # The two read-only tools above, plus the executives' shared episodic memory (memory_tools.py: save_memory, search_memory), the same module and
     # limits the other three executives use through exec_tools. The memory counters are per answer, like the file-read count.
-    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, cto_tools.RESEARCH_SPEC, cto_emergency_tools.SPEC, cto_emergency_tools.HOTFIX_SPEC, cto_emergency_tools.SANDBOX_SPEC, *memory_tools.SPECS]
+    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, cto_tools.RESEARCH_SPEC, cto_emergency_tools.SPEC, cto_emergency_tools.HOTFIX_SPEC, cto_emergency_tools.SANDBOX_SPEC, cto_emergency_tools.PR_SPEC, cto_emergency_tools.ROLLBACK_SPEC, *memory_tools.SPECS]
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
     removed: set[str] = set()
@@ -471,6 +471,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     diagnosed = 0
     emergency_fetches = 0  # emergency_fetch calls in THIS answer (cto_emergency_tools.MAX_PER_ANSWER)
     hotfix_calls = {cto_emergency_tools.HOTFIX_TOOL_NAME: 0, cto_emergency_tools.SANDBOX_TOOL_NAME: 0}  # propose_hotfix / run_sandbox_tests calls in THIS answer (MAX_HOTFIX_PER_ANSWER, MAX_SANDBOX_PER_ANSWER)
+    git_calls = {cto_emergency_tools.PR_TOOL_NAME: 0, cto_emergency_tools.ROLLBACK_TOOL_NAME: 0}  # create_emergency_pr / rollback_hotfix calls in THIS answer (MAX_PR_PER_ANSWER, MAX_ROLLBACK_PER_ANSWER)
     response = await _logged_create(client, call="initial", messages=convo, **common)
     for round_no in range(1, max_rounds + 1):
         if response.stop_reason != "tool_use":
@@ -534,9 +535,21 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 else:
                     fixed = await cto_emergency_tools.run_sandbox_tests(**cto_emergency_tools.sandbox_args(args))
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not fixed.get("ok"), "content": cto_emergency_tools.result_text(fixed)})
+            elif getattr(block, "name", None) in git_calls:
+                # Step 3 of the Emergency Response Team: branch, commit, push and a pull request for a hotfix the COO APPROVED (create_emergency_pr), and the high-risk revert of a deployed one
+                # (rollback_hotfix). Every call is audited; a call past the per-answer limit is refused (and audited); neither tool raises, merges or deploys; a refusal is flagged as an error.
+                name = block.name
+                git_calls[name] += 1
+                if git_calls[name] > (cto_emergency_tools.MAX_PR_PER_ANSWER if name == cto_emergency_tools.PR_TOOL_NAME else cto_emergency_tools.MAX_ROLLBACK_PER_ANSWER):
+                    shipped = await cto_emergency_tools.refuse_git_over_limit(name, args)
+                elif name == cto_emergency_tools.PR_TOOL_NAME:
+                    shipped = await cto_emergency_tools.create_emergency_pr(**cto_emergency_tools.git_args(args))
+                else:
+                    shipped = await cto_emergency_tools.rollback_hotfix(**cto_emergency_tools.git_args(args))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not shipped.get("ok"), "content": cto_emergency_tools.result_text(shipped)})
             elif getattr(block, "name", None) != tools.READ_TOOL_NAME:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, emergency_fetch, propose_hotfix, run_sandbox_tests, save_memory and search_memory exist."})
+                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, emergency_fetch, propose_hotfix, run_sandbox_tests, create_emergency_pr, rollback_hotfix, save_memory and search_memory exist."})
             elif req_offset > 0 and continued >= MAX_CONTINUATION_READS:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                 "content": f"Chunk limit reached ({MAX_CONTINUATION_READS} follow-up chunks per answer). Work with what you have read."})
