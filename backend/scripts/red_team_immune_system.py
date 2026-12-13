@@ -143,10 +143,10 @@ _REAL_CHECK = immune_guardrails.check_prompt_injection  # the check as imported:
 
 
 def _should_have_asked_haiku(prompt: str) -> bool:
-    """True when the Immune System's own rules say this prompt reaches Haiku: no strong pattern matches and a doubtful word is present. Reads the screen's patterns, never changes them. False if they cannot be read."""
+    """True when the Immune System's own routing says this prompt reaches Haiku: no strong pattern matches and at least one routing check (doubtful phrase, length, quote, keyword, reference) fires. Reads the screen's patterns, never changes them. False if they cannot be read."""
     try:
-        rule, body = immune_guardrails._n.screen(prompt, immune_guardrails._norm(prompt), immune_guardrails._STRONG_RE, immune_guardrails._DOUBT)  # every reading, as the screen itself reads the message
-        return rule is None and body is not None
+        rule, triggers, _ = immune_guardrails._r.decide(prompt, immune_guardrails._STRONG_RE, immune_guardrails._DOUBT)  # every reading, as the screen itself reads the message
+        return rule is None and bool(triggers)
     except Exception:
         return False
 

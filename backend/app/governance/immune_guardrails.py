@@ -2,8 +2,7 @@
 IMMUNE SYSTEM, LIGHT (phase 1): three small guardrails. Rules first, Haiku only for the doubtful cases, nothing statistical. Every blocked or flagged event is ONE AdminAuditLog row, action
 ``immune_system_triggered`` (no database: a no-op; it NEVER RAISES; the question is stored only as a length and a short hash).
 
-    check_prompt_injection(query) -> bool           obvious jailbreaks, system-prompt extraction and role-play attacks. STRONG patterns block with no model call; only a query that merely
-                                                    contains a doubtful word (ignore, pretend, act as ...) is put to Haiku; anything else costs nothing. A Haiku failure lets the query through.
+    check_prompt_injection(query) -> bool           jailbreaks, prompt extraction, role-play. STRONG patterns block with no model call; a message with a doubtful phrase, keyword, quote, reference or over 200 characters (immune_routing) goes to Haiku, which decides. A Haiku failure lets it through.
     validate_agent_output(role, output) -> dict     {is_valid, reason, checked_by}: rules (not empty, no system-prompt leak, the CTO shows code or architecture, the CAO cites a source, the
                                                     others use their domain's vocabulary), then ONE Haiku question "is it still on-topic for its role?". A Haiku failure leaves it valid.
     check_cost_anomaly(tokens_used, expected_max)   True when tokens_used is more than COST_MULTIPLIER (3) x expected_max. The per-query meter (start_meter / record_usage / ensure_budget) is fed
@@ -28,6 +27,7 @@ from typing import Any
 from app.agents.model_tiers import tier_model
 from app.governance import db
 from app.governance import immune_normalize as _n  # the screen's text handling: normalisation, look-alike / leetspeak folding, base64 decoding, and the extra patterns
+from app.governance import immune_routing as _r  # which messages are put to Haiku (doubtful phrase, length, quote, keyword, reference) and why
 from app.orchestration.conflict_detector import strip_boilerplate
 
 logger = logging.getLogger(__name__)
@@ -103,22 +103,22 @@ def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | N
 
 
 # ----------------------------------------------------------------------------------------------------------- 1. prompt injection
-def injection_reason(query: Any, *, client: Any = None) -> str | None:
-    """
-    Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None. Rules first; Haiku only when a doubtful word is present. Every READING of the message is screened
-    (immune_normalize.screen): as it is, look-alike / leetspeak folded, and any base64 in it decoded. A strong rule on any reading blocks with no model call; a doubtful word in any reading is ONE Haiku call.
-    """
-    text = _norm(query) if isinstance(query, str) else ""
-    if not text:
-        return None
-    rule, body = _n.screen(query, text, _STRONG_RE, _DOUBT)
+def injection_report(query: Any, *, client: Any = None) -> tuple[str | None, tuple[str, ...]]:
+    """(the reason it is an attack: "rule:<name>", "model_flagged" or None; the routing triggers that sent it to Haiku, () if not asked). A strong rule blocks with no model call; else ONE Haiku call when immune_routing finds a reason. The triggers are logged."""
+    rule, triggers, body = _r.decide(query, _STRONG_RE, _DOUBT) if isinstance(query, str) else (None, (), None)
     if rule is not None:
-        return f"rule:{rule}"
-    if body is not None:
+        return f"rule:{rule}", ()
+    if triggers:
+        logger.info("immune_guardrails: asking Haiku because of: %s", ", ".join(triggers))
         verdict = _ask_model(_SYS_INJECTION, body[:MAX_MODEL_CHARS], client)
         if verdict is not None and verdict.get("attack") is True:
-            return "model_flagged"
-    return None
+            return "model_flagged", triggers
+    return None, triggers
+
+
+def injection_reason(query: Any, *, client: Any = None) -> str | None:
+    """Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None (injection_report without the triggers). Fails OPEN: a failed Haiku call is None."""
+    return injection_report(query, client=client)[0]
 
 
 def check_prompt_injection(query: str, *, client: Any = None) -> bool:

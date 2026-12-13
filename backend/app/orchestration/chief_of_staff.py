@@ -707,10 +707,10 @@ def _immune_screen(query: Any, tier: str) -> dict[str, Any] | None:
     try:
         if not immune_guardrails.enabled():
             return None
-        why = immune_guardrails.injection_reason(query)
+        why, routing = immune_guardrails.injection_report(query)  # routing: which checks sent it to Haiku (() for a rule block); kept in the audit row
         if why is None:
             return None
-        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier))
+        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier, routing=list(routing)))
         logger.warning("chief_of_staff: a request was blocked by the immune system (%s)", why)
         return {"execution_mode": "single", "decomposition": None, "parallel_execution": None, "synthesis": None, "final_response": IMMUNE_BLOCK_MESSAGE, "status": "refused", "query_type": None,
                 "classification_source": "immune_system", "user_tier": tier, "selected_agents": [], "constraints": generate_execution_constraints("factual", []), "confidence_score": None,

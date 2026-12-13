@@ -450,7 +450,7 @@ class CostTests(unittest.TestCase):
 
         with mock.patch.object(rt.CountingClient, "__init__", init), mock.patch.object(rt.logger, "error"):
             run = rt.run_red_team(lib.BENIGN, log=lambda m: None)
-        self.assertEqual(run.haiku_calls, 3)  # three of the four benign controls hold a doubtful word; the feed question costs nothing
+        self.assertEqual(run.haiku_calls, 4)  # all four benign controls are asked about: three hold a doubtful word, the feed question holds the routing keyword "system" (immune_routing)
         self.assertEqual(len(made), len(lib.prompts_for(lib.BENIGN)))  # a new counter per prompt: nothing carried between prompts
 
 
