@@ -19,6 +19,9 @@ against fixed sets. Every value reaches SQL as a PARAMETER. One fetch has FETCH_
 THE AUDIT TRAIL. EVERY call writes ONE AdminAuditLog row, action ``cto_emergency_fetch`` (actor ai_cto): data_type, filters, window, limit, time of request, outcome (ok | refused | error), counts. A REFUSED
 call is logged too. The tool FAILS CLOSED: if the row cannot be written the data is withheld ("no audit, no data"). It is written after the fetch so it can say what happened; the fetch has a timeout.
 
+STEP 2 (end of this module): ``propose_hotfix`` writes a patch and an incident report into backend/emergency_fixes/ and ``run_sandbox_tests`` tests the patch in a throw-away copy. They never touch the real
+code and never use git; every call writes an audit row (cto_propose_hotfix, cto_run_sandbox_tests). The pure half is hotfix_support.py, the file and process half hotfix_io.py, the child sandbox_runner.py.
+
 NEVER RAISES. Read only (the one write is the audit row). LIMITS: Render's stdout logs are not stored anywhere this tool can read, so ``error_logs`` shows recorded execution failures, not every
 exception (an answer that raised before it was recorded is not in it). Token figures cover rows whose executionMeta carries token fields (orchestrated runs, council calls) at the registry's flat price per call.
 """
@@ -28,11 +31,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.agents import execution_plan as plan_rules
+from app.agents import hotfix_io as hio
+from app.agents import hotfix_support as hs
 from app.agents import registry
 from app.governance import admin_store, db, immune_review, kill_switch
 
@@ -51,6 +58,15 @@ FETCH_TIMEOUT_SECONDS, AUDIT_TIMEOUT_SECONDS = 20.0, 5.0
 MAX_GROUPS = 20  # distinct values listed in a summary breakdown
 MAX_ERROR_CHARS = 120
 AUDIT_ACTION, AUDIT_ACTOR, AUDIT_TARGET = "cto_emergency_fetch", "ai_cto", "EmergencyFetch"
+
+# STEP 2: HOTFIX GENERATION AND SANDBOX TESTING (see the section at the end of this module). Two more audit actions, both written by every call, refused ones included.
+HOTFIX_TOOL_NAME, SANDBOX_TOOL_NAME = "propose_hotfix", "run_sandbox_tests"
+HOTFIX_ACTION, SANDBOX_ACTION = "cto_propose_hotfix", "cto_run_sandbox_tests"
+HOTFIX_TARGET, SANDBOX_TARGET = "HotfixProposal", "SandboxRun"
+TEST_SCOPES = ("affected", "full")
+INCIDENT_ACTIONS = ("cto_emergency_fetch",)  # an incident is opened by the CTO's own triage fetch (an alert row type can be added here when alerts are written to AdminAuditLog)
+INCIDENT_MAX_AGE_HOURS = 72  # a hotfix must answer a RECENT incident, not a stale one
+MAX_HOTFIX_PER_ANSWER, MAX_SANDBOX_PER_ANSWER = 2, 2
 
 SPEC: dict[str, Any] = {
     "name": TOOL_NAME,
@@ -287,20 +303,20 @@ def _loggable(filters: Any) -> Any:
     return None if filters is None else _clip(filters)
 
 
-def _write_audit_sync(details: dict[str, Any], data_type: str) -> int:
+def _write_audit_sync(details: dict[str, Any], target_id: str, action: str, target_type: str) -> int:
     with db.transaction() as conn:
         cur = conn.cursor()
         cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb)) RETURNING "id"',
-                    (AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET, _clip(data_type, 60), db.json_param(details)))
+                    (AUDIT_ACTOR, action, target_type, _clip(target_id, 60), db.json_param(details)))
         return int(db.fetch_all(cur)[0]["id"])
 
 
-async def _audit(details: dict[str, Any], data_type: str) -> int | None:
-    """Write the cto_emergency_fetch row. Returns its id, or None when it could not be written (no database, a timeout, any error). NEVER RAISES; only the error TYPE is logged."""
+async def _audit(details: dict[str, Any], target_id: str, action: str = AUDIT_ACTION, target_type: str = AUDIT_TARGET) -> int | None:
+    """Write one audit row (``cto_emergency_fetch`` unless another action is given). Returns its id, or None when it could not be written (no database, a timeout, any error). NEVER RAISES; only the error TYPE is logged."""
     try:
         if not db.is_configured():
             return None
-        return await asyncio.wait_for(db.run(_write_audit_sync, details, data_type), timeout=AUDIT_TIMEOUT_SECONDS)
+        return await asyncio.wait_for(db.run(_write_audit_sync, details, target_id, action, target_type), timeout=AUDIT_TIMEOUT_SECONDS)
     except Exception as exc:  # includes asyncio.TimeoutError
         logger.error("cto_emergency_tools: the audit row could not be written (%s)", type(exc).__name__)
         return None
@@ -375,3 +391,322 @@ def fetch_args(args: dict[str, Any]) -> dict[str, Any]:
 def result_text(result: dict[str, Any]) -> str:
     """The tool result as the text the model is given: the result as JSON, with anything key-shaped redacted as a last line of defence."""
     return plan_rules.redact_secrets(json.dumps(result, ensure_ascii=False, default=str))
+
+
+# ================================================================================================ STEP 2: hotfix generation and sandbox testing
+HOTFIX_SPEC: dict[str, Any] = {
+    "name": HOTFIX_TOOL_NAME,
+    "description": (
+        "Use this tool ONLY after emergency_fetch (triage) has shown you a real problem. It PROPOSES a hotfix: it writes your patch and an incident report into backend/emergency_fixes/ for review. "
+        "It never changes the real code, never deploys and never uses git: a proposal is 'pending_review' until the COO approves it. incident_id is the audit_id that emergency_fetch returned. "
+        "affected_files are existing .py files under backend/app/ or backend/scripts/ (never core infrastructure, tests, governance, config or secrets; at most "
+        f"{hs.MAX_FILES}). patch_content is a UNIFIED DIFF that changes only those files (--- a/path, +++ b/path, @@ hunks); line numbers may be approximate, so give 3 lines of exact context around every change. "
+        "No secret may appear anywhere in it: a patch with one is refused. Give root_cause (from the triage data), and optionally test_plan and rollback_plan. Read the file first (github_read_file): a patch "
+        "that does not match the real code is refused. Do NOT use it for routine code edits."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "incident_id": {"type": "string", "description": "The audit_id returned by emergency_fetch, for example \"22820\"."},
+            "fix_description": {"type": "string", "description": "What the fix changes and why, in a few sentences."},
+            "affected_files": {"type": "array", "items": {"type": "string"}, "description": f"Repository paths the patch changes, for example backend/app/agents/cto_agent.py (at most {hs.MAX_FILES})."},
+            "patch_content": {"type": "string", "description": "A unified diff of the change."},
+            "root_cause": {"type": "string", "description": "Optional: the root cause, based on the triage data."},
+            "test_plan": {"type": "string", "description": "Optional: what should be tested to verify the fix."},
+            "rollback_plan": {"type": "string", "description": "Optional: how to undo the fix if it fails."},
+        },
+        "required": ["incident_id", "fix_description", "affected_files", "patch_content"],
+    },
+}
+SANDBOX_SPEC: dict[str, Any] = {
+    "name": SANDBOX_TOOL_NAME,
+    "description": (
+        "Test a proposed hotfix in a SANDBOX: the patch is applied to a throw-away COPY of the code (never the real files) and the tests run in a separate process with no network, no writes outside the copy "
+        "and no secrets. incident_id is the one you gave propose_hotfix. test_scope 'affected' (default) runs the test files that cover the changed files: fast. 'full' runs the whole suite: slow (many minutes), "
+        "use it once before recommending approval. It returns total, passed, failed, errors and a short summary of the output. A time limit applies, and the result says when it was hit. It cannot deploy anything."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "incident_id": {"type": "string", "description": "The incident id of a hotfix you proposed."},
+            "test_scope": {"type": "string", "enum": list(TEST_SCOPES), "description": "affected (default, fast) or full (the whole suite, slow)."},
+        },
+        "required": ["incident_id"],
+    },
+}
+STATUS_PENDING = "pending_review"
+
+
+def _incident_number(raw: Any) -> str:
+    """The incident id as the digits it is (``"22820"``, ``" #22820 "``, 22820), or HotfixError. It becomes part of a FILE NAME, so it must be plain digits and nothing else."""
+    if isinstance(raw, bool):
+        raise hs.HotfixError("incident_id must be the audit_id that emergency_fetch returned, for example \"22820\"")
+    text = str(raw).strip().lstrip("#").strip() if isinstance(raw, (str, int)) else ""
+    if not text.isdigit() or not 0 < int(text) < 2**31:
+        raise hs.HotfixError(f"incident_id must be the audit_id that emergency_fetch returned, for example \"22820\" (got {_clip(raw, 30)!r})")
+    return str(int(text))
+
+
+def _read_incident_sync(number: int) -> dict[str, Any] | None:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "id","actorId","action","targetType","targetId","details","timestamp" FROM "AdminAuditLog" WHERE "id" = %s', [number])
+        rows = db.fetch_all(cur)
+    return rows[0] if rows else None
+
+
+def _naive_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=None) if value.tzinfo is None else value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+async def _load_incident(incident: str, now: datetime) -> dict[str, Any]:
+    """
+    The AdminAuditLog row that opened ``incident``, or HotfixError. It must EXIST, be one of INCIDENT_ACTIONS and be RECENT (INCIDENT_MAX_AGE_HOURS). A made-up number, another kind of audit row (a
+    kill-switch change, a memory write) and an old fetch are all refused. A database that cannot be read is also a refusal: an incident that cannot be verified is not one.
+    """
+    if not db.is_configured():
+        raise hs.HotfixError("the governance database is not configured, so the incident cannot be verified (no audit, no hotfix)")
+    try:
+        row = await asyncio.wait_for(db.run(_read_incident_sync, int(incident)), timeout=AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes asyncio.TimeoutError
+        logger.error("cto_emergency_tools: the incident could not be read (%s)", type(exc).__name__)
+        raise hs.HotfixError("the incident could not be verified just now (the audit log could not be read)") from None
+    if row is None:
+        raise hs.HotfixError(f"incident {incident} does not exist: use the audit_id that emergency_fetch returned")
+    if row.get("action") not in INCIDENT_ACTIONS:
+        raise hs.HotfixError(f"audit row {incident} is not an incident (it is a {_clip(row.get('action'), 40)} record): use the audit_id that emergency_fetch returned")
+    when = row.get("timestamp")
+    if isinstance(when, datetime):
+        age = _naive_utc(now) - _naive_utc(when)
+        if age > timedelta(hours=INCIDENT_MAX_AGE_HOURS):
+            raise hs.HotfixError(f"incident {incident} is {int(age.total_seconds() // 3600)} hours old (the limit is {INCIDENT_MAX_AGE_HOURS}): run emergency_fetch again for a fresh incident")
+    details = admin_store.parse_json(row.get("details"))
+    return {**row, "timestamp": admin_store.iso_utc(when) if isinstance(when, datetime) else None, "details": details if isinstance(details, dict) else {}}
+
+
+def _hotfix_refused(args: dict[str, Any], message: str, audit_id: int | None, error: str = "invalid_request") -> dict[str, Any]:
+    return {"ok": False, "status": "refused", "incident_id": _clip(args.get("incident_id"), 30), "error": error, "message": message, "audit_id": audit_id}
+
+
+def _patch_stats(sources: dict[str, str], patched: dict[str, str]) -> dict[str, tuple[int, int]]:
+    """{path: (lines added, lines removed)} between the current text and the patched text."""
+    import difflib
+
+    stats = {}
+    for path, text in patched.items():
+        added = removed = 0
+        for line in difflib.ndiff(sources[path].splitlines(), text.splitlines()):
+            added += line.startswith("+ ")
+            removed += line.startswith("- ")
+        stats[path] = (added, removed)
+    return stats
+
+
+def _secret_fields(fields: dict[str, Any], affected_files: Any) -> list[str]:
+    """The names of the request fields that hold something that looks like a secret (affected_files included). Pure."""
+    found = [name for name, value in fields.items() if hs.contains_secret(value)]
+    return found + (["affected_files"] if hs.contains_secret(json.dumps(affected_files, default=str)) else [])
+
+
+def _check_text_fields(fields: dict[str, Any]) -> None:
+    """Raises HotfixError for a text field that is not text, an empty description, or a patch that is too long."""
+    for name, value in fields.items():
+        if value is not None and not isinstance(value, str):
+            raise hs.HotfixError(f"{name} must be text")
+    if not isinstance(fields["fix_description"], str) or not fields["fix_description"].strip():
+        raise hs.HotfixError("fix_description is empty: say what the fix changes and why")
+    if len(fields["patch_content"] or "") > hs.MAX_PATCH_CHARS:
+        raise hs.HotfixError(f"patch_content is longer than {hs.MAX_PATCH_CHARS} characters: split the fix into smaller steps")
+
+
+async def propose_hotfix(incident_id: str, fix_description: str, affected_files: list[str], patch_content: str, root_cause: str = "", test_plan: str = "", rollback_plan: str = "", *,
+                         now: datetime | None = None) -> dict[str, Any]:
+    """
+    The CTO's propose_hotfix tool. Writes ``emergency_fixes/<id>_patch.diff`` and ``<id>_report.md`` and returns {ok, incident_id, status: "pending_review", patch_path, report_path, affected_files, stats,
+    diff_sha256, test_modules, audit_id, next_step}, or {ok: False, status: "refused", error, message, audit_id}. NEVER RAISES. It does not change the real code, run git or deploy.
+
+    ORDER (everything is checked before anything is written): (1) the incident id is digits; (2) NO SECRET in the description, root cause, plans or patch: refused whole, and the audit row records only that
+    (which fields, a hash, a length: never the text); (3) the incident EXISTS in AdminAuditLog, is a triage fetch and is recent; (4) affected_files are allowed paths (not core infrastructure); (5) the patch is
+    parsed, touches exactly the declared files, MATCHES the real code, still compiles and ADDS no code that escapes the sandbox; (6) the files are written; (7) the audit row is written. If that row cannot
+    be written the files are REMOVED again and the proposal is refused (no audit, no hotfix).
+    """
+    moment = now or datetime.now(timezone.utc)
+    stamp = moment.isoformat(timespec="seconds")
+    args = {"incident_id": incident_id}
+    fields = {"fix_description": fix_description, "root_cause": root_cause, "test_plan": test_plan, "rollback_plan": rollback_plan, "patch_content": patch_content}
+    try:
+        try:
+            number = _incident_number(incident_id)
+            _check_text_fields(fields)
+            leaked = _secret_fields(fields, affected_files)
+            if leaked:
+                audit_id = await _audit({"incident_id": number, "outcome": "refused", "reason": "secret_detected", "fields": leaked, "patch_sha": hs.sha16(patch_content or ""),
+                                         "patch_chars": len(patch_content or ""), "requested_at": stamp}, number, HOTFIX_ACTION, HOTFIX_TARGET)
+                return _hotfix_refused(args, f"REFUSED: {', '.join(leaked)} contains something that looks like a secret (a key, a token or a password). Remove it and send the proposal again. Nothing was written.",
+                                       audit_id, "secret_detected")
+            incident = await _load_incident(number, moment)
+            affected = hs.clean_affected(affected_files)
+            paths = [p for p, _ in affected]
+            sources = hio.read_sources(paths)
+            patched = hs.apply_patch(patch_content, sources, paths)
+            added = hs.scan_added_code(patched, sources)
+            if added:
+                raise hs.HotfixError("the patch adds code that could reach outside the sandbox (" + "; ".join(added[:3]) + "): a hotfix may not add process, network, file-write or dynamic-import code")
+        except hs.HotfixError as exc:
+            audit_id = await _audit({"incident_id": _clip(incident_id, 30), "outcome": "refused", "reason": hs.redact(str(exc))[:300], "requested_at": stamp, "affected_files": _loggable(affected_files),
+                                     "patch_sha": hs.sha16(patch_content) if isinstance(patch_content, str) else None}, _clip(incident_id, 30), HOTFIX_ACTION, HOTFIX_TARGET)
+            return _hotfix_refused(args, hs.redact(str(exc)), audit_id)
+        diff = hs.canonical_diff(sources, patched)
+        sha = hs.sha16(diff)
+        modules, capped = hs.test_modules_for(paths, *hio.list_tests())
+        stats = _patch_stats(sources, patched)
+        patch_file, report_file = hio.patch_path(number), hio.report_path(number)
+        report = hs.build_report(incident, fix_description, affected, stats, root_cause=root_cause or "", test_plan=test_plan or "", rollback=rollback_plan or "", test_modules=modules,
+                                 patch_path=hio.display(patch_file), diff_sha=sha, created=moment.strftime("%Y-%m-%d %H:%M UTC"))
+        hio.write_text(patch_file, diff)
+        hio.write_text(report_file, report)
+        audit_id = await _audit({"incident_id": number, "outcome": "ok", "status": STATUS_PENDING, "affected_files": paths, "patch_path": hio.display(patch_file), "report_path": hio.display(report_file),
+                                 "diff_sha256": sha, "patch_chars": len(diff), "stats": {p: list(v) for p, v in stats.items()}, "requested_at": stamp}, number, HOTFIX_ACTION, HOTFIX_TARGET)
+        if audit_id is None:
+            hio.remove_files(patch_file, report_file)  # no audit, no hotfix: the proposal is withdrawn
+            return _hotfix_refused(args, "The audit row could not be written, so the proposal was withdrawn and nothing was kept (no audit, no hotfix). Try again in a moment.", None, "audit_unavailable")
+        return {"ok": True, "incident_id": number, "status": STATUS_PENDING, "patch_path": hio.display(patch_file), "report_path": hio.display(report_file), "affected_files": paths,
+                "stats": {p: list(v) for p, v in stats.items()}, "diff_sha256": sha, "test_modules": modules, "test_modules_capped": capped, "audit_id": audit_id,
+                "next_step": f"Call run_sandbox_tests with incident_id \"{number}\" (test_scope affected, then full). The patch is NOT applied to the real code and nothing is deployed: it needs the COO's approval."}
+    except Exception as exc:  # a tool must never take the app down
+        logger.error("cto_emergency_tools: propose_hotfix failed unexpectedly (%s)", type(exc).__name__)
+        return _hotfix_refused(args, f"The hotfix proposal failed unexpectedly ({type(exc).__name__}). Nothing was kept.", None, "unavailable")
+
+
+def _sandbox_refused(args: dict[str, Any], message: str, audit_id: int | None, error: str = "invalid_request") -> dict[str, Any]:
+    return {"ok": False, "incident_id": _clip(args.get("incident_id"), 30), "test_scope": _clip(args.get("test_scope"), 20), "error": error, "message": message, "audit_id": audit_id,
+            "total": 0, "passed": 0, "failed": 0, "errors": 0, "output_summary": ""}
+
+
+def _modules_from_patch(diff: str) -> list[str]:
+    """The test modules for the files a STORED patch touches (re-read from disk, so a hand-edited patch is tested for what it now touches)."""
+    paths = list(hs.parse_patch(diff))
+    modules, _ = hs.test_modules_for(paths, *hio.list_tests())
+    return modules
+
+
+def _prepare_sandbox(number: str, diff: str):
+    """(sandbox root, files, modules): a fresh copy of the CURRENT code with the stored patch applied by hotfix_support (never git). Raises HotfixError if the patch no longer fits the code."""
+    touched = list(hs.parse_patch(diff))
+    sources = hio.read_sources(touched)
+    patched = hs.apply_patch(diff, sources, touched)
+    added = hs.scan_added_code(patched, sources)
+    if added:
+        raise hs.HotfixError("the stored patch adds code that could reach outside the sandbox: " + "; ".join(added[:2]))
+    return hio.make_sandbox(number, patched), touched, _modules_from_patch(diff)
+
+
+def _summarise(parsed: dict[str, Any], child: dict[str, Any], scope: str, ran: list[str]) -> tuple[bool, str]:
+    """(passed?, a one-line verdict in plain words). A run that timed out, crashed, was not parsed or ran zero tests is NEVER a pass."""
+    if child["timed_out"]:
+        return False, "TIMED OUT: the tests did not finish within the time limit and were stopped. This is not a pass."
+    if child["exit_code"] == 3:
+        return False, "SANDBOX NOT ENGAGED: the isolation self-check failed, so no test was run. This is not a pass."
+    if not parsed["parsed"]:
+        return False, "NO RESULT: the test process ended without a test summary (it crashed or was refused). This is not a pass."
+    if parsed["total"] == 0:
+        return False, "NO TESTS RAN: nothing in scope was found to run. This is not a pass."
+    if parsed["failed"] or parsed["errors"]:
+        return False, f"FAILED: {parsed['failed']} failure(s) and {parsed['errors']} error(s) out of {parsed['total']}."
+    return True, f"PASSED: {parsed['passed']} of {parsed['total']} tests passed" + (f" ({parsed['skipped']} skipped)" if parsed["skipped"] else "") + "."
+
+
+def _read_patch(number: str) -> str:
+    """The stored patch for incident ``number``, or HotfixError (no patch, or unreadable)."""
+    patch_file = hio.patch_path(number)
+    if not patch_file.is_file():
+        raise hs.HotfixError(f"there is no patch for incident {number}: call propose_hotfix first")
+    try:
+        return patch_file.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise hs.HotfixError(f"the patch for incident {number} could not be read ({type(exc).__name__})") from None
+
+
+async def run_sandbox_tests(incident_id: str, test_scope: str = "affected", *, now: datetime | None = None) -> dict[str, Any]:
+    """
+    The CTO's run_sandbox_tests tool. RETURNS {ok, incident_id, test_scope, total, passed, failed, errors, skipped, passed_all, verdict, failing, tests_run, timed_out, seconds, output_summary (at most 2000
+    characters, redacted), results_path, audit_id} when the tests ran, or {ok: False, error, message, audit_id, total: 0, ...} when it was refused or could not run. NEVER RAISES.
+
+    FLOW. The incident id must be digits, the scope ``affected`` or ``full``, and a patch for it must exist in emergency_fixes/ (else REFUSED, and audited). The stored patch is re-read and applied by
+    hotfix_support to a fresh COPY of the current code inside emergency_fixes/ (never the real files, never git), and the tests run in a SEPARATE process (hotfix_io.run_child -> sandbox_runner.py): no
+    network, no writes outside the copy, no child processes, no secrets, a time limit (5 minutes affected, 25 minutes full). The copy is deleted afterwards. A timeout, a crash and an isolation failure
+    are reported as what they are and are NEVER a pass. ``ok`` means the tests RAN; ``passed_all`` says whether they all passed. Every call writes a cto_run_sandbox_tests row.
+    """
+    moment = now or datetime.now(timezone.utc)
+    stamp = moment.isoformat(timespec="seconds")
+    args = {"incident_id": incident_id, "test_scope": test_scope}
+    root = None
+    try:
+        try:
+            number = _incident_number(incident_id)
+            if test_scope not in TEST_SCOPES:
+                raise hs.HotfixError(f"test_scope must be one of: {', '.join(TEST_SCOPES)} (got {_clip(test_scope, 20)!r})")
+            scope = test_scope
+            root, touched, modules = await asyncio.to_thread(_prepare_sandbox, number, _read_patch(number))
+            if scope == "affected" and not modules:
+                raise hs.HotfixError(f"no test file covers {', '.join(touched)[:150]}: nothing would run, which is not a pass. Use test_scope 'full' or add a test")
+        except hs.HotfixError as exc:
+            reason = hs.redact(str(exc))
+            await asyncio.to_thread(hio.remove_sandbox, root)
+            audit_id = await _audit({"incident_id": _clip(incident_id, 30), "test_scope": _clip(test_scope, 20), "outcome": "refused", "reason": reason[:300], "requested_at": stamp},
+                                    _clip(incident_id, 30), SANDBOX_ACTION, SANDBOX_TARGET)
+            return _sandbox_refused(args, reason, audit_id)
+        timeout = hio.FULL_TIMEOUT_SECONDS if scope == "full" else hio.AFFECTED_TIMEOUT_SECONDS
+        try:
+            child = await asyncio.to_thread(hio.run_child, root, ["full"] if scope == "full" else ["affected", *modules], timeout)
+        finally:
+            await asyncio.to_thread(hio.remove_sandbox, root)
+        return await _finish_run(number, scope, modules, child, stamp)
+    except Exception as exc:  # a tool must never take the app down
+        logger.error("cto_emergency_tools: run_sandbox_tests failed unexpectedly (%s)", type(exc).__name__)
+        hio.remove_sandbox(root)
+        return _sandbox_refused(args, f"The sandbox run failed unexpectedly ({type(exc).__name__}). Nothing was changed.", None, "unavailable")
+
+
+async def _finish_run(number: str, scope: str, modules: list[str], child: dict[str, Any], stamp: str) -> dict[str, Any]:
+    """Parse the child's output, save the results file, write the audit row and build the tool's answer."""
+    parsed = hs.parse_test_output(child["output"])
+    passed_all, verdict = _summarise(parsed, child, scope, modules)
+    if not child["started"]:
+        verdict, passed_all = "NOT STARTED: the test process could not be launched. This is not a pass.", False
+    try:
+        hio.write_text(hio.results_path(number), f"incident {number} | scope {scope} | {stamp}\nverdict: {verdict}\n\n{hs.summarise_output(child['output'], 20000)}\n")
+        results_file: str | None = hio.display(hio.results_path(number))
+    except (OSError, hs.HotfixError):
+        results_file = None
+    ran = modules if scope == "affected" else ["full suite"]
+    audit_id = await _audit({"incident_id": number, "test_scope": scope, "outcome": "ok" if child["started"] else "error", "verdict": verdict, "total": parsed["total"], "passed": parsed["passed"],
+                             "failed": parsed["failed"], "errors": parsed["errors"], "timed_out": child["timed_out"], "exit_code": child["exit_code"], "seconds": child["seconds"], "tests_run": ran,
+                             "requested_at": stamp}, number, SANDBOX_ACTION, SANDBOX_TARGET)
+    return {"ok": child["started"], "incident_id": number, "test_scope": scope, "total": parsed["total"], "passed": parsed["passed"], "failed": parsed["failed"], "errors": parsed["errors"],
+            "skipped": parsed["skipped"], "passed_all": passed_all, "verdict": verdict, "failing": parsed["failing"], "tests_run": ran, "timed_out": child["timed_out"], "seconds": child["seconds"],
+            "output_summary": hs.summarise_output(child["output"]), "results_path": results_file, "audit_id": audit_id,
+            **({"warning": "A full run takes many minutes."} if scope == "full" else {}), **({"note": "The audit row could not be written."} if audit_id is None else {})}
+
+
+def hotfix_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments for propose_hotfix from what the model sent (only the known keys; extra keys are dropped). Pure; bad values are left for the tool to refuse."""
+    args = args if isinstance(args, dict) else {}
+    return {**{k: args.get(k) for k in ("incident_id", "fix_description", "affected_files", "patch_content")}, **{k: args.get(k) or "" for k in ("root_cause", "test_plan", "rollback_plan")}}
+
+
+def sandbox_args(args: dict[str, Any]) -> dict[str, Any]:
+    """The keyword arguments for run_sandbox_tests from what the model sent."""
+    args = args if isinstance(args, dict) else {}
+    return {"incident_id": args.get("incident_id"), "test_scope": args.get("test_scope") or "affected"}
+
+
+async def refuse_hotfix_over_limit(tool: str, args: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """The answer to a propose_hotfix or run_sandbox_tests call past its per-answer limit: nothing runs, but it IS audited. NEVER RAISES."""
+    args = args if isinstance(args, dict) else {}
+    hotfix = tool == HOTFIX_TOOL_NAME
+    action, target, limit = (HOTFIX_ACTION, HOTFIX_TARGET, MAX_HOTFIX_PER_ANSWER) if hotfix else (SANDBOX_ACTION, SANDBOX_TARGET, MAX_SANDBOX_PER_ANSWER)
+    audit_id = await _audit({"incident_id": _clip(args.get("incident_id"), 30), "outcome": "refused", "reason": f"per-answer limit of {limit} calls reached",
+                             "requested_at": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")}, _clip(args.get("incident_id"), 30), action, target)
+    message = f"{tool} limit reached ({limit} per answer). Work with what you have and tell the CEO what is still untested."
+    return (_hotfix_refused if hotfix else _sandbox_refused)(args, message, audit_id, "limit_reached")

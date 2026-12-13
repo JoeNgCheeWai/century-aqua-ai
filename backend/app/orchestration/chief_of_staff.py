@@ -268,7 +268,7 @@ _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
 _MEMORY_READ_ONLY_FOR = frozenset({"analytical", "scientific"})
 # A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit), a literature search (an embedding and a Haiku call) or the emergency triage fetch (live system data, for
 # an incident only): it keeps its repository read and its plan tool.
-_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session", "research_tech_literature", "emergency_fetch"})
+_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests"})  # the emergency tools are for an incident only
 _LIGHT_TYPES = frozenset({"chitchat", "factual", "routine_code"})  # run on Haiku
 
 

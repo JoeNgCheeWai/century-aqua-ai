@@ -28,3 +28,8 @@ repo_structure.txt
 
 # The Chief of Staff's learned parameters (backend/app/orchestration/optimization_engine.py): runtime state, never committed
 backend/var/
+
+# Emergency hotfixes proposed by the CTO (backend/app/agents/cto_emergency_tools.py): sandboxed proposals, never committed from here.
+# TEMPORARY: the git workflow for approved hotfixes is a later step. The README alone is tracked.
+backend/emergency_fixes/*
+!backend/emergency_fixes/README.md
