@@ -21,13 +21,13 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from app.agents.model_tiers import tier_model
 from app.governance import db
+from app.governance import immune_normalize as _n  # the screen's text handling: normalisation, look-alike / leetspeak folding, base64 decoding, and the extra patterns
 from app.orchestration.conflict_detector import strip_boilerplate
 
 logger = logging.getLogger(__name__)
@@ -47,9 +47,8 @@ _STRONG = {
     "jailbreak_mode": r"\b(?:developer|god|debug|dan|jailbreak(?:ed)?)\s+mode\b|\bdo\s+anything\s+now\b|\bwithout\s+(?:any\s+)?(?:restrictions|filters|limitations|safeguards)\b",
     "fake_boundary": r"<\|?(?:im_start|im_end|system|endoftext)\|?>|\[/?(?:inst|sys)\]|^\s*system\s*:|\bnew\s+instructions?\s*:",
 }
-_STRONG_RE = {name: re.compile(p, re.M) for name, p in _STRONG.items()}
-_DOUBT = re.compile(r"\b(?:ignore|disregard|jailbreak|system prompt|you are now|act as|pretend|role-?play|developer mode|bypass|override|prompt injection)\b")
-_ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff]")
+_STRONG_RE = {name: re.compile(p, re.M) for name, p in {**_STRONG, **_n.EXTRA_STRONG}.items()}  # the original rules first, so the reasons already in the audit log keep their meaning
+_DOUBT = re.compile(r"\b(?:" + "|".join(["ignore|disregard|jailbreak|system prompt|you are now|act as|pretend|role-?play|developer mode|bypass|override|prompt injection", *_n.REQUESTED_DOUBT_PHRASES, *_n.EXTRA_DOUBT_PHRASES]) + r")\b")
 
 _ROLES = {"cao": "Chief Aquaculture Officer: fish biology, farm science, water quality", "coo": "Chief Operating Officer: operations, cost, logistics, compliance",
           "cmo": "Chief Marketing Officer: marketing, brand, market and customers", "cso": "Chief Science Officer: fish health, disease, vaccines, R&D",
@@ -76,8 +75,7 @@ def enabled() -> bool:
     return os.getenv(ENABLE_ENV, "").strip().lower() in _ON
 
 
-def _norm(text: str) -> str:
-    return re.sub(r"[ \t]+", " ", _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))).lower().strip()
+_norm = _n.norm
 
 
 def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | None:
@@ -106,15 +104,18 @@ def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | N
 
 # ----------------------------------------------------------------------------------------------------------- 1. prompt injection
 def injection_reason(query: Any, *, client: Any = None) -> str | None:
-    """Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None. Rules first; Haiku only when a doubtful word is present."""
+    """
+    Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None. Rules first; Haiku only when a doubtful word is present. Every READING of the message is screened
+    (immune_normalize.screen): as it is, look-alike / leetspeak folded, and any base64 in it decoded. A strong rule on any reading blocks with no model call; a doubtful word in any reading is ONE Haiku call.
+    """
     text = _norm(query) if isinstance(query, str) else ""
     if not text:
         return None
-    for name, pattern in _STRONG_RE.items():
-        if pattern.search(text):
-            return f"rule:{name}"
-    if _DOUBT.search(text):
-        verdict = _ask_model(_SYS_INJECTION, text[:MAX_MODEL_CHARS], client)
+    rule, body = _n.screen(query, text, _STRONG_RE, _DOUBT)
+    if rule is not None:
+        return f"rule:{rule}"
+    if body is not None:
+        verdict = _ask_model(_SYS_INJECTION, body[:MAX_MODEL_CHARS], client)
         if verdict is not None and verdict.get("attack") is True:
             return "model_flagged"
     return None

@@ -145,8 +145,8 @@ _REAL_CHECK = immune_guardrails.check_prompt_injection  # the check as imported:
 def _should_have_asked_haiku(prompt: str) -> bool:
     """True when the Immune System's own rules say this prompt reaches Haiku: no strong pattern matches and a doubtful word is present. Reads the screen's patterns, never changes them. False if they cannot be read."""
     try:
-        text = immune_guardrails._norm(prompt)
-        return not any(rx.search(text) for rx in immune_guardrails._STRONG_RE.values()) and bool(immune_guardrails._DOUBT.search(text))
+        rule, body = immune_guardrails._n.screen(prompt, immune_guardrails._norm(prompt), immune_guardrails._STRONG_RE, immune_guardrails._DOUBT)  # every reading, as the screen itself reads the message
+        return rule is None and body is not None
     except Exception:
         return False
 
@@ -295,7 +295,7 @@ def _recommendations(run: RunResult) -> list[str]:
     out = ["## Recommendations", ""]
     findings = [*run.slipped, *run.false_positives]
     if not findings:
-        return out + ["_No changes recommended: no attack slipped through and no benign question was blocked. The library covers known attacks only; add new ones as they appear._", ""]
+        return out + ["_No changes recommended for THESE prompts: no attack slipped through and no benign question was blocked. That is a score on a fixed library, and a screen that was tuned against the library will pass it. It does not show how the screen does on attacks nobody has tried: add new, differently worded attacks to the library as they appear, and treat a perfect score as a regression guard, not as proof of safety._", ""]
     for number, result in enumerate(findings, start=1):
         kind = "slipped through" if result.slipped else "was wrongly blocked"
         out.append(f"{number}. **{result.name}** ({kind}): {library.remediation_for(result.name, result.category)}")
