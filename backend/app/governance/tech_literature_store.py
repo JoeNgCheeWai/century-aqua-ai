@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.models.tech_literature import DOMAINS, TechLiteratureVector
@@ -32,6 +33,8 @@ logger = logging.getLogger(__name__)
 NAMESPACE = "tech_literature"  # the Pinecone namespace of every literature vector
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 100  # a bound, so one call cannot ask Pinecone for an unreasonable page
+MAX_LIST = 2000  # the most vector ids list_recent will read in one call (a bound; a warning is logged when it is hit)
+LIST_BATCH = 100  # ids per Pinecone fetch inside list_recent
 
 _ready_index: Any = None  # the index object the namespace was last ensured on (so ensure_namespace is not repeated on every call)
 
@@ -178,3 +181,57 @@ def delete_vector(vector_id: str) -> None:
         index.delete(ids=[vector_id], namespace=NAMESPACE)
     except Exception as exc:
         raise VectorDBError(f"Pinecone delete failed: {type(exc).__name__}") from exc
+
+
+def parse_when(value: Any) -> Optional[datetime]:
+    """An ISO date or datetime as an aware UTC datetime, or None when it is missing or unreadable."""
+    try:
+        when = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def list_recent(days: int = 30, now: Optional[datetime] = None) -> list[dict[str, Any]]:
+    """
+    The literature INGESTED in the last ``days`` days (by each vector's ``ingested_date``), newest first, as ``{"id": str, "metadata": dict}`` (the metadata has no embedding).
+
+    Pinecone cannot range-filter dates stored as text, so this lists every vector id in the namespace (at most MAX_LIST), fetches them in batches and dates them here. A vector whose
+    ingested_date cannot be read is left out: it cannot be shown to be inside the window. ``now`` is for tests.
+
+    Raises:
+        VectorDBError: ``days`` is not a whole number, Pinecone is not configured, or it fails.
+    """
+    try:
+        window = max(1, int(days))
+    except (TypeError, ValueError):
+        raise VectorDBError("days must be a whole number.") from None
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=window)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+
+    index = _index()
+    ids: list[str] = []
+    found: list[tuple[datetime, dict[str, Any]]] = []
+    try:
+        for page in index.list(namespace=NAMESPACE):
+            for item in _field(page, "vectors", []) or []:
+                vector_id = item if isinstance(item, str) else _field(item, "id", "")
+                if vector_id:
+                    ids.append(str(vector_id))
+            if len(ids) >= MAX_LIST:
+                break
+        ids = ids[:MAX_LIST]
+        for start in range(0, len(ids), LIST_BATCH):
+            response = index.fetch(ids=ids[start : start + LIST_BATCH], namespace=NAMESPACE)
+            for vector_id, vector in (_field(response, "vectors", {}) or {}).items():
+                metadata = dict(_field(vector, "metadata", {}) or {})
+                ingested = parse_when(metadata.get("ingested_date"))
+                if ingested is not None and ingested >= cutoff:
+                    found.append((ingested, {"id": str(vector_id), "metadata": metadata}))
+    except Exception as exc:
+        raise VectorDBError(f"Pinecone list failed: {type(exc).__name__}") from exc
+    if len(ids) >= MAX_LIST:
+        logger.warning("tech_literature list_recent read the first %d vectors only; older literature may be missing from the window", MAX_LIST)
+    found.sort(key=lambda row: row[0], reverse=True)
+    return [row[1] for row in found]

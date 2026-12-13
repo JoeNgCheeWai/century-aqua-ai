@@ -48,7 +48,7 @@ from tests.test_read_file_tool import GuardedTestCase  # noqa: E402
 NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECONE_INDEX")
 CTO_KEY = "test-internal-cto-key"
 COMPLEX_TASK = "Design a retry policy for the fetch queue"  # NOT a routine edit by the CTO's own check
-ALL_TOOLS = ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "save_memory", "search_memory"]
+ALL_TOOLS = ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "save_memory", "search_memory"]
 SEVEN_KEYS = {"tool_rounds", "max_tool_rounds", "hit_round_cap", "duration_seconds", "stop_reason", "format_findings", "is_routine_task"}
 
 
@@ -265,10 +265,10 @@ class TheAuditRecordShowsWhatTheCosDecidedAndWhatTheCtoDidTests(CtoPilotCase):
         self.assertTrue(record["enforced"])
         self.assertEqual((record["plan"]["status"], record["plan"]["query_type"], record["plan"]["selected_agents"]), ("ready", "routine_code", ["cto"]))
         self.assertEqual((record["plan"]["constraints"]["max_tool_rounds"], record["plan"]["constraints"]["disabled_tools"]),
-                         (3, ["diagnose_boardroom_session", "save_memory", "search_memory"]))
+                         (3, ["diagnose_boardroom_session", "research_tech_literature", "save_memory", "search_memory"]))
         self.assertEqual(record["applied"]["max_tool_rounds"], 3)
         self.assertEqual(record["applied"]["tools_offered"], ["github_read_file", "submit_plan_for_approval", "get_rejection_feedback"])
-        self.assertEqual(record["applied"]["tools_removed"], ["diagnose_boardroom_session", "save_memory", "search_memory"])
+        self.assertEqual(record["applied"]["tools_removed"], ["diagnose_boardroom_session", "research_tech_literature", "save_memory", "search_memory"])
         self.assertEqual((meta["max_tool_rounds"], meta["tool_rounds"], meta["hit_round_cap"]), (3, 3, True))  # what the CTO really did
 
     def test_the_record_is_plain_json_and_holds_no_query_or_answer_text(self):

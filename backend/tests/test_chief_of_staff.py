@@ -152,7 +152,7 @@ class TheRegistryAgreesWithTheLiveSystemTests(unittest.TestCase):
             self.assertEqual(list(reg.get_agent(role).tools), exec_tools.tool_names(role), role)
         # The CMO offers generate_image first (cmo_agent adds it itself; tests/test_cmo_endpoint_tools.py pins the order), then exec_tools' list.
         self.assertEqual(list(reg.get_agent("cmo").tools), ["generate_image", *exec_tools.tool_names("cmo")])
-        offered = [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, *cto_agent.memory_tools.SPECS]
+        offered = [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, *cto_agent.memory_tools.SPECS]
         self.assertEqual(list(reg.get_agent("cto").tools), [t["name"] for t in offered])
         self.assertEqual(reg.get_agent("dr_aqua").tools, ())
         self.assertEqual(reg.get_agent("cso").tools, ())  # "the CSO has no tools" (cso_agent.py)

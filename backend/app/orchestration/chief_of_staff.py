@@ -266,8 +266,8 @@ _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
 # A health diagnosis, like an analysis, may RECALL past decisions but not write a durable lesson on its own: the CSO has no memory tools of its own
 # (agent_registry.py), so this never changes what the CSO itself is offered, but keeps the rule consistent if a future CSO tool ever uses MEMORY_TOOLS.
 _MEMORY_READ_ONLY_FOR = frozenset({"analytical", "scientific"})
-# A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit): it keeps its repository read and its plan tool.
-_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session"})
+# A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit) or a literature search (an embedding and a Haiku call): it keeps its repository read and its plan tool.
+_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session", "research_tech_literature"})
 _LIGHT_TYPES = frozenset({"chitchat", "factual", "routine_code"})  # run on Haiku
 
 

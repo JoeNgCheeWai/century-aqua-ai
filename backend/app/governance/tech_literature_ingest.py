@@ -284,15 +284,12 @@ def _haiku_thinking() -> dict[str, str] | None:
         return {"type": "disabled"}
 
 
-def _ask_haiku(system: str, paper: dict[str, Any], max_tokens: int, client: Any = None) -> str:
-    """The wrapper every Haiku call goes through: one message to the Haiku tier, the paper as fenced data. Returns the reply text. RAISES on any failure; the callers catch it."""
-    text = _clean(paper_text(paper)[:MAX_PAPER_CHARS])
-    params: dict[str, Any] = {
-        "model": tier_model(TIER),
-        "max_tokens": max_tokens,
-        "system": system,
-        "messages": [{"role": "user", "content": f"Paper:\n<<<PAPER\n{text}\nPAPER>>>"}],
-    }
+def haiku_complete(system: str, content: str, max_tokens: int, client: Any = None) -> str:
+    """
+    The ONE place a Haiku message is sent (the relevance filter, the summary, the CTO's research synthesis and the Tech Radar all go through it): ``content`` as the user turn, on the Haiku tier,
+    with the executor's measured ``thinking`` setting. ``client`` is the injection point for tests. Returns the reply text. RAISES on any failure; every caller catches it.
+    """
+    params: dict[str, Any] = {"model": tier_model(TIER), "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": content}]}
     thinking = _haiku_thinking()
     if thinking is not None:
         params["thinking"] = thinking
@@ -300,8 +297,24 @@ def _ask_haiku(system: str, paper: dict[str, Any], max_tokens: int, client: Any 
     return "".join(block.text for block in reply.content if getattr(block, "type", None) == "text")
 
 
+def _ask_haiku(system: str, paper: dict[str, Any], max_tokens: int, client: Any = None) -> str:
+    """One Haiku message about one paper, the paper as fenced data. RAISES on any failure; the callers catch it."""
+    text = _clean(paper_text(paper)[:MAX_PAPER_CHARS])
+    return haiku_complete(system, f"Paper:\n<<<PAPER\n{text}\nPAPER>>>", max_tokens, client)
+
+
 def _configured(client: Any) -> bool:
     return client is not None or _client is not None or bool(os.getenv("ANTHROPIC_API_KEY"))
+
+
+def is_configured(client: Any = None) -> bool:
+    """True when a Haiku call can be made: a client was given, one is already built, or ANTHROPIC_API_KEY is set."""
+    return _configured(client)
+
+
+def clean_for_markers(text: str) -> str:
+    """Keep text that goes between <<<MARKER ... MARKER>>> data fences from closing the fence around it."""
+    return _clean(text)
 
 
 def parse_relevance_reply(raw: str) -> tuple[float, str] | None:
