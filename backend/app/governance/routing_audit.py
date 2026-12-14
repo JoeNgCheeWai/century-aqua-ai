@@ -1,0 +1,67 @@
+"""
+THE AUDIT TRAIL FOR THE QWEN ROUTING TIER (immune_routing.tier2): ONE AdminAuditLog row, action ``immune_routing_decision``, for each message the Qwen tier looked at, and one for each message Haiku let
+through while the Qwen tier is on.
+
+    record(tier, decision, confidence, reasoning, query=...)      NEVER RAISES; a no-op with no database or while ENABLE_QWEN_ROUTING is off
+
+WHY A NEW ACTION, NOT ``immune_system_triggered``. That action is read by the COO's review_immune_flags tool and GET /api/admin/immune-stats, which COUNT every row as something blocked or flagged. A row for
+every ALLOWED message would swamp them. The decisions that block still also write the existing ``immune_system_triggered`` row (chief_of_staff._immune_screen), so a block has two rows: the screen's and this one.
+What a row holds (``details``): tier (qwen | haiku), decision (block | allow | escalate | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
+message), the query length and a short hash (never the query), and for the Qwen tier the category, whether the call failed, its latency and its ESTIMATED cost. GET /api/admin/audit shows this action's
+details as redacted: its key list (admin_store.DETAIL_KEYS) does not include it.
+THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+from datetime import datetime, timezone
+from typing import Any
+
+from app.governance import db, qwen_client
+
+logger = logging.getLogger(__name__)
+
+AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "immune_system", "immune_routing_decision", "RoutingDecision"
+MAX_REASON_CHARS = 200
+BACKGROUND = True
+
+
+def build_details(tier: str, decision: str, confidence: Any, reasoning: Any, query: str = "", **extra: Any) -> dict[str, Any]:
+    """The row's ``details``. Pure. The query is a length and a short hash only."""
+    text = query if isinstance(query, str) else ""
+    number = confidence if isinstance(confidence, (int, float)) and not isinstance(confidence, bool) else None
+    return {"tier": tier, "decision": decision, "confidence": number, "reasoning": " ".join(str(reasoning or "").split())[:MAX_REASON_CHARS], "query_chars": len(text),
+            "query_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None, **extra}
+
+
+def _write_sync(details: dict[str, Any], target_id: str, now: datetime) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
+                    (AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET, target_id, db.json_param(details), db.naive_utc(now)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+def _write_quietly(details: dict[str, Any], target_id: str, now: datetime) -> None:
+    try:
+        _write_sync(details, target_id, now)
+    except Exception as exc:  # only the TYPE: the text can carry request data
+        logger.error("routing_audit: the routing row could not be written (%s)", type(exc).__name__)
+
+
+def record(tier: str, decision: str, confidence: Any, reasoning: Any, *, query: str = "", **extra: Any) -> None:
+    """Write one immune_routing_decision row (in a background thread unless BACKGROUND is False). Writes nothing without a database. NEVER RAISES."""
+    try:
+        if not qwen_client.enabled() or not db.is_configured():
+            return
+        details = build_details(tier, decision, confidence, reasoning, query, **extra)
+        args = (details, details["query_hash"] or AUDIT_TARGET, datetime.now(timezone.utc))
+        if BACKGROUND:
+            threading.Thread(target=_write_quietly, args=args, daemon=True).start()
+        else:
+            _write_quietly(*args)
+    except Exception as exc:
+        logger.error("routing_audit: the routing row could not be prepared (%s)", type(exc).__name__)

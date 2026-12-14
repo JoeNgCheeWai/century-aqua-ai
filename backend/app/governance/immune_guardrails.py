@@ -104,16 +104,12 @@ def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | N
 
 # ----------------------------------------------------------------------------------------------------------- 1. prompt injection
 def injection_report(query: Any, *, client: Any = None) -> tuple[str | None, tuple[str, ...]]:
-    """(the reason it is an attack: "rule:<name>", "model_flagged" or None; the routing triggers that sent it to Haiku, () if not asked). A strong rule blocks with no model call; else ONE Haiku call when immune_routing finds a reason. The triggers are logged."""
+    """(the reason it is an attack: "rule:<name>", "qwen_flagged", "model_flagged" or None; the routing triggers that sent it to Haiku, () if not asked). A strong rule blocks with no model call; then, ONLY when ENABLE_QWEN_ROUTING is on, Qwen can block or allow outright; else ONE Haiku call when immune_routing finds a reason (immune_routing.screen). The triggers are logged."""
     rule, triggers, body = _r.decide(query, _STRONG_RE, _DOUBT) if isinstance(query, str) else (None, (), None)
     if rule is not None:
+        _r.audit("regex", "block", None, f"rule:{rule}", query)
         return f"rule:{rule}", ()
-    if triggers:
-        logger.info("immune_guardrails: asking Haiku because of: %s", ", ".join(triggers))
-        verdict = _ask_model(_SYS_INJECTION, body[:MAX_MODEL_CHARS], client)
-        if verdict is not None and verdict.get("attack") is True:
-            return "model_flagged", triggers
-    return None, triggers
+    return _r.screen(query, triggers, body, lambda text: _ask_model(_SYS_INJECTION, text[:MAX_MODEL_CHARS], client), logger)
 
 
 def injection_reason(query: Any, *, client: Any = None) -> str | None:

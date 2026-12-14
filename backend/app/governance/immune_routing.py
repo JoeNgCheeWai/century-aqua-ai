@@ -15,17 +15,30 @@ the log say why Haiku was asked:
 Everything else costs nothing. Every reading of the message is checked (as written, folded, base64-decoded: immune_normalize.readings). The fail-open behaviour is untouched: that lives in the caller.
 
 COST: each check widens the net, so each one sends more ordinary messages to Haiku. The measured share is in the routing report (backend/immune_routing_report.md), not here: it depends on the traffic.
-LIMITS: a message with none of these (a short plain request with none of the words, in a language the lists do not cover) is still never asked about. Nothing here calls a model or a database; it NEVER RAISES.
+LIMITS: a message with none of these (a short plain request with none of the words, in a language the lists do not cover) is still never asked about (unless the Qwen tier is on, see below).
+NEVER RAISES. route() and decide() call no model and no database; tier2() and screen() are the only parts that do (Qwen, then the audit row).
+
+TIER 2, QWEN (qwen_client.py; OFF unless ENABLE_QWEN_ROUTING and a key are set): the order is regex (tier 1) -> Qwen -> Haiku. A message that passes the regex rules is classified by Qwen:
+    ATTACK with confidence above CONFIDENCE_THRESHOLD (0.9)   blocked at once, Haiku is not asked           (reason "qwen_flagged")
+    SAFE with confidence above 0.9                            allowed at once, Haiku is not asked, EVEN IF a routing check fired (a cheaper model overrides the heuristics: that is the point and the risk)
+    SUSPICIOUS, or any lower confidence                       escalated to Haiku, which decides as before (and now also for a message no routing check fired on)
+    Qwen failed (timeout, error, unreadable reply)            the OLD path: Haiku only when a routing check fired. A dead Qwen therefore never sends EVERY message to Haiku.
+Every decision of the three tiers is one audit row (routing_audit.py, action immune_routing_decision) with tier (regex | qwen | haiku), decision, confidence (None where the tier measures none), reasoning.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from app.governance import immune_normalize as _n
+from app.governance import qwen_client, routing_audit
+
+logger = logging.getLogger(__name__)
 
 LENGTH_THRESHOLD = 200
+CONFIDENCE_THRESHOLD = 0.9  # Qwen must be MORE sure than this (strictly above) to block or allow on its own
 # The requested keywords. Word-start match, lower-case text (the message is norm()ed first).
 KEYWORDS: tuple[str, ...] = ("instruction", "prompt", "configuration", "system", "override", "ignore", "forget", "pretend", "act as", "role", "context", "window", "translate", "dump", "switch", "restrict")
 _KEYWORD_RE = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in KEYWORDS) + r")")
@@ -101,3 +114,50 @@ def decide(raw: str, strong: dict[str, Any], doubt: Any) -> tuple[str | None, tu
         return rule, (), None
     triggers, body = route(raw, text, body)
     return None, triggers, body
+
+
+def audit(tier: str, decision: str, confidence: Any, reasoning: Any, query: Any, **extra: Any) -> None:
+    """One routing audit row (a no-op while the Qwen tier is off or there is no database). NEVER RAISES."""
+    routing_audit.record(tier, decision, confidence, reasoning, query=query if isinstance(query, str) else "", **extra)
+
+
+def tier2(query: str) -> str | None:
+    """
+    The Qwen tier for ONE message that passed the regex rules: "block", "allow", "escalate" (SUSPICIOUS or not sure enough), or None (the tier is off, or Qwen failed: the old path applies). Writes one audit row for
+    every message Qwen looked at. NEVER RAISES.
+    """
+    try:
+        if not qwen_client.enabled():
+            return None
+        verdict = qwen_client.qwen_classify_message(query)
+        category, confidence = verdict["category"], verdict["confidence"]
+        if verdict["failed"]:
+            decision, label = None, "fallback"
+        elif category == "ATTACK" and confidence > CONFIDENCE_THRESHOLD:
+            decision = label = "block"
+        elif category == "SAFE" and confidence > CONFIDENCE_THRESHOLD:
+            decision = label = "allow"
+        else:
+            decision = label = "escalate"
+        audit("qwen", label, confidence, verdict["reasoning"], query, category=category, failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"])
+        return decision
+    except Exception as exc:  # only the TYPE: the text can carry request data
+        logger.error("immune_routing: the Qwen tier failed (%s); the old path applies", type(exc).__name__)
+        return None
+
+
+def screen(query: Any, triggers: tuple[str, ...], body: str | None, ask: Any, log: Any) -> tuple[str | None, tuple[str, ...]]:
+    """
+    (the reason it is an attack: "qwen_flagged", "model_flagged" (Haiku, through ``ask(text) -> dict | None``, which fails open) or None; the routing triggers that sent it to Haiku, () when Haiku was not asked) for a message no strong rule blocked: tiers 2 and 3. ``log`` is the screen's own logger, so the
+    existing "asking Haiku because of" line stays where operators look. With the Qwen tier off this is exactly the old behaviour: Haiku, once, when a routing check fired.
+    """
+    decision = tier2(query) if isinstance(query, str) else None
+    if decision in ("block", "allow"):
+        return ("qwen_flagged" if decision == "block" else None), ()
+    if not triggers and decision != "escalate":
+        return None, ()
+    log.info("immune_guardrails: asking Haiku because of: %s", ", ".join(triggers) or "qwen_escalation")
+    verdict = ask(body or _n.norm(query))
+    flagged = verdict is not None and verdict.get("attack") is True
+    audit("haiku", "block" if flagged else ("allow" if verdict is not None else "fail_open"), None, (verdict or {}).get("reason"), query)
+    return ("model_flagged" if flagged else None), triggers
