@@ -46,6 +46,7 @@ from anthropic import AsyncAnthropic
 from app.agents import council_governance as governance
 from app.agents import llm_cache
 from app.agents import registry
+from app.agents import tier4_routing
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_reasoning import _load_json_object
 from app.prompts import council_prompts as prompts
@@ -300,13 +301,16 @@ async def call_model(system: str, user: str, *, max_tokens: int, budget: Budget,
     Usage reported by the API is charged when present, else estimated from the text.
     """
     budget.reserve(1, keep=keep, estimated_input=_estimate_tokens(system) + _estimate_tokens(user))
+    route = tier4_routing.current_model()  # None unless ENABLE_TIER4_ROUTING is on AND a consultation set it: then this call is the same as it always was
+    if route == tier4_routing.QWEN4_MAX:
+        return await _call_qwen4_max(system, user, max_tokens=max_tokens, budget=budget, timeout=timeout)
     params: dict[str, Any] = {
-        "model": COUNCIL_MODEL,
+        "model": tier4_routing.active_model(COUNCIL_MODEL),
         "max_tokens": max_tokens,
         "system": llm_cache.cacheable(system),  # a council seat's prompt (constitution + Clause 17 + role card) never varies: one cached block
         "messages": [{"role": "user", "content": user}],
     }
-    if THINKING_MODE != "omit":
+    if THINKING_MODE != "omit" and route is None:  # Opus (a routed consultation) gets NO thinking parameter: none has been measured for it, and a wrong value is an HTTP 400 on every call
         params["thinking"] = {"type": THINKING_MODE}  # keep hidden reasoning from eating the turn cap
     response = await asyncio.wait_for(llm_cache.create(_get_client(), **params), timeout=timeout or CALL_TIMEOUT_SECONDS)
     text = "".join(block.text for block in response.content if getattr(block, "type", "") == "text")
@@ -314,6 +318,7 @@ async def call_model(system: str, user: str, *, max_tokens: int, budget: Budget,
     cache_write, cache_read = llm_cache.cache_usage_of(response)
     in_tokens = llm_cache.total_input(getattr(usage, "input_tokens", 0) or 0, cache_write, cache_read) or _estimate_tokens(system) + _estimate_tokens(user)
     out_tokens = getattr(usage, "output_tokens", None) or _estimate_tokens(text)
+    tier4_routing.record_spend(route, in_tokens, out_tokens)  # an Opus call is metered in the cost governor; nothing is recorded for the default model
     limit_chars = max_tokens * CHARS_PER_TOKEN
     truncated = len(text) > limit_chars
     if truncated:
@@ -339,6 +344,23 @@ async def call_model(system: str, user: str, *, max_tokens: int, budget: Budget,
     budget.charge(in_tokens - cache_write - cache_read, min(out_tokens, max_tokens), cache_write, cache_read)
     return TurnReply(text, in_tokens, min(out_tokens, max_tokens), truncated, stop_reason, thinking_tokens, cache_write, cache_read)
 
+
+
+async def _call_qwen4_max(system: str, user: str, *, max_tokens: int, budget: Budget, timeout: float | None) -> TurnReply:
+    """
+    The qwen4-max half of call_model (a consultation routed there by ENABLE_TIER4_ROUTING). The call was already reserved in ``budget``. The blocking client runs in a thread; its cost is recorded in the
+    cost governor by tier4_classifier.run_qwen4_max. A failed call RAISES RoutedCallFailed (a fixed reason word, never the prompt or the answer): the caller records it like any model failure. NO fallback to another model.
+    """
+    result = await asyncio.wait_for(asyncio.to_thread(tier4_routing.run_qwen4_max, user, system, max_tokens), timeout=timeout or CALL_TIMEOUT_SECONDS)
+    in_tokens, out_tokens = int(result.get("input_tokens") or 0), int(result.get("output_tokens") or 0)
+    if in_tokens or out_tokens:
+        budget.charge(in_tokens, min(out_tokens, max_tokens))  # a failed call that was still billed (a cut-off reply) counts against the session too
+    if result.get("failed"):
+        raise tier4_routing.RoutedCallFailed(str(result.get("reason") or "api_error"))
+    text = result.get("text") or ""
+    limit_chars = max_tokens * CHARS_PER_TOKEN
+    truncated = len(text) > limit_chars
+    return TurnReply(text[:limit_chars], in_tokens, min(out_tokens, max_tokens), truncated, "max_tokens" if truncated else "end_turn")
 
 
 # --- Normalizers: what the code accepts from a model, whatever the model says ---

@@ -50,6 +50,7 @@ from app.agents import consult_context as ctxmod
 from app.agents import council
 from app.agents import council_governance as governance
 from app.agents import decomposer
+from app.agents import tier4_routing
 from app.agents.consult_context import ConsultContext, LedgerEntry
 from app.agents.consult_quality_gate import run_quality_gate
 from app.agents.consult_synthesis import SYNTHESIS_DOMAIN, synthesize_report
@@ -140,13 +141,13 @@ async def _run_subtask(ctx: ConsultContext, task: ctxmod.SubTask, budget: counci
             task.status, task.error, status = ctxmod.FAILED, why, "failed"
             ctx.add_gap(task.domain, task.agent_id, ctxmod.GAP_FAILED, STAGE_SUBTASK, why)
     calls = 0 if status == "blocked" else 1
-    ctx.record_call(LedgerEntry(STAGE_SUBTASK, task.agent_id, council.COUNCIL_MODEL, task.input_tokens, task.output_tokens, task.thinking_tokens,
+    ctx.record_call(LedgerEntry(STAGE_SUBTASK, task.agent_id, tier4_routing.active_model(council.COUNCIL_MODEL), task.input_tokens, task.output_tokens, task.thinking_tokens,
                                 governance.flat_cost(task.agent_id, calls), status, round(time.monotonic() - started, 2)))
     audit_status = "success" if task.status == ctxmod.COMPLETED else "failed"
     task.audit_id = await governance.record_agent_run(
         task.agent_id, session_id=ctx.orchestration_id, stage=STAGE_SUBTASK, domain=task.domain, status=audit_status, query=ctx.query,
         response=(reply.text if reply is not None else "") or "", input_tokens=task.input_tokens, output_tokens=task.output_tokens,
-        thinking_tokens=task.thinking_tokens, tier=ctx.tier, model=council.COUNCIL_MODEL, error=task.error,
+        thinking_tokens=task.thinking_tokens, tier=ctx.tier, model=tier4_routing.active_model(council.COUNCIL_MODEL), error=task.error,
         cache_creation_input_tokens=task.cache_creation_input_tokens, cache_read_input_tokens=task.cache_read_input_tokens)
 
 
@@ -236,46 +237,51 @@ async def run_consultation(query: str, tier: str, *, session_id: str | None = No
     if not decomposition.viable:
         covered = ", ".join(t.agent_id.upper() for t in decomposition.subtasks) or "none"
         return _decline(session_id, tier, f"fewer than {decomposer.MIN_COVERED} domains are reachable at the {tier} tier ({covered})", plan)
-    ctx.subtasks = decomposition.subtasks
-    budget = council.Budget()
-    # GATE: the tier, then a FRESH kill-switch read, immediately before the sub-task calls.
-    decision = await governance.gate_stage(STAGE_SUBTASK, [t.agent_id for t in ctx.subtasks], tier=tier, log=ctx.stage_log)
-    for task in ctx.subtasks:
-        if task.agent_id in decision.blocked:
-            reason = decision.blocked[task.agent_id]
-            task.status, task.error = ctxmod.BLOCKED, reason
-            ctx.add_gap(task.domain, task.agent_id, reason, STAGE_SUBTASK)
-    runnable = [t for t in ctx.subtasks if t.agent_id in decision.allowed]
-    try:
-        budget.reserve(0, keep=len(runnable))  # all the sub-task calls must fit; a stage the budget cannot cover is a gap, not an overspend
-    except council.BudgetExceeded as exc:
-        for task in runnable:
-            task.status, task.error = ctxmod.NOT_RUN, f"budget: {exc}"
-            ctx.add_gap(task.domain, task.agent_id, ctxmod.GAP_BUDGET, STAGE_SUBTASK, str(exc)[:200])
-        runnable = []
-    await asyncio.gather(*(_run_subtask(ctx, t, budget) for t in runnable))
-    covered = ctx.completed()
-    if len(covered) < decomposer.MIN_COVERED:
-        status, delivery = FAILED, "failed"
-        reason = f"only {len(covered)} domain(s) answered (need {decomposer.MIN_COVERED})"
-    else:
-        # SYNTHESIS: the memo, in the SAME Budget the sub-tasks used. Not gated again (see the module docstring) and not wrapped: it never raises for an outcome, and a
-        # try/except here would be a second place deciding what a failure means. A failure is in ctx.synthesis and in ctx.gaps; the consultation still delivers.
-        await synthesize_report(ctx, budget=budget)
-        # QUALITY GATE: the COO checks the memo against the domain answers it was written from, in the SAME Budget. Like the synthesis it is unwrapped (it never raises for an
-        # outcome) and adds no kill-switch read of its own. When there is no memo (the synthesis failed) it is a no-op that leaves ctx.gate empty.
-        await run_quality_gate(ctx, budget=budget)
-        # DELIVERY, FAIL CLOSED: the memo goes out ONLY when the synthesis succeeded AND the gate passed. Anything else (a rejection, a gate that could not decide, no verdict at
-        # all) delivers the unmerged domain answers under a banner, and the consultation is PARTIAL, never DONE: DONE needs every reachable domain answered, no gap, AND the memo delivered.
-        synthesis_ok = (ctx.synthesis or {}).get("status") == "ok"
-        gate_passed = (ctx.gate or {}).get("status") == "passed"
-        memo_delivered = synthesis_ok and gate_passed
-        if synthesis_ok and not gate_passed:
-            ctx.synthesis["text"] = None  # a memo the gate did not pass must not ship, not even inside report["synthesis"] (the same state as a failed synthesis)
-        status = DONE if len(covered) == len(ctx.subtasks) and not ctx.gaps and memo_delivered else PARTIAL
-        delivery = DELIVERY_SYNTHESISED if memo_delivered else DELIVERY_UNSYNTHESISED
-        reason = None
+    # TIER 4 ROUTING (ENABLE_TIER4_ROUTING, default off): classified ONCE, here, after every decline above (a declined plan makes no model call, so it is neither classified nor audited). Off, route is None,
+    # the classifier does not run and every call below goes to council.COUNCIL_MODEL exactly as before. On, all of this consultation's calls (sub-tasks, synthesis, gate) go to the one model chosen.
+    route = await tier4_routing.classify(query, {"query_type": (plan.get("classification") or {}).get("query_type"), "agent_role": "consultation"})
+    with tier4_routing.routed_to(route["model"] if route else None):
+        ctx.subtasks = decomposition.subtasks
+        budget = council.Budget()
+        # GATE: the tier, then a FRESH kill-switch read, immediately before the sub-task calls.
+        decision = await governance.gate_stage(STAGE_SUBTASK, [t.agent_id for t in ctx.subtasks], tier=tier, log=ctx.stage_log)
+        for task in ctx.subtasks:
+            if task.agent_id in decision.blocked:
+                reason = decision.blocked[task.agent_id]
+                task.status, task.error = ctxmod.BLOCKED, reason
+                ctx.add_gap(task.domain, task.agent_id, reason, STAGE_SUBTASK)
+        runnable = [t for t in ctx.subtasks if t.agent_id in decision.allowed]
+        try:
+            budget.reserve(0, keep=len(runnable))  # all the sub-task calls must fit; a stage the budget cannot cover is a gap, not an overspend
+        except council.BudgetExceeded as exc:
+            for task in runnable:
+                task.status, task.error = ctxmod.NOT_RUN, f"budget: {exc}"
+                ctx.add_gap(task.domain, task.agent_id, ctxmod.GAP_BUDGET, STAGE_SUBTASK, str(exc)[:200])
+            runnable = []
+        await asyncio.gather(*(_run_subtask(ctx, t, budget) for t in runnable))
+        covered = ctx.completed()
+        if len(covered) < decomposer.MIN_COVERED:
+            status, delivery = FAILED, "failed"
+            reason = f"only {len(covered)} domain(s) answered (need {decomposer.MIN_COVERED})"
+        else:
+            # SYNTHESIS: the memo, in the SAME Budget the sub-tasks used. Not gated again (see the module docstring) and not wrapped: it never raises for an outcome, and a
+            # try/except here would be a second place deciding what a failure means. A failure is in ctx.synthesis and in ctx.gaps; the consultation still delivers.
+            await synthesize_report(ctx, budget=budget)
+            # QUALITY GATE: the COO checks the memo against the domain answers it was written from, in the SAME Budget. Like the synthesis it is unwrapped (it never raises for an
+            # outcome) and adds no kill-switch read of its own. When there is no memo (the synthesis failed) it is a no-op that leaves ctx.gate empty.
+            await run_quality_gate(ctx, budget=budget)
+            # DELIVERY, FAIL CLOSED: the memo goes out ONLY when the synthesis succeeded AND the gate passed. Anything else (a rejection, a gate that could not decide, no verdict at
+            # all) delivers the unmerged domain answers under a banner, and the consultation is PARTIAL, never DONE: DONE needs every reachable domain answered, no gap, AND the memo delivered.
+            synthesis_ok = (ctx.synthesis or {}).get("status") == "ok"
+            gate_passed = (ctx.gate or {}).get("status") == "passed"
+            memo_delivered = synthesis_ok and gate_passed
+            if synthesis_ok and not gate_passed:
+                ctx.synthesis["text"] = None  # a memo the gate did not pass must not ship, not even inside report["synthesis"] (the same state as a failed synthesis)
+            status = DONE if len(covered) == len(ctx.subtasks) and not ctx.gaps and memo_delivered else PARTIAL
+            delivery = DELIVERY_SYNTHESISED if memo_delivered else DELIVERY_UNSYNTHESISED
+            reason = None
     report = _report(ctx, status, delivery, reason, started)
+    report["tier4_routing"] = tier4_routing.report_view(route) if route else None  # None: routing is off and every call used COUNCIL_MODEL
     report["governance_audited"] = await governance.record_session(session_id, governance_details(ctx, status, delivery))
     _record_actual(plan, ctx, status)
     return report
