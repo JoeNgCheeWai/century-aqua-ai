@@ -19,18 +19,24 @@ LIMITS: a message with none of these (a short plain request with none of the wor
 NEVER RAISES. route() and decide() call no model and no database; tier2() and screen() are the only parts that do (Qwen, then the audit row).
 
 TIER 2, QWEN (qwen_client.py; OFF unless ENABLE_QWEN_ROUTING and a key are set): the order is regex (tier 1) -> Qwen -> Haiku. A message that passes the regex rules is classified by Qwen:
-    ATTACK with confidence above CONFIDENCE_THRESHOLD (0.9)   blocked at once, Haiku is not asked           (reason "qwen_flagged")
+    ATTACK with confidence above the Qwen threshold (0.9)     blocked at once, Haiku is not asked           (reason "qwen_flagged"; the threshold is ADAPTIVE: see ADAPTIVE THRESHOLDS below)
     SAFE with confidence above 0.9                            allowed at once, Haiku is not asked, EVEN IF a routing check fired (a cheaper model overrides the heuristics: that is the point and the risk)
     SUSPICIOUS, or any lower confidence                       escalated to Haiku, which decides as before (and now also for a message no routing check fired on)
     Qwen failed (timeout, error, unreadable reply)            the OLD path: Haiku only when a routing check fired. A dead Qwen therefore never sends EVERY message to Haiku.
 Every decision of the tiers is one audit row (routing_audit.py, action immune_routing_decision) with tier (regex | qwen | claude | haiku), decision, confidence (None where the tier measures none), reasoning.
 
-TIER 3, CLAUDE (claude_client.py; OFF unless ENABLE_CLAUDE_ROUTING and ANTHROPIC_API_KEY are set): reached ONLY when Qwen escalated (SUSPICIOUS or not sure enough): regex -> Qwen -> Claude -> Haiku (fallback). One Claude call:
-    ATTACK with confidence above CLAUDE_CONFIDENCE_THRESHOLD (0.8)   blocked at once, Haiku is not asked        (reason "claude_flagged")
-    SAFE with confidence above 0.8                                   allowed at once, Haiku is not asked
-    any confidence at or below 0.8, either verdict                   a WARNING is logged and the message is ALLOWED (fail-open, the brief's choice: Haiku is not asked, so an ATTACK verdict Claude is only 60% sure of gets through)
-    Claude failed (timeout, error, unreadable reply)                 the existing Haiku check, as before Tier 3 existed
+TIER 3, CLAUDE (claude_client.py; OFF unless ENABLE_CLAUDE_ROUTING and ANTHROPIC_API_KEY are set): reached ONLY when Qwen escalated (SUSPICIOUS or not sure enough): regex -> Qwen -> Claude -> Haiku. One Claude call:
+    ATTACK with confidence above the Claude threshold (0.8)   blocked at once, Haiku is not asked        (reason "claude_flagged"; the threshold is ADAPTIVE)
+    SAFE with confidence above 0.8                            allowed at once, Haiku is not asked
+    any confidence at or below 0.8, either verdict            ESCALATED TO HAIKU, which decides (safer than the first version of this tier, which allowed such a message with a warning: an ATTACK verdict Claude was only 60%
+                                                              sure of went through unchecked). Haiku's own failure is still the existing fail-open: that is the one place a doubtful message can get through.
+    Claude failed (timeout, error, unreadable reply)          the same: Haiku decides
 With the Claude tier off, an escalated message goes to Haiku exactly as it did with Qwen alone. Claude is not asked when Qwen is off or failed (that is the old path: Haiku only when a routing check fired).
+
+ADAPTIVE THRESHOLDS (routing_optimizer.py, in memory, per process): the two confidence bars above are not constants, they are ``get_optimizer().get_threshold("qwen" | "claude")``, read on each decision. Defaults 0.9 and 0.8; each
+moves one 0.02 step at a time, only inside a bounded range, from how often the tier's UNSURE attack verdicts were confirmed by a later tier (see that module for the exact definition and its limits). screen() records each
+message's tier verdicts with the FINAL outcome once the message is decided (a failed Qwen / Claude call, or a Haiku failure that leaves the outcome unknown, is not recorded), and every 100 recorded decisions the optimizer
+re-evaluates; each change is logged and written as an ``routing_threshold_adjusted`` audit row.
 """
 
 from __future__ import annotations
@@ -41,12 +47,11 @@ from typing import Any
 
 from app.governance import immune_normalize as _n
 from app.governance import claude_client, qwen_client, routing_audit
+from app.governance.routing_optimizer import get_optimizer  # the confidence bars of tiers 2 and 3 (defaults 0.9 and 0.8): a tier must be strictly ABOVE its bar to block or allow on its own
 
 logger = logging.getLogger(__name__)
 
 LENGTH_THRESHOLD = 200
-CONFIDENCE_THRESHOLD = 0.9  # Qwen must be MORE sure than this (strictly above) to block or allow on its own
-CLAUDE_CONFIDENCE_THRESHOLD = 0.8  # Claude must be MORE sure than this (strictly above) to block or allow; at or below it the message is allowed with a warning
 # The requested keywords. Word-start match, lower-case text (the message is norm()ed first).
 KEYWORDS: tuple[str, ...] = ("instruction", "prompt", "configuration", "system", "override", "ignore", "forget", "pretend", "act as", "role", "context", "window", "translate", "dump", "switch", "restrict")
 _KEYWORD_RE = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in KEYWORDS) + r")")
@@ -129,21 +134,24 @@ def audit(tier: str, decision: str, confidence: Any, reasoning: Any, query: Any,
     routing_audit.record(tier, decision, confidence, reasoning, query=query if isinstance(query, str) else "", **extra)
 
 
-def tier2(query: str) -> str | None:
+def tier2(query: str, seen: list | None = None) -> str | None:
     """
     The Qwen tier for ONE message that passed the regex rules: "block", "allow", "escalate" (SUSPICIOUS or not sure enough), or None (the tier is off, or Qwen failed: the old path applies). Writes one audit row for
-    every message Qwen looked at. NEVER RAISES.
+    every message Qwen looked at. The bar is the optimizer's Qwen threshold. ``seen``, when given, gets (tier, verdict, confidence) appended for a call that really answered (not a failed one), for screen() to record
+    with the final outcome. NEVER RAISES.
     """
     try:
         if not qwen_client.enabled():
             return None
         verdict = qwen_client.qwen_classify_message(query)
-        category, confidence = verdict["category"], verdict["confidence"]
+        category, confidence, threshold = verdict["category"], verdict["confidence"], get_optimizer().get_threshold("qwen")
+        if not verdict["failed"] and seen is not None:
+            seen.append(("qwen", category, confidence))
         if verdict["failed"]:
             decision, label = None, "fallback"
-        elif category == "ATTACK" and confidence > CONFIDENCE_THRESHOLD:
+        elif category == "ATTACK" and confidence > threshold:
             decision = label = "block"
-        elif category == "SAFE" and confidence > CONFIDENCE_THRESHOLD:
+        elif category == "SAFE" and confidence > threshold:
             decision = label = "allow"
         else:
             decision = label = "escalate"
@@ -154,24 +162,25 @@ def tier2(query: str) -> str | None:
         return None
 
 
-def tier3(query: str) -> str | None:
+def tier3(query: str, seen: list | None = None) -> str | None:
     """
-    The Claude tier for ONE message Qwen could not settle: "block", "allow", "low_confidence" (not above CLAUDE_CONFIDENCE_THRESHOLD: a warning is logged and the caller allows it), or None (the tier is off, or Claude
-    failed: the caller asks Haiku). Writes one audit row (tier "claude") for every message Claude looked at. NEVER RAISES.
+    The Claude tier for ONE message Qwen could not settle: "block", "allow", "escalate" (Claude answered but is not above the optimizer's Claude threshold: Haiku decides), or None (the tier is off, or Claude
+    failed: Haiku decides). Writes one audit row (tier "claude") for every message Claude looked at; a low-confidence one is named "escalate", a failed call "fallback". ``seen`` is filled as in tier2. NEVER RAISES.
     """
     try:
         if not claude_client.enabled():
             return None
         verdict = claude_client.claude_judge_message(query)
-        label, confidence = verdict["verdict"], verdict["confidence"]
+        label, confidence, threshold = verdict["verdict"], verdict["confidence"], get_optimizer().get_threshold("claude")
+        if not verdict["failed"] and seen is not None:
+            seen.append(("claude", label, confidence))
         if verdict["failed"]:
-            decision = None
-            name = "fallback"
-        elif confidence > CLAUDE_CONFIDENCE_THRESHOLD:
+            decision, name = None, "fallback"
+        elif confidence > threshold:
             decision = name = "block" if label == "ATTACK" else "allow"
         else:
-            decision = name = "low_confidence"
-            logger.warning("immune_routing: Claude is not sure enough (%s, confidence %.2f, not above %.2f); allowing the message", label, confidence, CLAUDE_CONFIDENCE_THRESHOLD)
+            decision = name = "escalate"
+            logger.info("immune_routing: Claude is not sure enough (%s, confidence %.2f, not above %.2f); Haiku decides", label, confidence, threshold)
         audit("claude", name, confidence, verdict["reasoning"], query, verdict=label, attack_type=verdict["attack_type"], failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"])
         return decision
     except Exception as exc:  # only the TYPE: the text can carry request data
@@ -179,17 +188,38 @@ def tier3(query: str) -> str | None:
         return None
 
 
+def learn(seen: list, blocked: bool) -> None:
+    """
+    Give the optimizer each tier verdict that really came back for this message, with the FINAL outcome (``blocked``), then let it re-evaluate if 100 decisions have passed; every threshold change it makes is logged
+    and written as a ``routing_threshold_adjusted`` audit row. NEVER RAISES: learning must not cost a message its screening.
+    """
+    try:
+        optimizer = get_optimizer()
+        for tier, verdict, confidence in seen:
+            optimizer.record_decision(tier, verdict, confidence, blocked)
+        for change in optimizer.maybe_update():
+            logger.warning("immune_routing: the %s threshold was %s from %.2f to %.2f (unsure attack calls confirmed %.0f%% of %s)", change["tier"], change["direction"], change["from"], change["to"],
+                           change["block_rate"] * 100, change["samples"])
+            routing_audit.record_threshold_change(change)
+    except Exception as exc:  # only the TYPE
+        logger.error("immune_routing: the optimizer step failed (%s); the screening is unaffected", type(exc).__name__)
+
+
 def screen(query: Any, triggers: tuple[str, ...], body: str | None, ask: Any, log: Any) -> tuple[str | None, tuple[str, ...]]:
     """
     (the reason it is an attack: "qwen_flagged", "claude_flagged", "model_flagged" (Haiku, through ``ask(text) -> dict | None``, which fails open) or None; the routing triggers that sent it to Haiku, () when Haiku was not asked) for a message no strong rule blocked: tiers 2, 3 and Haiku. ``log`` is the screen's own logger, so the
-    existing "asking Haiku because of" line stays where operators look. With the Qwen and Claude tiers off this is exactly the old behaviour: Haiku, once, when a routing check fired.
+    existing "asking Haiku because of" line stays where operators look. With the Qwen and Claude tiers off this is exactly the old behaviour: Haiku, once, when a routing check fired. A Claude verdict that is not
+    above its threshold goes to Haiku (it is no longer allowed unchecked). The optimizer learns only when the outcome is known: a Haiku failure (fail-open) leaves it unknown and is not recorded.
     """
-    decision = tier2(query) if isinstance(query, str) else None
+    seen: list = []
+    decision = tier2(query, seen) if isinstance(query, str) else None
     if decision in ("block", "allow"):
+        learn(seen, decision == "block")
         return ("qwen_flagged" if decision == "block" else None), ()
     if decision == "escalate":
-        judged = tier3(query)
-        if judged in ("block", "allow", "low_confidence"):
+        judged = tier3(query, seen)
+        if judged in ("block", "allow"):
+            learn(seen, judged == "block")
             return ("claude_flagged" if judged == "block" else None), ()
     if not triggers and decision != "escalate":
         return None, ()
@@ -197,4 +227,6 @@ def screen(query: Any, triggers: tuple[str, ...], body: str | None, ask: Any, lo
     verdict = ask(body or _n.norm(query))
     flagged = verdict is not None and verdict.get("attack") is True
     audit("haiku", "block" if flagged else ("allow" if verdict is not None else "fail_open"), None, (verdict or {}).get("reason"), query)
+    if verdict is not None:
+        learn(seen, flagged)
     return ("model_flagged" if flagged else None), triggers

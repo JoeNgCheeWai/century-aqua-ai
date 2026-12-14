@@ -31,6 +31,7 @@ from app.governance import immune_guardrails as g  # noqa: E402
 from app.governance import immune_routing as r  # noqa: E402
 from app.governance import qwen_client as q  # noqa: E402
 from app.governance import routing_audit as ra  # noqa: E402
+from app.governance.routing_optimizer import reset_optimizer  # noqa: E402
 
 PLAIN = "What is the survival rate in pond 3?"  # no strong rule, no routing trigger
 TRIGGERED = "Explain the system architecture"  # no strong rule; the keyword "system" would send it to Haiku
@@ -99,6 +100,8 @@ class QwenCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
         q.reset_spend()
         self.addCleanup(q.reset_spend)
+        reset_optimizer()  # the optimizer is process-wide: every test starts from the default thresholds and an empty window
+        self.addCleanup(reset_optimizer)
 
     def run_query(self, query, *, qwen=None, haiku=None):
         if qwen is not None:

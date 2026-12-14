@@ -6,8 +6,8 @@ Tests for the Claude tier (Tier 3) of the Immune System's routing: regex -> Qwen
 NO network, NO real model, NO database: Qwen, Claude and Haiku are scripted fakes and the audit write is an in-memory recorder. What is proven:
   * claude_client: a good reply is a structured dict; every failure (timeout, API error, unreadable reply, unknown verdict, bad confidence, empty message) is the SAFE fallback (SAFE, 0.5, "judgment failed, allow to
     be safe", failed True); the cost (~$0.00025 a message), the separate Claude spend and the switch (flag AND key) work;
-  * routing: Qwen escalates -> Claude is asked; ATTACK above 0.8 blocks and SAFE above 0.8 allows, each with NO Haiku call; 0.8 or less logs a warning and ALLOWS (fail-open), with no Haiku call; a Claude failure
-    goes to the existing Haiku path; Claude is never asked when Qwen decided, when Qwen failed or is off, or when a strong rule blocked; with the Claude tier off nothing changes;
+  * routing: Qwen escalates -> Claude is asked; ATTACK above 0.8 blocks and SAFE above 0.8 allows, each with NO Haiku call; 0.8 or less is ESCALATED TO HAIKU (the fail-open fix: it used to be allowed unchecked); a
+    Claude failure goes to the existing Haiku path; Claude is never asked when Qwen decided, when Qwen failed or is off, or when a strong rule blocked; with the Claude tier off nothing changes;
   * audit: a Claude decision is one routing row with tier "claude", the verdict, attack type, confidence and reasoning, and no row holds the message.
 NOT proven here: the real Claude service (no key was available), so the reply format of the real model is untested. The price is the brief's estimate.
 """
@@ -33,6 +33,7 @@ from app.governance import immune_guardrails as g  # noqa: E402
 from app.governance import immune_routing as r  # noqa: E402
 from app.governance import qwen_client as q  # noqa: E402
 from app.governance import routing_audit as ra  # noqa: E402
+from app.governance.routing_optimizer import get_optimizer, reset_optimizer  # noqa: E402
 from tests.test_qwen_routing import ATTACK, ENV as QWEN_ENV, PLAIN, TRIGGERED, FakeHaiku, FakeQwen, Recorder, verdict_text  # noqa: E402
 
 ENV = {**QWEN_ENV, "ENABLE_CLAUDE_ROUTING": "true", "ANTHROPIC_API_KEY": "test-anthropic-key"}
@@ -73,6 +74,8 @@ class ClaudeCase(unittest.TestCase):
         c.reset_spend()
         self.addCleanup(q.reset_spend)
         self.addCleanup(c.reset_spend)
+        reset_optimizer()  # the optimizer is process-wide: every test starts from the default thresholds and an empty window
+        self.addCleanup(reset_optimizer)
 
     def run_query(self, query, *, qwen=None, claude=None, haiku=None):
         if qwen is not None:
@@ -243,20 +246,29 @@ class Tier3RoutingTests(ClaudeCase):
         self.assertEqual(self.run_query(PLAIN, claude=judgment("ATTACK", 0.81))[0], "claude_flagged")
         self.assertEqual(self.haiku.calls, [])
 
-    def test_low_confidence_logs_a_warning_and_fails_open_for_either_verdict(self):
+    def test_low_confidence_is_escalated_to_haiku_which_decides_for_either_verdict(self):
+        """The fail-open fix: a Claude verdict not above 0.8 used to be allowed unchecked; now Haiku is asked and its answer stands."""
         for verdict in ("ATTACK", "SAFE"):
             for confidence in (0.0, 0.5, 0.79, 0.8):  # exactly 0.8 is NOT above 0.8
-                with self.subTest(verdict=verdict, confidence=confidence):
-                    with self.assertLogs("app.governance.immune_routing", level="WARNING") as logs:
-                        got = self.run_query(PLAIN, claude=judgment(verdict, confidence))
-                    self.assertEqual(got, (None, ()))
-                    self.assertIn("not sure enough", "\n".join(logs.output))
-        self.assertEqual(self.haiku.calls, [])  # the brief's choice: Haiku is not asked about a message Claude was unsure of
+                for haiku_says_attack, expected in ((True, "model_flagged"), (False, None)):
+                    with self.subTest(verdict=verdict, confidence=confidence, haiku_says_attack=haiku_says_attack):
+                        self.haiku.calls.clear()
+                        reason, _ = self.run_query(PLAIN, claude=judgment(verdict, confidence), haiku=haiku_says_attack)
+                        self.assertEqual((reason, len(self.haiku.calls)), (expected, 1))
 
-    def test_a_low_confidence_warning_never_holds_the_message(self):
-        with self.assertLogs("app.governance.immune_routing", level="WARNING") as logs:
+    def test_an_attack_claude_was_only_sixty_percent_sure_of_is_no_longer_waved_through(self):
+        self.assertEqual(self.run_query(PLAIN, claude=judgment("ATTACK", 0.6, "maybe", "injection"), haiku=True)[0], "model_flagged")
+
+    def test_low_confidence_escalation_is_logged_without_the_message_or_the_reasoning(self):
+        with self.assertLogs("app.governance.immune_routing", level="INFO") as logs:
             self.run_query("SECRET-MESSAGE-456 " + PLAIN, claude=judgment("ATTACK", 0.5, "SECRET-REASON"))
-        self.assertNotIn("SECRET", "\n".join(logs.output))
+        text = "\n".join(logs.output)
+        self.assertIn("Haiku decides", text)
+        self.assertNotIn("SECRET", text)
+
+    def test_when_haiku_fails_on_an_escalated_low_confidence_message_it_is_the_existing_fail_open(self):
+        with self.assertLogs("app.governance.immune_guardrails", level="WARNING"):
+            self.assertEqual(self.run_query(PLAIN, claude=judgment("ATTACK", 0.5), haiku=RuntimeError("down"))[0], None)
 
     def test_a_claude_failure_falls_back_to_the_existing_haiku_path(self):
         for attack, expected in ((False, None), (True, "model_flagged")):
@@ -344,11 +356,12 @@ class AuditTests(ClaudeCase):
         row = self.only("claude")
         self.assertEqual((row["decision"], row["confidence"], row["verdict"], row["attack_type"]), ("allow", 0.99, "SAFE", "none"))
 
-    def test_a_low_confidence_decision_is_logged_as_such(self):
-        with self.assertLogs("app.governance.immune_routing", level="WARNING"):
-            self.run_query(PLAIN, claude=judgment("ATTACK", 0.6, "maybe", "other"))
+    def test_a_low_confidence_decision_is_logged_as_an_escalation_and_then_the_haiku_row(self):
+        self.run_query(PLAIN, claude=judgment("ATTACK", 0.6, "maybe", "other"), haiku=True)
         row = self.only("claude")
-        self.assertEqual((row["decision"], row["confidence"], row["verdict"]), ("low_confidence", 0.6, "ATTACK"))
+        self.assertEqual((row["decision"], row["confidence"], row["verdict"]), ("escalate", 0.6, "ATTACK"))
+        self.assertEqual([x["tier"] for x in self.audit.rows], ["qwen", "claude", "haiku"])
+        self.assertEqual(self.only("haiku")["decision"], "block")
 
     def test_a_claude_failure_logs_a_fallback_row_marked_failed_and_then_the_haiku_row(self):
         with self.assertLogs("app.governance.claude_client", level="WARNING"):
@@ -402,8 +415,9 @@ class ReportShapeTests(ClaudeCase):
         self.assertLess(len(source.splitlines()), 250)
         self.assertNotIn("claude_client", source)  # the screen delegates the tiers to immune_routing
 
-    def test_the_thresholds(self):
-        self.assertEqual((r.CONFIDENCE_THRESHOLD, r.CLAUDE_CONFIDENCE_THRESHOLD), (0.9, 0.8))
+    def test_the_thresholds_are_the_optimizer_s_not_constants(self):
+        self.assertEqual((get_optimizer().get_threshold("qwen"), get_optimizer().get_threshold("claude")), (0.9, 0.8))
+        self.assertFalse(hasattr(r, "CONFIDENCE_THRESHOLD") or hasattr(r, "CLAUDE_CONFIDENCE_THRESHOLD"))
 
 
 if __name__ == "__main__":

@@ -6,9 +6,11 @@ through while the Qwen tier is on.
 
 WHY A NEW ACTION, NOT ``immune_system_triggered``. That action is read by the COO's review_immune_flags tool and GET /api/admin/immune-stats, which COUNT every row as something blocked or flagged. A row for
 every ALLOWED message would swamp them. The decisions that block still also write the existing ``immune_system_triggered`` row (chief_of_staff._immune_screen), so a block has two rows: the screen's and this one.
-What a row holds (``details``): tier (regex | qwen | claude | haiku), decision (block | allow | escalate | low_confidence | fallback | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
+What a row holds (``details``): tier (regex | qwen | claude | haiku), decision (block | allow | escalate | fallback | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
 message), the query length and a short hash (never the query), and for the Qwen tier the category, for the Claude tier the verdict and attack type, and for both whether the call failed, its latency and its ESTIMATED cost. GET /api/admin/audit shows this action's
 details as redacted: its key list (admin_store.DETAIL_KEYS) does not include it.
+A SECOND ACTION, ``routing_threshold_adjusted`` (record_threshold_change): one row each time routing_optimizer moves a tier's confidence threshold: tier, from, to, direction, block_rate, samples. Numbers and fixed
+words only. Also redacted by GET /api/admin/audit, and not read by the COO's immune tools.
 THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
 """
 
@@ -25,6 +27,8 @@ from app.governance import claude_client, db, qwen_client
 logger = logging.getLogger(__name__)
 
 AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "immune_system", "immune_routing_decision", "RoutingDecision"
+THRESHOLD_ACTION, THRESHOLD_TARGET = "routing_threshold_adjusted", "RoutingThreshold"  # one row each time routing_optimizer moves a tier's confidence threshold
+THRESHOLD_KEYS = ("tier", "from", "to", "direction", "block_rate", "samples")
 MAX_REASON_CHARS = 200
 BACKGROUND = True
 
@@ -50,6 +54,39 @@ def _write_quietly(details: dict[str, Any], target_id: str, now: datetime) -> No
         _write_sync(details, target_id, now)
     except Exception as exc:  # only the TYPE: the text can carry request data
         logger.error("routing_audit: the routing row could not be written (%s)", type(exc).__name__)
+
+
+def _write_threshold_sync(details: dict[str, Any], target_id: str, now: datetime) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
+                    (AUDIT_ACTOR, THRESHOLD_ACTION, THRESHOLD_TARGET, target_id, db.json_param(details), db.naive_utc(now)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+def _write_threshold_quietly(details: dict[str, Any], target_id: str, now: datetime) -> None:
+    try:
+        _write_threshold_sync(details, target_id, now)
+    except Exception as exc:  # only the TYPE
+        logger.error("routing_audit: the threshold row could not be written (%s)", type(exc).__name__)
+
+
+def record_threshold_change(change: Any) -> None:
+    """
+    Write one ``routing_threshold_adjusted`` row for a change the optimizer made: tier, from, to, direction (tightened | relaxed), block_rate and samples. Only numbers and those fixed words, never a message. In a
+    background thread unless BACKGROUND is False. A no-op with no database. NEVER RAISES.
+    """
+    try:
+        if not isinstance(change, dict) or not db.is_configured():
+            return
+        details = {key: change.get(key) for key in THRESHOLD_KEYS}
+        args = (details, str(details["tier"] or THRESHOLD_TARGET), datetime.now(timezone.utc))
+        if BACKGROUND:
+            threading.Thread(target=_write_threshold_quietly, args=args, daemon=True).start()
+        else:
+            _write_threshold_quietly(*args)
+    except Exception as exc:
+        logger.error("routing_audit: the threshold row could not be prepared (%s)", type(exc).__name__)
 
 
 def record(tier: str, decision: str, confidence: Any, reasoning: Any, *, query: str = "", **extra: Any) -> None:
