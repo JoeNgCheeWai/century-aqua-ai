@@ -37,6 +37,14 @@ ADAPTIVE THRESHOLDS (routing_optimizer.py, in memory, per process): the two conf
 moves one 0.02 step at a time, only inside a bounded range, from how often the tier's UNSURE attack verdicts were confirmed by a later tier (see that module for the exact definition and its limits). screen() records each
 message's tier verdicts with the FINAL outcome once the message is decided (a failed Qwen / Claude call, or a Haiku failure that leaves the outcome unknown, is not recorded), and every 100 recorded decisions the optimizer
 re-evaluates; each change is logged and written as an ``routing_threshold_adjusted`` audit row.
+
+COST GOVERNANCE (cost_governance.py, in memory, per process): BEFORE Qwen or Claude is called the governor is asked whether one more call fits the budget (the model's daily limit, the all-models daily and monthly limits) and
+whether the tier is switched on (by COST_DISABLE_ON_EXCEEDED, or by the CoS tool disable_routing_tier). A tier that may not be called is SKIPPED and falls through:
+    Qwen skipped     the OLD path, exactly as if Qwen had failed: Haiku only when a routing check fired (it does NOT jump to Claude, the dearer tier). Claude is not asked either, since it only follows an escalation.
+    Claude skipped   Haiku decides, exactly as if Claude had failed.
+    Haiku            is METERED but NEVER skipped: it is the fail-safe, and refusing it would let a doubtful message through unchecked. So total spend can pass the budget because of Haiku.
+Every skip is one routing audit row (decision "budget_skip", the reason: disabled | model_daily | daily | monthly). AFTER each call the cost is recorded (Qwen's and Claude's own estimates; Haiku a flat estimate) and the
+tier's spend so far today is on its routing audit row (``spend_today_usd``): the spend is audited through the decision's own row, not a row of its own. A call that never got a reply costs, and is counted as, nothing.
 """
 
 from __future__ import annotations
@@ -47,6 +55,7 @@ from typing import Any
 
 from app.governance import immune_normalize as _n
 from app.governance import claude_client, qwen_client, routing_audit
+from app.governance.cost_governance import HAIKU_COST_PER_CHECK_USD, get_cost_governor  # what each tier costs, and whether it may be called at all today
 from app.governance.routing_optimizer import get_optimizer  # the confidence bars of tiers 2 and 3 (defaults 0.9 and 0.8): a tier must be strictly ABOVE its bar to block or allow on its own
 
 logger = logging.getLogger(__name__)
@@ -134,6 +143,31 @@ def audit(tier: str, decision: str, confidence: Any, reasoning: Any, query: Any,
     routing_audit.record(tier, decision, confidence, reasoning, query=query if isinstance(query, str) else "", **extra)
 
 
+def _within_budget(model: str, estimate: float, query: Any) -> bool:
+    """Ask the cost governor whether one more call of ``model`` fits its budget and the model is on. A refusal is one routing audit row (decision "budget_skip", reason a fixed word). NEVER RAISES: if the governor fails the call is allowed."""
+    try:
+        allowed, why = get_cost_governor().check(model, estimate)
+    except Exception as exc:  # only the TYPE
+        logger.error("immune_routing: the budget check failed (%s); the call is allowed", type(exc).__name__)
+        return True
+    if not allowed:
+        audit(model, "budget_skip", None, why, query)
+    return allowed
+
+
+def _spent(model: str, cost: Any) -> float | None:
+    """Record what one call cost and return the model's spend so far today (None when nothing was recorded: no cost, or the governor failed). NEVER RAISES."""
+    try:
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost <= 0:
+            return None
+        governor = get_cost_governor()
+        governor.record_spend(model, cost)
+        return governor.spend_today(model)
+    except Exception as exc:  # only the TYPE
+        logger.error("immune_routing: the spend could not be recorded (%s)", type(exc).__name__)
+        return None
+
+
 def tier2(query: str, seen: list | None = None) -> str | None:
     """
     The Qwen tier for ONE message that passed the regex rules: "block", "allow", "escalate" (SUSPICIOUS or not sure enough), or None (the tier is off, or Qwen failed: the old path applies). Writes one audit row for
@@ -141,9 +175,10 @@ def tier2(query: str, seen: list | None = None) -> str | None:
     with the final outcome. NEVER RAISES.
     """
     try:
-        if not qwen_client.enabled():
-            return None
+        if not qwen_client.enabled() or not _within_budget("qwen", qwen_client.FALLBACK_COST_PER_MESSAGE_USD, query):
+            return None  # off, or over budget / switched off: the old path applies
         verdict = qwen_client.qwen_classify_message(query)
+        spent = _spent("qwen", verdict["cost_usd"])
         category, confidence, threshold = verdict["category"], verdict["confidence"], get_optimizer().get_threshold("qwen")
         if not verdict["failed"] and seen is not None:
             seen.append(("qwen", category, confidence))
@@ -155,7 +190,7 @@ def tier2(query: str, seen: list | None = None) -> str | None:
             decision = label = "allow"
         else:
             decision = label = "escalate"
-        audit("qwen", label, confidence, verdict["reasoning"], query, category=category, failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"])
+        audit("qwen", label, confidence, verdict["reasoning"], query, category=category, failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"], spend_today_usd=spent)
         return decision
     except Exception as exc:  # only the TYPE: the text can carry request data
         logger.error("immune_routing: the Qwen tier failed (%s); the old path applies", type(exc).__name__)
@@ -168,9 +203,10 @@ def tier3(query: str, seen: list | None = None) -> str | None:
     failed: Haiku decides). Writes one audit row (tier "claude") for every message Claude looked at; a low-confidence one is named "escalate", a failed call "fallback". ``seen`` is filled as in tier2. NEVER RAISES.
     """
     try:
-        if not claude_client.enabled():
-            return None
+        if not claude_client.enabled() or not _within_budget("claude", claude_client.COST_PER_MESSAGE_USD, query):
+            return None  # off, or over budget / switched off: Haiku decides
         verdict = claude_client.claude_judge_message(query)
+        spent = _spent("claude", verdict["cost_usd"])
         label, confidence, threshold = verdict["verdict"], verdict["confidence"], get_optimizer().get_threshold("claude")
         if not verdict["failed"] and seen is not None:
             seen.append(("claude", label, confidence))
@@ -181,7 +217,8 @@ def tier3(query: str, seen: list | None = None) -> str | None:
         else:
             decision = name = "escalate"
             logger.info("immune_routing: Claude is not sure enough (%s, confidence %.2f, not above %.2f); Haiku decides", label, confidence, threshold)
-        audit("claude", name, confidence, verdict["reasoning"], query, verdict=label, attack_type=verdict["attack_type"], failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"])
+        audit("claude", name, confidence, verdict["reasoning"], query, verdict=label, attack_type=verdict["attack_type"], failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"],
+              spend_today_usd=spent)
         return decision
     except Exception as exc:  # only the TYPE: the text can carry request data
         logger.error("immune_routing: the Claude tier failed (%s); Haiku decides", type(exc).__name__)
@@ -226,7 +263,8 @@ def screen(query: Any, triggers: tuple[str, ...], body: str | None, ask: Any, lo
     log.info("immune_guardrails: asking Haiku because of: %s", ", ".join(triggers) or "qwen_escalation")
     verdict = ask(body or _n.norm(query))
     flagged = verdict is not None and verdict.get("attack") is True
-    audit("haiku", "block" if flagged else ("allow" if verdict is not None else "fail_open"), None, (verdict or {}).get("reason"), query)
+    spent = _spent("haiku", HAIKU_COST_PER_CHECK_USD) if verdict is not None else None  # metered, never refused: Haiku is the fail-safe. A failed check costs nothing here.
+    audit("haiku", "block" if flagged else ("allow" if verdict is not None else "fail_open"), None, (verdict or {}).get("reason"), query, spend_today_usd=spent)
     if verdict is not None:
         learn(seen, flagged)
     return ("model_flagged" if flagged else None), triggers

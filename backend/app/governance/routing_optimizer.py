@@ -156,6 +156,12 @@ class RoutingOptimizer:
         with self._lock:
             return [dict(change) for change in self._history]
 
+    def get_stats(self) -> dict[str, Any]:
+        """Everything the CoS's cost report needs in one call: {thresholds: {tier: bar}, defaults, tiers: {tier: stats(tier)}, adjustments: history()}. Every tier that has a threshold is listed, seen or not."""
+        with self._lock:
+            tiers = sorted(set(self._thresholds) | set(self._stats))
+            return {"thresholds": dict(self._thresholds), "defaults": dict(self._defaults), "tiers": {tier: self.stats(tier) for tier in tiers}, "adjustments": self.history()}
+
 
 _optimizer: RoutingOptimizer | None = None
 _singleton_lock = threading.Lock()

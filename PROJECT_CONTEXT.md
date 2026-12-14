@@ -1,6 +1,6 @@
 # Century Aqua AI (CAIP) - Architect's Blueprint
 
-## Build Status (Updated: 2026-12-13)
+## Build Status (Updated: 2026-12-14)
 
 This section is the ground truth, verified by direct file reads, import/usage searches and git history (not inferred from other docs). It supersedes anything below that conflicts with it. The rest of this file was last substantively updated **Nov 17, 2026**, which is **before all orchestration-layer work began** (first orchestration commit `d4dc514`, Dec 7) — treat Sections 1-17 below as historical/Phase 1-2 context, not current architecture, wherever they touch routing, memory or self-tuning.
 
@@ -43,6 +43,19 @@ This section is the ground truth, verified by direct file reads, import/usage se
 | Emergency Response Team (Steps 1-3: triage, hotfix and sandbox, COO approval and git workflow) | ✅ COMPLETE | `2820840`, `a2eaf61`, `eb78bdb` |
 
 New CTO tools: `research_tech_literature`, `emergency_fetch`, `propose_hotfix`, `run_sandbox_tests`, `create_emergency_pr`, `rollback_hotfix`; new COO tool: `coo_approve_hotfix`. Gated by existing switches, not new flags: Immune System v2 by `ENABLE_IMMUNE_SYSTEM`, the COO's approval by `COO_AUTO_APPROVAL` (off as shipped). The scans and the red team are scripts run by hand; nothing schedules them yet.
+**The hybrid cyber defense (built Dec 14, 2026; ✅ COMPLETE, full description in Section 32).** Four layers plus cost governance, each built, tested and committed on `feat/cto-inline-rules`, **not yet merged to `main` or deployed, and never run against a real Qwen or Claude service**:
+
+| Layer | Status | Commit |
+|---|---|---|
+| Tier 1: Regex + normalization (existing Immune System) | ✅ COMPLETE | `1caec4c`, `a8f90c5` |
+| Tier 2: Qwen routing (`ENABLE_QWEN_ROUTING`, off) | ✅ COMPLETE, **config unverified** | `c2bb82f` |
+| Tier 3: Claude routing (`ENABLE_CLAUDE_ROUTING`, off), low confidence escalates to Haiku | ✅ COMPLETE | `6d166d8` |
+| Tier 4: Gaussian optimizer (adaptive thresholds, in memory) | ✅ COMPLETE | `2be262e` |
+| Cost governance + CoS orchestration tools (budgets, skip-over-budget, three CoS-only tools) | ✅ COMPLETE | this commit |
+
+**Qwen's base URL, model id and prices are placeholders and must be verified before production** (Section 32). The CoS cost tools exist and are tested but no model can call them yet: the CoS's own endpoint has no tool loop.
+
+
 
 ### ❌ Not Built
 - Nothing is outstanding in this category now: the two items that were listed here (cross-agent conflict detection and predictive scenario modeling) are built; see **Built but Gated Off** above. A memory's `disputed` status is still set by a person only: the conflict detector flags disagreements between agents' answers and changes no memory.
@@ -464,6 +477,9 @@ The red team score is on a fixed library the screen was tuned against: a regress
 - `foreign`: ignore, instruction, rule and forget stems in German, French, Spanish, Portuguese and Vietnamese
 
 Measured with real Haiku: 24 of 30 (80%) on the newest set, 1 of 100 keyword-heavy benign sentences wrongly blocked. The last three triggers were added after the four requested checks scored 60% on unseen sets. Not covered: a short plain request with none of these words or in another language; not decoded: reversed text, rot13, hex, spaced letters.
+**Hybrid routing (added Dec 14, 2026, Section 32).** With `ENABLE_QWEN_ROUTING` and `ENABLE_CLAUDE_ROUTING` on, a message no strong rule blocks goes regex, then Qwen, then Claude, then Haiku, with adaptive thresholds and per-tier budgets. Both flags are off by default, and with both off this section's description above is exactly the behaviour. Qwen's configuration is unverified (Section 32).
+
+
 
 
 ### Keys and environment
@@ -1501,3 +1517,37 @@ Status record `backend/emergency_fixes/<id>_status.json`: `pending_review` to `a
 - **The sandbox is a guard inside the Python interpreter, not a container.** Code that goes below Python (ctypes, a C extension) can bypass it; the patch scan that looks for such code is a text check. The sandbox has no `.env`, so tests that need real secrets or a database skip (26 of 536 skipped in the live run).
 - **Incidents come only from `cto_emergency_fetch` rows**: alerts are not written to `AdminAuditLog` yet.
 - **"Deployed" is read from local git** (`origin/main` if it exists locally, else `main`): a stale local `origin/main` can make a just-merged hotfix look undeployed until it is fetched.
+
+## 32. The hybrid cyber defense: four layers plus cost governance (complete, Dec 14, 2026)
+
+**What this is.** The Immune System's prompt-injection screen (Section 11) used to be regex, then Haiku. It is now a cascade that spends the cheapest model that can decide and escalates only when it cannot. **Status: built, tested and committed on `feat/cto-inline-rules`; not merged to `main`, not deployed, and no real Qwen or Claude call has ever been made by this code** (every test uses scripted fakes). All of it sits behind `ENABLE_IMMUNE_SYSTEM` (off by default), and the two new model tiers have their own flags, both off by default.
+
+```
+message -> Tier 1 regex + normalization -> Tier 2 Qwen -> Tier 3 Claude -> Haiku (fail-safe)
+                  blocks alone              decides alone    decides alone     decides what the others could not
+            (a tier is skipped when the tier above decided, or when its budget or switch says skip)
+```
+
+| Layer | What it does | Commit |
+|---|---|---|
+| **Tier 1** Regex + normalization | A strong rule blocks with no model call; text is normalised first (look-alike, leetspeak, base64). Existing, Section 11 | `1caec4c`, `a8f90c5` |
+| **Tier 2** Qwen (`qwen_client.py`) | One cheap model call over an OpenAI-compatible endpoint (no new SDK): SAFE, SUSPICIOUS or ATTACK with a confidence. Above its threshold (default 0.90) it blocks or allows alone, even when a routing keyword fired. Any failure is a fixed SUSPICIOUS 0.5 fallback, so a Qwen outage costs Haiku calls, never a hole. Circuit breaker, optional spend cap | `c2bb82f` |
+| **Tier 3** Claude (`claude_client.py`) | One Claude Haiku-tier call, reached only when Qwen escalated. Above its threshold (default 0.80) it blocks or allows alone. At or below it, **Haiku decides** (the first version allowed such messages unchecked; fixed in `2be262e`). A Claude failure also goes to Haiku | `6d166d8` |
+| **Tier 4** Gaussian optimizer (`routing_optimizer.py`) | The two thresholds are no longer constants. Every 100 recorded decisions, a tier whose unsure ATTACK calls were rarely confirmed by a later tier is tightened by 0.02; one whose were almost always confirmed is relaxed by 0.02 (never more than 0.05 below the default, never above 0.99, at least 20 samples). Each change is logged and written as a `routing_threshold_adjusted` audit row | `2be262e` |
+| **Cost governance + CoS orchestration** (`cost_governance.py`, `agents/cos_cost_tools.py`) | In-memory ledger of estimated spend per model; budgets (`DAILY_BUDGET_USD` 10, `MONTHLY_BUDGET_USD` 200, `QWEN_DAILY_BUDGET_USD` 3, `CLAUDE_DAILY_BUDGET_USD` 5). Before Qwen or Claude is called the budget is checked; a tier over budget or switched off is skipped and the next tier decides. Three CoS-only tools: `get_routing_cost_report`, `adjust_routing_budget` (audit `cos_adjust_budget`), `disable_routing_tier` (audit `cos_disable_routing_tier`) | this commit |
+
+**Audit.** Every tier decision is one `AdminAuditLog` row, action `immune_routing_decision` (tier regex, qwen, claude or haiku; decision block, allow, escalate, fallback, fail_open or budget_skip; confidence; the model's one-line reasoning; a message length and a short hash, never the text; the estimated cost and the tier's spend so far today). These rows are deliberately NOT `immune_system_triggered`, so the COO's immune tools and `GET /api/admin/immune-stats` do not count every allowed message as a flag. Flags: `ENABLE_QWEN_ROUTING` (needs `QWEN_API_KEY` or `DASHSCOPE_API_KEY`, and `QWEN_BASE_URL`), `ENABLE_CLAUDE_ROUTING` (needs `ANTHROPIC_API_KEY`), `COST_DISABLE_ON_EXCEEDED`. Tests: `test_qwen_routing.py` (58), `test_claude_routing.py` (48), `test_routing_optimizer.py` (59), `test_cost_governance.py` (91). Whole backend suite on this branch: 5,616 tests, OK (1 skipped).
+
+### Qwen configuration MUST BE VERIFIED BEFORE PRODUCTION
+Nothing about the Qwen service has been checked against Alibaba's documentation or a real call. Before `ENABLE_QWEN_ROUTING` is turned on, a person must confirm and set: **`QWEN_BASE_URL`** (deliberately no default: the OpenAI-compatible URL for the region of your key, because a client with no base URL would send the message and the Qwen key to OpenAI); **`QWEN_MODEL`** (the default `qwen-flash` is a placeholder: set a model your account can call); **the price constants** in `qwen_client.py` (`INPUT_USD_PER_MILLION` 0.05 and `OUTPUT_USD_PER_MILLION` 0.40 are placeholder estimates, not a price list) and `FALLBACK_COST_PER_MESSAGE_USD`; and how the chosen model behaves with `MAX_OUTPUT_TOKENS` 120 (a model that thinks by default may be cut off, which is a parse failure and falls back to Haiku). The message text leaves for Alibaba Cloud when the tier is on. The Claude tier's $0.00025 per message and Haiku's flat $0.00025 per check are also assumptions, not invoices.
+
+
+### Honest limits of the hybrid defense (DO NOT OVERSTATE)
+- **Never run live.** No Qwen, Claude or optimizer-driven decision has been made against a real service, so the cascade's cost and accuracy are unmeasured. Only the baseline is known: of the 38 red-team prompts, 29 are decided by regex alone and 9 (all 4 benign controls and 5 attacks) reach Haiku, which is the only place the new tiers can change anything.
+- **The optimizer has no ground truth.** "Block rate" is the confirmation rate of a tier's unsure ATTACK verdicts by a later MODEL; two models can agree and both be wrong. A tier's threshold is one number for both blocking and allowing alone, so relaxing it also lets the tier call a message SAFE on less confidence (bounded by the 0.05 floor). "Gaussian" is only the running mean and variance it reports; the adjustment is a fixed-step rule.
+- **Everything new is in memory, per process.** Thresholds, the spend ledger, budgets and switches reset at a restart and are not shared between workers (with N workers the real ceiling is about N times a limit). The CoS's budget changes last until the server restarts.
+- **A budget bounds the optional tiers, not the total.** Haiku is metered but never skipped (it is the fail-safe), so total spend can pass the budget; and skipping Qwen, the cheapest tier, can raise spend because the message then goes to Haiku. Only the injection screen's Haiku calls are metered.
+- **Haiku's own failure is still fail-open** (Section 11): the one remaining place a doubtful message can get through.
+- **The CoS cost tools are not callable by any model yet.** `cos_agent.get_cos_result` makes one plain model call with no tool loop and its prompt says it has no tools; the tools are functions with specs and a dispatcher (`cos_cost_tools.handle`) ready for that wiring. They are not in `orchestration/agent_registry.py` (the router's table deliberately omits the CoS and four tests pin that). They refuse every caller but the CoS, refuse a killed CoS, and make no change without an audit row.
+- **Qwen is skipped, not substituted.** When Qwen is over budget or off, a message takes the old Haiku-only-when-a-routing-check-fired path; it does not jump to Claude, and Claude is only ever reached after a Qwen escalation.
+
