@@ -19,6 +19,9 @@ WHAT A BUDGET CAN SKIP, AND WHAT IT CANNOT. Only Qwen and Claude (GATED_MODELS) 
 refusing it would let doubtful messages through unchecked; it is METERED (so the report is honest) but never skipped, which means total spend can pass the budget because of Haiku. It also means that skipping Qwen, the
 cheapest tier, can raise spend (the message goes to Haiku instead): a budget bounds the optional tiers, it does not guarantee a total.
 
+TIER 4 MODELS (qwen4-max, claude-opus: tier4_classifier.py). Metered here with record_spend() and read with get_tier4_report(), never gated and never switched off by this class (qwen_client's own QWEN4_MAX_SPEND_CAP_USD bounds
+qwen4-max). Their spend is NOT in the all-models totals above (DAILY_BUDGET_USD / MONTHLY_BUDGET_USD) and not in get_spend_report(): those are the security screen's, and a busy consultation day must not use them up.
+
 HONEST LIMITS.
   * ESTIMATES. Every dollar figure is the tiers' own estimate (qwen_client's token prices and claude_client's flat price are unverified placeholders; Haiku's check is a flat HAIKU_COST_PER_CHECK_USD, the same
     assumption as the Claude tier). None is read from an invoice.
@@ -40,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 MODELS = ("qwen", "claude", "haiku")
 GATED_MODELS = ("qwen", "claude")  # the optional tiers: the only ones a budget or a switch may skip. Haiku is the fail-safe: metered, never skipped.
+TIER4_MODELS = ("qwen4-max", "claude-opus")  # the Tier 4 consultation models (tier4_classifier.py): METERED here, never gated, and NOT part of the security screen's all-models totals (see _screen_total)
 DEFAULT_DAILY_USD, DEFAULT_MONTHLY_USD = 10.0, 200.0
 DEFAULT_MODEL_DAILY_USD = {"qwen": 3.0, "claude": 5.0}
 DAILY_ENV, MONTHLY_ENV, DISABLE_ENV = "DAILY_BUDGET_USD", "MONTHLY_BUDGET_USD", "COST_DISABLE_ON_EXCEEDED"
@@ -101,9 +105,14 @@ class CostGovernor:
     @staticmethod
     def _known(model: Any) -> str:
         name = model.strip().lower() if isinstance(model, str) else ""
-        if name not in MODELS:
-            raise ValueError(f"unknown model: {model!r} (expected one of {', '.join(MODELS)})")
+        if name not in MODELS and name not in TIER4_MODELS:
+            raise ValueError(f"unknown model: {model!r} (expected one of {', '.join(MODELS + TIER4_MODELS)})")
         return name
+
+    @staticmethod
+    def _screen_total(ledger: dict[str, float]) -> float:
+        """The all-models total for the security screen's budgets: Qwen, Claude and Haiku only. A Tier 4 model's spend is metered but never counts here, so a busy consultation day cannot use up the screen's budget."""
+        return sum(value for name, value in ledger.items() if name in MODELS)
 
     # ------------------------------------------------------------------------------------------------ the switch
     def is_disabled(self, model: str) -> bool:
@@ -125,7 +134,8 @@ class CostGovernor:
         """Switch a GATED model (qwen or claude) off, for ``minutes`` (at most a week) or until enable_model(). ValueError for Haiku (the fail-safe is never switched off), an unknown model or bad minutes."""
         name = self._known(model)
         if name not in GATED_MODELS:
-            raise ValueError(f"{name} cannot be switched off: it is the fail-safe tier that decides what the others could not")
+            raise ValueError(f"{name} cannot be switched off: it is the fail-safe tier that decides what the others could not" if name in MODELS
+                             else f"{name} cannot be switched off here: a Tier 4 model is only metered by the governor")
         if minutes is not None and (not _amount(minutes) or minutes <= 0):
             raise ValueError(f"minutes must be a positive number, got {minutes!r}")
         with self._lock:
@@ -155,7 +165,8 @@ class CostGovernor:
         """Change a GATED model's daily limit (0 means no calls today). ValueError for Haiku (it has no limit of its own), an unknown model, or a limit that is not an amount of dollars."""
         name = self._known(model)
         if name not in GATED_MODELS:
-            raise ValueError(f"{name} has no budget of its own: it is the fail-safe tier. Only {', '.join(GATED_MODELS)} can be limited")
+            raise ValueError(f"{name} has no budget of its own: it is the fail-safe tier. Only {', '.join(GATED_MODELS)} can be limited" if name in MODELS
+                             else f"{name} has no budget here: a Tier 4 model is only metered by the governor (its client has its own spend cap). Only {', '.join(GATED_MODELS)} can be limited")
         if not _amount(new_daily_limit):
             raise ValueError(f"the daily limit must be an amount of dollars (a number, 0 or more), got {new_daily_limit!r}")
         with self._lock:
@@ -176,8 +187,8 @@ class CostGovernor:
                     return True, "ok"
                 if self.is_disabled(name):
                     return False, "disabled"
-                limits = (("model_daily", self._day_spend.get(name, 0.0), self._model_daily[name]), ("daily", sum(self._day_spend.values()), self._daily_total),
-                          ("monthly", sum(self._month_spend.values()), self._monthly_total))
+                limits = (("model_daily", self._day_spend.get(name, 0.0), self._model_daily[name]), ("daily", self._screen_total(self._day_spend), self._daily_total),
+                          ("monthly", self._screen_total(self._month_spend), self._monthly_total))
                 for why, spent, limit in limits:
                     if spent + cost > limit + 1e-12:
                         self._exceeded(name, why, spent, limit)
@@ -233,12 +244,20 @@ class CostGovernor:
                 off = self._disabled.get(name) if self.is_disabled(name) else None
                 models[name] = {"spend_today": _money(spent), "spend_month": _money(self._month_spend.get(name, 0.0)), "calls_today": self._calls.get(name, 0), "daily_limit": limit,
                                 "remaining_today": _money(max(0.0, limit - spent)) if limit is not None else None, "disabled": off is not None, "disabled_reason": off["reason"] if off else None}
-            day, month = sum(self._day_spend.values()), sum(self._month_spend.values())
+            day, month = self._screen_total(self._day_spend), self._screen_total(self._month_spend)
             total = {"spend_today": _money(day), "spend_month": _money(month), "daily_limit": self._daily_total, "monthly_limit": self._monthly_total,
                      "remaining_today": _money(max(0.0, self._daily_total - day)), "remaining_month": _money(max(0.0, self._monthly_total - month))}
             over = [name for name in GATED_MODELS if self._day_spend.get(name, 0.0) >= self._model_daily[name] > 0]
             over += (["daily"] if day >= self._daily_total > 0 else []) + (["monthly"] if month >= self._monthly_total > 0 else [])
             return {"period": {"day": self._day, "month": self._month}, "models": models, "total": total, "over_budget": over, "settings": {"disable_on_exceeded": self._disable_on_exceeded}}
+
+    def get_tier4_report(self) -> dict[str, Any]:
+        """What the Tier 4 consultation models cost: {period, models: {name: {spend_today, spend_month, calls_today}}, total: {spend_today, spend_month}}. Kept apart from get_spend_report(), whose shape and totals are the security screen's."""
+        with self._lock:
+            self._roll()
+            models = {name: {"spend_today": _money(self._day_spend.get(name, 0.0)), "spend_month": _money(self._month_spend.get(name, 0.0)), "calls_today": self._calls.get(name, 0)} for name in TIER4_MODELS}
+            return {"period": {"day": self._day, "month": self._month}, "models": models,
+                    "total": {"spend_today": _money(sum(m["spend_today"] for m in models.values())), "spend_month": _money(sum(m["spend_month"] for m in models.values()))}}
 
 
 _governor: CostGovernor | None = None

@@ -11,6 +11,10 @@ message), the query length and a short hash (never the query), and for the Qwen 
 details as redacted: its key list (admin_store.DETAIL_KEYS) does not include it.
 A SECOND ACTION, ``routing_threshold_adjusted`` (record_threshold_change): one row each time routing_optimizer moves a tier's confidence threshold: tier, from, to, direction, block_rate, samples. Numbers and fixed
 words only. Also redacted by GET /api/admin/audit, and not read by the COO's immune tools.
+A THIRD ACTION, ``tier4_routing_decision`` (record_tier4_decision): one row for each Tier 4 consultation routing decision of tier4_classifier.py (qwen4-max or claude-opus): tier "tier4_inference", model, reason,
+confidence, complexity_score, how it was decided (heuristic | model | fallback), the threshold, the query length and a short hash (never the query). The reason is built by code from signal names, never from model text.
+Deliberately NOT ``immune_routing_decision``: those rows describe the security screen and are counted as such. Written whenever a database is configured (it does not depend on the Qwen or Claude screen switches).
+Also redacted by GET /api/admin/audit.
 THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
 """
 
@@ -29,6 +33,8 @@ logger = logging.getLogger(__name__)
 AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "immune_system", "immune_routing_decision", "RoutingDecision"
 THRESHOLD_ACTION, THRESHOLD_TARGET = "routing_threshold_adjusted", "RoutingThreshold"  # one row each time routing_optimizer moves a tier's confidence threshold
 THRESHOLD_KEYS = ("tier", "from", "to", "direction", "block_rate", "samples")
+TIER4_ACTOR, TIER4_ACTION, TIER4_TARGET, TIER4_TIER = "tier4_classifier", "tier4_routing_decision", "Tier4Routing", "tier4_inference"
+TIER4_KEYS = ("tier", "model", "reason", "confidence", "complexity_score", "source", "threshold", "query_chars", "query_hash", "agent_role")
 MAX_REASON_CHARS = 200
 BACKGROUND = True
 
@@ -87,6 +93,50 @@ def record_threshold_change(change: Any) -> None:
             _write_threshold_quietly(*args)
     except Exception as exc:
         logger.error("routing_audit: the threshold row could not be prepared (%s)", type(exc).__name__)
+
+
+def _number(value: Any) -> float | None:
+    return round(float(value), 4) if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) != float("inf") else None
+
+
+def build_tier4_details(decision: Any, query: Any = "", agent_role: Any = None) -> dict[str, Any]:
+    """The Tier 4 row's ``details`` (exactly TIER4_KEYS). Pure. The query is a length and a short hash only; the role is a short plain label or None."""
+    data = decision if isinstance(decision, dict) else {}
+    text = query if isinstance(query, str) else ""
+    role = "".join(ch for ch in agent_role if ch.isalnum() or ch in "_-")[:20] if isinstance(agent_role, str) else ""
+    return {"tier": TIER4_TIER, "model": str(data.get("model") or "")[:40] or None, "reason": " ".join(str(data.get("reason") or "").split())[:MAX_REASON_CHARS],
+            "confidence": _number(data.get("confidence")), "complexity_score": _number(data.get("complexity_score")), "source": str(data.get("source") or "")[:20] or None,
+            "threshold": _number(data.get("threshold")), "query_chars": len(text), "query_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None, "agent_role": role or None}
+
+
+def _write_tier4_sync(details: dict[str, Any], target_id: str, now: datetime) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
+                    (TIER4_ACTOR, TIER4_ACTION, TIER4_TARGET, target_id, db.json_param(details), db.naive_utc(now)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+def _write_tier4_quietly(details: dict[str, Any], target_id: str, now: datetime) -> None:
+    try:
+        _write_tier4_sync(details, target_id, now)
+    except Exception as exc:  # only the TYPE
+        logger.error("routing_audit: the tier 4 routing row could not be written (%s)", type(exc).__name__)
+
+
+def record_tier4_decision(decision: Any, *, query: Any = "", agent_role: Any = None) -> None:
+    """Write one ``tier4_routing_decision`` row for a Tier 4 routing decision (the dict classify_tier4_complexity returns). In a background thread unless BACKGROUND is False. A no-op with no database. NEVER RAISES."""
+    try:
+        if not db.is_configured():
+            return
+        details = build_tier4_details(decision, query, agent_role)
+        args = (details, details["query_hash"] or TIER4_TARGET, datetime.now(timezone.utc))
+        if BACKGROUND:
+            threading.Thread(target=_write_tier4_quietly, args=args, daemon=True).start()
+        else:
+            _write_tier4_quietly(*args)
+    except Exception as exc:
+        logger.error("routing_audit: the tier 4 routing row could not be prepared (%s)", type(exc).__name__)
 
 
 def record(tier: str, decision: str, confidence: Any, reasoning: Any, *, query: str = "", **extra: Any) -> None:

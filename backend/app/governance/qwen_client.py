@@ -44,6 +44,16 @@ CODE GENERATION (the CTO's code-writing capability, at the bottom of this file):
   reply's real usage tokens, or (no usage in the reply) an estimate of 4 characters per token. A call that failed before a reply costs nothing in the totals (a timed-out call may still be billed; this cannot see it).
   A reply cut off by max_tokens is a FAILURE (""): half a function is worse than none (its tokens are still billed and counted). A reply that is ONE markdown code fence is returned without the fence.
   CAP. QWEN_CODER_SPEND_CAP_USD, default 10.0: unset, not a number or not above zero is the default, never "no cap". In memory and per process: a restart resets it.
+
+QWEN4-MAX (general inference for the Tier 4 consultations tier4_classifier.py routes to it, at the bottom of this file):
+    qwen4_max_query(prompt, context=None, max_tokens=2000, *, system=None) -> {"text", "model", "failed", "reason", "input_tokens", "output_tokens", "cost_usd", "latency_ms"}    NEVER RAISES
+    qwen4_max_spend() / reset_qwen4_max_spend()                                                                                                                            its OWN totals
+  A THIRD _Meter: its own breaker, spend cap and totals, so it can never trip the routing screen's breaker or the coder's, nor use up their caps. Same settings as the other channels (a key and QWEN_BASE_URL; not gated by
+  ENABLE_QWEN_ROUTING); reads QWEN4_MAX_MODEL (default qwen4-max) and QWEN4_MAX_SPEND_CAP_USD (default 50.0; a value that is not a number above zero is the default, never no cap). PRICE: 1.50 / 4.50 USD per million input / output
+  tokens (International, up to 1M input, the same in thinking and non-thinking mode), read from Alibaba's Model Studio price list on 2026-12-14; the Global region is lower (1.413 / 4.24). A thinking reply bills its thinking tokens as
+  output: they are in the usage the reply carries, so they are counted. NO real call has been made (no key here): the model's availability to YOUR account and region, and the reply shape, are untested. The answer is a dict, not a
+  string, because a consultation needs its cost and its failure reason (a fixed word) as well as its text; a reply cut off by max_tokens is a failure (its tokens are still billed and counted). The caller records the cost in
+  the cost governor (tier4_classifier.record_tier4_spend): this module imports no governance code.
 """
 
 from __future__ import annotations
@@ -405,3 +415,104 @@ def qwen_generate_code(prompt: str, context: Optional[str] = None, max_tokens: i
     _CODER.add(True, input_tokens, output_tokens, cost)
     fenced = _FENCE.match(text)
     return fenced.group(1).strip() if fenced else text
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# QWEN4-MAX: general inference for the Tier 4 consultations that tier4_classifier.py routes to it. See QWEN4-MAX in the module docstring. Own meter (_QWEN4), same mechanism as the two channels above.
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+QWEN4_DEFAULT_MODEL = "qwen4-max"
+QWEN4_INPUT_USD_PER_MILLION, QWEN4_OUTPUT_USD_PER_MILLION = 1.50, 4.50  # International, 0 to 1M input tokens, thinking and non-thinking alike: Alibaba's price list, read 2026-12-14
+QWEN4_TIMEOUT_SECONDS = 120.0
+QWEN4_DEFAULT_MAX_TOKENS, QWEN4_MAX_TOKENS_CEILING = 2000, 8000  # the ceiling is my choice: it bounds the cost of one call
+QWEN4_MAX_PROMPT_CHARS, QWEN4_MAX_CONTEXT_CHARS, QWEN4_MAX_SYSTEM_CHARS = 24000, 24000, 8000
+QWEN4_DEFAULT_CAP_USD = 50.0
+
+
+def _qwen4_cap() -> float | None:
+    """QWEN4_MAX_SPEND_CAP_USD, default 50.0. Unset, not a number (or infinite / nan) or not above zero is the DEFAULT: Tier 4 inference is never uncapped by a typo."""
+    try:
+        cap = float(os.getenv("QWEN4_MAX_SPEND_CAP_USD", ""))
+    except ValueError:
+        return QWEN4_DEFAULT_CAP_USD
+    return cap if math.isfinite(cap) and cap > 0 else QWEN4_DEFAULT_CAP_USD
+
+
+_QWEN4 = _Meter(_qwen4_cap)
+
+
+def qwen4_max_model() -> str:
+    return os.getenv("QWEN4_MAX_MODEL", "").strip() or QWEN4_DEFAULT_MODEL
+
+
+def qwen4_max_spend() -> dict[str, Any]:
+    """A copy of qwen4-max's OWN running totals (calls, failures, tokens, ESTIMATED dollars), apart from the routing screen's and the coder's. Calls the breaker or the cap refused are not counted: nothing was sent."""
+    return _QWEN4.snapshot()
+
+
+def reset_qwen4_max_spend() -> None:
+    """Zero qwen4-max's totals and close its breaker (a test or a script starting a clean measurement). The other meters are untouched."""
+    _QWEN4.reset()
+
+
+def qwen4_max_cost(input_tokens: int, output_tokens: int) -> float:
+    """The ESTIMATED dollars of one call at QWEN4_INPUT_USD_PER_MILLION / QWEN4_OUTPUT_USD_PER_MILLION (a QWEN4_MAX_MODEL other than qwen4-max is priced the same: an assumption, edit the constants)."""
+    return (input_tokens * QWEN4_INPUT_USD_PER_MILLION + output_tokens * QWEN4_OUTPUT_USD_PER_MILLION) / 1_000_000
+
+
+def _qwen4_max_tokens(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return QWEN4_DEFAULT_MAX_TOKENS
+    return min(value, QWEN4_MAX_TOKENS_CEILING)
+
+
+def _qwen4_result(started: float, reason: str | None, *, text: str = "", input_tokens: int = 0, output_tokens: int = 0, cost: float = 0.0) -> dict[str, Any]:
+    return {"text": text, "model": qwen4_max_model(), "failed": reason is not None, "reason": reason, "input_tokens": input_tokens, "output_tokens": output_tokens, "cost_usd": cost,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 1)}
+
+
+def qwen4_max_query(prompt: str, context: str | None = None, max_tokens: int = QWEN4_DEFAULT_MAX_TOKENS, *, system: str | None = None, client: Any = None) -> dict[str, Any]:
+    """
+    ONE general-inference call to qwen4-max for a Tier 4 consultation. Returns {"text", "model", "failed", "reason", "input_tokens", "output_tokens", "cost_usd", "latency_ms"}: on success ``text`` is the answer and ``reason`` is None;
+    on ANY failure ``text`` is "", ``failed`` is True and ``reason`` is a FIXED word (empty_prompt | not_configured | breaker_open | cap_reached | api_error | empty_reply | truncated), logged by error type only (never the prompt or the answer).
+    ``context`` (optional background) and ``system`` (optional instructions) are clipped; ``max_tokens`` that is not a positive whole number is 2000, above 8000 it is 8000. NEVER RAISES. It only returns text: the caller decides
+    what happens to it, and records the cost with tier4_classifier.record_tier4_spend. ``client`` is the injection point for tests.
+    """
+    started = time.perf_counter()
+    if not isinstance(prompt, str) or not prompt.strip():
+        return _qwen4_result(started, "empty_prompt")
+    if not coder_enabled():  # the same two settings as every Qwen channel: a key and QWEN_BASE_URL (ENABLE_QWEN_ROUTING does not gate this)
+        logger.warning("qwen_client: qwen4-max needs QWEN_API_KEY / DASHSCOPE_API_KEY and QWEN_BASE_URL; nothing was sent")
+        return _qwen4_result(started, "not_configured")
+    if _QWEN4.breaker_open():
+        logger.warning("qwen_client: the qwen4-max circuit breaker is open; nothing was sent")
+        return _qwen4_result(started, "breaker_open")
+    if _QWEN4.over_cap():
+        logger.warning("qwen_client: the qwen4-max spend cap (QWEN4_MAX_SPEND_CAP_USD) is reached; nothing was sent")
+        return _qwen4_result(started, "cap_reached")
+    user = prompt.strip()[:QWEN4_MAX_PROMPT_CHARS]
+    if isinstance(context, str) and context.strip():
+        user = f"Context:\n{context.strip()[:QWEN4_MAX_CONTEXT_CHARS]}\n\n{user}"
+    messages = ([{"role": "system", "content": system.strip()[:QWEN4_MAX_SYSTEM_CHARS]}] if isinstance(system, str) and system.strip() else []) + [{"role": "user", "content": user}]
+    input_tokens = output_tokens = None
+    try:
+        reply = (client or _get_client()).chat.completions.create(model=qwen4_max_model(), temperature=0, max_tokens=_qwen4_max_tokens(max_tokens), timeout=QWEN4_TIMEOUT_SECONDS, messages=messages)
+        usage = getattr(reply, "usage", None)
+        input_tokens, output_tokens = _tokens(usage, "prompt_tokens"), _tokens(usage, "completion_tokens")
+        choice = reply.choices[0]
+        text = (choice.message.content or "").strip()
+        truncated = getattr(choice, "finish_reason", None) == "length"
+    except Exception as exc:  # only the TYPE is logged: the text can carry the prompt, the answer or a key
+        logger.warning("qwen_client: the qwen4-max call failed (%s)", type(exc).__name__)
+        _QWEN4.add(False, None, None, 0.0, outage=getattr(exc, "status_code", None) != 400)
+        return _qwen4_result(started, "api_error")
+    if input_tokens is None and output_tokens is None:  # the reply carried no usage: estimate from the text
+        input_tokens, output_tokens = sum(len(m["content"]) for m in messages) // CHARS_PER_TOKEN, len(text) // CHARS_PER_TOKEN
+    input_tokens, output_tokens = input_tokens or 0, output_tokens or 0
+    cost = qwen4_max_cost(input_tokens, output_tokens)
+    if truncated or not text:  # the service answered, so this is not an outage; the tokens were still billed
+        logger.warning("qwen_client: qwen4-max returned %s", "a reply cut off by max_tokens" if truncated else "an empty reply")
+        _QWEN4.add(False, input_tokens, output_tokens, cost, outage=False)
+        return _qwen4_result(started, "truncated" if truncated else "empty_reply", input_tokens=input_tokens, output_tokens=output_tokens, cost=cost)
+    _QWEN4.add(True, input_tokens, output_tokens, cost)
+    return _qwen4_result(started, None, text=text, input_tokens=input_tokens, output_tokens=output_tokens, cost=cost)
