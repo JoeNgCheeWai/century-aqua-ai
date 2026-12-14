@@ -27,6 +27,23 @@ token counts, not a measurement). A call that failed before a reply counts as a 
 SPEND CAP (my addition, not in the brief). QWEN_SPEND_CAP_USD, optional: once this process's ESTIMATED Qwen spend reaches it, Qwen is not called and messages go on to the existing Haiku routing. In memory: a restart resets it.
 
 PRIVACY. The message text leaves for Alibaba Cloud. Nothing is stored or logged here: only error TYPES are logged, never the message or the reply.
+
+CODE GENERATION (the CTO's code-writing capability, at the bottom of this file):
+    qwen_generate_code(prompt, context=None, max_tokens=4000) -> str    the generated code, or "" on ANY failure (logged by error type). NEVER RAISES. It only WRITES text: nothing here runs, saves or proposes it.
+    coder_spend() / reset_coder_spend()                                  the coder's OWN totals, apart from the routing screen's and from every Anthropic meter
+  SAME MECHANISM, SEPARATE STATE. It uses the same breaker and spend-cap code (class _Meter) as qwen_classify_message, but its own instance: failing or expensive code generation can never trip the routing breaker or use up
+  the routing cap, which would switch off the security screen's Qwen tier. It needs a key and QWEN_BASE_URL (the routing switch ENABLE_QWEN_ROUTING does not gate it) and reads QWEN_CODER_MODEL and QWEN_CODER_SPEND_CAP_USD.
+  MODEL. The brief named qwen-coder-plus or qwen2.5-coder-32b. Neither is on Alibaba's current Model Studio price list (read 2026-12-14): the only Qwen-Coder model there is qwen3-coder-flash, which is also the model in
+  Alibaba's own Qwen-Coder quick start, called through the OpenAI-compatible endpoint this file uses. So that is the default. I did not verify that the others are unavailable, only that I cannot confirm them, and the
+  stronger qwen3-coder-plus is not on the list either. Set QWEN_CODER_MODEL to choose. Alibaba's Qwen-Coder page also recommends the latest general-purpose Qwen model over the Qwen-Coder family: worth a look when the model
+  is next chosen. NO real call has been made (no key here): the base URL, the model's availability to YOUR account and region, and the reply shape are untested.
+  PRICE (CODER_PRICES, USD per million input / output tokens, International / Singapore, requests up to 32K input tokens): qwen3-coder-flash 0.30 / 1.50, read from Alibaba's price list. Higher input tiers cost more per
+  request (up to 1.60 / 9.60 above 256K); the input clips below keep a call far under 32K. A model NOT in the table (including any you set in QWEN_CODER_MODEL) is priced at that top tier, 1.60 / 9.60: a deliberate
+  over-estimate, so the cap errs towards stopping early. Add the model's real price to the table. Another region prices differently (Global is lower): edit the table.
+  The brief's flat ~$0.0005 a call is NOT used (the brief said to adjust it to real pricing): one full 4000-token answer is about $0.006 on flash (more than ten times the flat figure), so a flat figure would undercount and make the cap loose. Cost is the
+  reply's real usage tokens, or (no usage in the reply) an estimate of 4 characters per token. A call that failed before a reply costs nothing in the totals (a timed-out call may still be billed; this cannot see it).
+  A reply cut off by max_tokens is a FAILURE (""): half a function is worse than none (its tokens are still billed and counted). A reply that is ONE markdown code fence is returned without the fence.
+  CAP. QWEN_CODER_SPEND_CAP_USD, default 10.0: unset, not a number or not above zero is the default, never "no cap". In memory and per process: a restart resets it.
 """
 
 from __future__ import annotations
@@ -35,10 +52,11 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -74,23 +92,105 @@ class QwenSpend:
     estimated_usd: float = 0.0
 
 
-_spend = QwenSpend()
-_lock = threading.Lock()
-_breaker = {"failures": 0, "open_until": 0.0}
+class _Meter:
+    """
+    ONE call channel's bookkeeping: running totals, the circuit breaker and the spend cap. The routing screen and code generation each have their OWN instance, built from this one class, so the two share the
+    mechanism but never the state: a burst of failing or expensive code-generation calls cannot trip the routing breaker or use up its cap (which would switch off the security screen's Qwen tier), and the reverse.
+    ``cap`` is called on every check and returns the cap in dollars, or None for no cap (so the environment is read when a call is made).
+    """
+
+    def __init__(self, cap: Callable[[], float | None]) -> None:
+        self._cap = cap
+        self._lock = threading.Lock()
+        self._spend = QwenSpend()
+        self._breaker = {"failures": 0, "open_until": 0.0}
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return asdict(self._spend)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._spend.calls = self._spend.failures = self._spend.input_tokens = self._spend.output_tokens = 0
+            self._spend.estimated_usd = 0.0
+            self._breaker.update(failures=0, open_until=0.0)
+
+    def add(self, ok: bool, input_tokens: int | None, output_tokens: int | None, cost: float, *, outage: bool = True) -> None:
+        """Add one call to the totals and the breaker. ``outage`` False: a failure that says nothing about the service's health (it neither counts toward the breaker nor, being a failure, resets it)."""
+        with self._lock:
+            self._spend.calls += 1
+            self._spend.failures += 0 if ok else 1
+            self._spend.input_tokens += input_tokens or 0
+            self._spend.output_tokens += output_tokens or 0
+            self._spend.estimated_usd += cost
+            if ok or not outage:
+                self._breaker["failures"] = 0
+            else:
+                self._breaker["failures"] += 1
+                if self._breaker["failures"] >= FAILURE_THRESHOLD:
+                    self._breaker["open_until"] = time.monotonic() + COOLDOWN_SECONDS
+
+    def breaker_open(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._breaker["open_until"]
+
+    def over_cap(self) -> bool:
+        cap = self._cap()
+        if cap is None:
+            return False
+        with self._lock:
+            return self._spend.estimated_usd >= cap
+
+
+def _routing_cap() -> float | None:
+    """QWEN_SPEND_CAP_USD: unset, not a number or not above zero means no cap."""
+    try:
+        cap = float(os.getenv("QWEN_SPEND_CAP_USD", ""))
+    except ValueError:
+        return None
+    return cap if cap > 0 else None
+
+
+_ROUTING = _Meter(_routing_cap)
+
+CODER_DEFAULT_MODEL = "qwen3-coder-flash"
+CODER_PRICES = {"qwen3-coder-flash": (0.30, 1.50)}  # USD per million (input, output), International, up to 32K input: from Alibaba's price list, see CODE GENERATION
+CODER_UNKNOWN_MODEL_PRICE = (1.60, 9.60)  # a model not in the table: flash's top tier (above 256K input), a deliberate over-estimate
+CODER_TIMEOUT_SECONDS = 120.0  # a 4000-token answer takes far longer than the routing call's 5 seconds
+CODER_DEFAULT_MAX_TOKENS, CODER_MAX_TOKENS_CEILING = 4000, 16000  # the ceiling is my choice: it bounds the cost of one call
+CODER_MAX_PROMPT_CHARS, CODER_MAX_CONTEXT_CHARS = 12000, 24000  # about 3000 and 6000 tokens: well inside the 32K-input price tier
+CODER_DEFAULT_CAP_USD = 10.0
+CHARS_PER_TOKEN = 4  # the estimate used when a reply carries no usage
+
+_CODER_TEMPLATE = """You are an expert Python developer. Write clean, production-ready code based on the following requirements.
+
+Requirements:
+{prompt}
+
+{context}Return ONLY the code, no explanations. Use proper Python conventions, type hints, and error handling."""
+_FENCE = re.compile(r"\A\s*```[^\n`]*\n(.*?)\n?```\s*\Z", re.DOTALL)
+
+
+def _coder_cap() -> float | None:
+    """QWEN_CODER_SPEND_CAP_USD, default 10.0. Unset, not a number (or infinite / nan) or not above zero is the DEFAULT: code generation is never uncapped by a typo."""
+    try:
+        cap = float(os.getenv("QWEN_CODER_SPEND_CAP_USD", ""))
+    except ValueError:
+        return CODER_DEFAULT_CAP_USD
+    return cap if math.isfinite(cap) and cap > 0 else CODER_DEFAULT_CAP_USD
+
+
+_CODER = _Meter(_coder_cap)
 
 
 def spend() -> dict[str, Any]:
     """A copy of Qwen's own running totals since the process started (or reset_spend): calls, failures, tokens and ESTIMATED dollars. Calls the breaker refused are not counted: nothing was sent."""
-    with _lock:
-        return asdict(_spend)
+    return _ROUTING.snapshot()
 
 
 def reset_spend() -> None:
     """Zero the totals and close the breaker (a test or a script starting a clean measurement)."""
-    with _lock:
-        _spend.calls = _spend.failures = _spend.input_tokens = _spend.output_tokens = 0
-        _spend.estimated_usd = 0.0
-        _breaker.update(failures=0, open_until=0.0)
+    _ROUTING.reset()
 
 
 def _record(ok: bool, input_tokens: int | None, output_tokens: int | None, *, outage: bool = True) -> float:
@@ -99,34 +199,17 @@ def _record(ok: bool, input_tokens: int | None, output_tokens: int | None, *, ou
         cost = FALLBACK_COST_PER_MESSAGE_USD if ok else 0.0
     else:
         cost = ((input_tokens or 0) * INPUT_USD_PER_MILLION + (output_tokens or 0) * OUTPUT_USD_PER_MILLION) / 1_000_000
-    with _lock:
-        _spend.calls += 1
-        _spend.failures += 0 if ok else 1
-        _spend.input_tokens += input_tokens or 0
-        _spend.output_tokens += output_tokens or 0
-        _spend.estimated_usd += cost
-        if ok or not outage:
-            _breaker["failures"] = 0
-        else:
-            _breaker["failures"] += 1
-            if _breaker["failures"] >= FAILURE_THRESHOLD:
-                _breaker["open_until"] = time.monotonic() + COOLDOWN_SECONDS
+    _ROUTING.add(ok, input_tokens, output_tokens, cost, outage=outage)
     return cost
 
 
 def breaker_open() -> bool:
-    with _lock:
-        return time.monotonic() < _breaker["open_until"]
+    return _ROUTING.breaker_open()
 
 
 def over_cap() -> bool:
     """True once this process's estimated Qwen spend has reached QWEN_SPEND_CAP_USD (unset, not a number or not above zero: no cap)."""
-    try:
-        cap = float(os.getenv("QWEN_SPEND_CAP_USD", ""))
-    except ValueError:
-        return False
-    with _lock:
-        return cap > 0 and _spend.estimated_usd >= cap
+    return _ROUTING.over_cap()
 
 
 def api_key() -> str:
@@ -236,3 +319,89 @@ def qwen_batch_classify(messages: list[str], context: str | None = None, *, max_
         last_start = time.monotonic()
         results.append(qwen_classify_message(message, context, client=client))
     return results
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+# CODE GENERATION: see CODE GENERATION in the module docstring. Own meter (_CODER), same mechanism as the routing screen above.
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+def coder_spend() -> dict[str, Any]:
+    """A copy of the code generator's OWN running totals (calls, failures, tokens, ESTIMATED dollars), apart from the routing screen's. Calls the breaker or the cap refused are not counted: nothing was sent."""
+    return _CODER.snapshot()
+
+
+def reset_coder_spend() -> None:
+    """Zero the code generator's totals and close its breaker (a test or a script starting a clean measurement). The routing screen's meter is untouched."""
+    _CODER.reset()
+
+
+def coder_model() -> str:
+    return os.getenv("QWEN_CODER_MODEL", "").strip() or CODER_DEFAULT_MODEL
+
+
+def coder_enabled() -> bool:
+    """True when a key and QWEN_BASE_URL are both set. ENABLE_QWEN_ROUTING does not gate code generation: that switch is the security screen's."""
+    return bool(api_key() and base_url())
+
+
+def _coder_cost(input_tokens: int, output_tokens: int) -> float:
+    """The ESTIMATED dollars of one call at the model's listed price (the highest listed price for a model not in CODER_PRICES)."""
+    input_price, output_price = CODER_PRICES.get(coder_model(), CODER_UNKNOWN_MODEL_PRICE)
+    return (input_tokens * input_price + output_tokens * output_price) / 1_000_000
+
+
+def _coder_max_tokens(value: Any) -> int:
+    """The output limit: the default for anything that is not a positive whole number, never above CODER_MAX_TOKENS_CEILING."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return CODER_DEFAULT_MAX_TOKENS
+    return min(value, CODER_MAX_TOKENS_CEILING)
+
+
+def _coder_request(prompt: str, context: str | None) -> str:
+    """The prompt template of the brief, with the requirements (and the context, when given) clipped to a size that keeps a call inside the 32K-input price tier."""
+    extra = f"Context:\n{context.strip()[:CODER_MAX_CONTEXT_CHARS]}\n\n" if isinstance(context, str) and context.strip() else ""
+    return _CODER_TEMPLATE.format(prompt=prompt.strip()[:CODER_MAX_PROMPT_CHARS], context=extra)
+
+
+def qwen_generate_code(prompt: str, context: Optional[str] = None, max_tokens: int = CODER_DEFAULT_MAX_TOKENS, *, client: Any = None) -> str:
+    """
+    The code that satisfies ``prompt`` (what to write), as a string; ``context`` (optional: code snippets, file structure, architecture notes) is shown to the model with it. ``max_tokens`` limits the answer
+    (a value that is not a positive whole number is the default 4000; above 16000 it is 16000). Returns "" for ANY failure, logging only the error TYPE (never the prompt or the code): nothing to write, no key or base URL,
+    an open breaker, the spend cap reached, a timeout, an API error, an empty reply or a reply cut off by max_tokens. NEVER RAISES. It only writes text: the caller decides what happens to it. ``client`` is the injection point for tests.
+    """
+    if not isinstance(prompt, str) or not prompt.strip():
+        return ""
+    if not coder_enabled():
+        logger.warning("qwen_client: code generation needs QWEN_API_KEY / DASHSCOPE_API_KEY and QWEN_BASE_URL; nothing was generated")
+        return ""
+    if _CODER.breaker_open():
+        logger.warning("qwen_client: the code-generation circuit breaker is open; nothing was generated")
+        return ""
+    if _CODER.over_cap():
+        logger.warning("qwen_client: the code-generation spend cap (QWEN_CODER_SPEND_CAP_USD) is reached; nothing was generated")
+        return ""
+    request = _coder_request(prompt, context)
+    input_tokens = output_tokens = None
+    try:
+        reply = (client or _get_client()).chat.completions.create(
+            model=coder_model(), temperature=0, max_tokens=_coder_max_tokens(max_tokens), timeout=CODER_TIMEOUT_SECONDS, messages=[{"role": "user", "content": request}])
+        usage = getattr(reply, "usage", None)
+        input_tokens, output_tokens = _tokens(usage, "prompt_tokens"), _tokens(usage, "completion_tokens")
+        choice = reply.choices[0]
+        text = (choice.message.content or "").strip()
+        truncated = getattr(choice, "finish_reason", None) == "length"
+    except Exception as exc:  # only the TYPE is logged: the text can carry the prompt, the code or a key
+        logger.warning("qwen_client: code generation failed (%s)", type(exc).__name__)
+        _CODER.add(False, None, None, 0.0, outage=getattr(exc, "status_code", None) != 400)
+        return ""
+    if input_tokens is None and output_tokens is None:  # the reply carried no usage: estimate from the text
+        input_tokens, output_tokens = len(request) // CHARS_PER_TOKEN, len(text) // CHARS_PER_TOKEN
+    cost = _coder_cost(input_tokens or 0, output_tokens or 0)
+    if truncated or not text:  # the service answered, so this is not an outage; the tokens were still billed
+        logger.warning("qwen_client: code generation returned %s", "a reply cut off by max_tokens" if truncated else "an empty reply")
+        _CODER.add(False, input_tokens, output_tokens, cost, outage=False)
+        return ""
+    _CODER.add(True, input_tokens, output_tokens, cost)
+    fenced = _FENCE.match(text)
+    return fenced.group(1).strip() if fenced else text
