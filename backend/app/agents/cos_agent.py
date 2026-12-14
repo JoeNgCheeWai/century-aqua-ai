@@ -35,6 +35,7 @@ from app.agents.chat_reply import strip_boilerplate, vetted_chat_reply
 from app.agents.model_tiers import tier_model
 from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
+from app.orchestration import strategic_layer
 from app.orchestration.llm_executor import select_model_tier, thinking_for
 from app.orchestration.orchestrator_agent import classify_query
 from app.prompts.cos_prompt import COS_SYSTEM_PROMPT
@@ -161,6 +162,9 @@ async def get_cos_result(
     # that executive's library (knowledge_retriever.retrieve_cross_domain), because the CoS synthesises across domains. Every library is read with its own owner's filter.
     # Appended AFTER the static prompt, so the cached prefix is unchanged; with nothing found the prompt is returned as is, and the whole of it is still one cached block (never raises).
     system, kb_chunks = await with_cross_domain_knowledge(BASE_SYSTEM_PROMPT, AGENT_ID, query)
+    # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the CoS's strategic principles go in AFTER the cached prefix, with the
+    # note that the answer will be polished. Every call here is a person talking to the CoS (POST /api/cos), so none is exempt. Never raises.
+    system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID)
     params: dict[str, Any] = {
         "model": model_id,
         "max_tokens": COS_MAX_TOKENS,
@@ -183,6 +187,8 @@ async def get_cos_result(
 
     text = raw
     chat_source = strip_boilerplate(raw) or raw  # the chat shows the conversation; the review line and confidence tail stay in the audited text
+    # Steps C and D: ONE polish of the chat text, after the model call and BEFORE code adds its notes. The audited ``text`` (what the score read) is left as the model wrote it. Never raises.
+    text, chat_source, _ = await strategic_layer.polish_answer(text, chat_source, AGENT_ID, query, principles=strategic_principles)
     if truncated:
         note = "\n\n[Response reached the length limit. Ask me to continue for the remainder.]"
         text += note

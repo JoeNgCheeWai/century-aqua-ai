@@ -32,7 +32,7 @@ from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
-from app.orchestration import tone_adjuster
+from app.orchestration import strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import operations_log, strategy_store
@@ -221,6 +221,9 @@ async def get_coo_result(
         system = system + "\n\n" + prediction_rule
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
+    # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
+    # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not tools)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -278,6 +281,10 @@ async def get_coo_result(
         logger.warning("COO language guard: %s", "; ".join(guard_findings))
     text = guarded_text.text
     chat_text = guarded_chat.text
+    # Steps C and D: ONE polish of the finished, model-written text (the chat reply, else the body), after the whole tool loop and BEFORE code adds its notes, so no code-written line is ever rewritten.
+    # A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    text, chat_text, polished_field = await strategic_layer.polish_answer(text, chat_text, AGENT_ID, query, is_report=not tools, principles=strategic_principles)
+    review_body = text if polished_field == "text" else guarded_text.text  # the human-review line is looked for in the words the reader will see
     if dropped:  # the request failed a rule: say so FIRST, so the reply never promises something that no longer exists
         note = exec_checks.failed_note(AGENT_ID, [f for f in request_findings if "dropped" in f])
         text = note + "\n\n" + text
@@ -293,7 +300,7 @@ async def get_coo_result(
             chat_text = chat_text.rstrip() + "\n\n" + declaration if chat_text and chat_text.strip() else chat_text
     if response.stop_reason == "max_tokens":
         text += "\n\n[Response reached the length limit. Ask me to continue for the remainder.]"
-    if "recommendation for human review:" not in guarded_text.text.lower():
+    if "recommendation for human review:" not in review_body.lower():
         text += "\n\n" + FRAMING_NOTICE
     if sources:
         from app.rag.retrieval import format_sources_note

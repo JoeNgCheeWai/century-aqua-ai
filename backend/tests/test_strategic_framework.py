@@ -737,12 +737,10 @@ class WiringTests(unittest.TestCase):
 
     IMPORTS = re.compile(r"(?m)^\s*(?:from\s+app\.governance\s+import\s+[^\n#]*\bstrategic_framework\b|from\s+app\.governance\.strategic_framework\s+import|import\s+app\.governance\.strategic_framework)")
 
-    def test_no_agent_calls_it_yet_so_no_prompt_changed(self):
+    def test_only_the_strategic_layer_imports_the_query_no_agent_does_directly(self):
         # an IMPORT of the module, not the bare word: a docstring may name the function (tone_polisher.py does) without calling it
-        for path in (BACKEND_DIR / "app").rglob("*.py"):
-            if path.name == "strategic_framework.py":
-                continue
-            self.assertIsNone(self.IMPORTS.search(path.read_text(encoding="utf-8", errors="ignore")), path.name)
+        importers = sorted(p.name for p in (BACKEND_DIR / "app").rglob("*.py") if p.name != "strategic_framework.py" and self.IMPORTS.search(p.read_text(encoding="utf-8", errors="ignore")))
+        self.assertEqual(importers, ["strategic_layer.py"])  # wired in the agent-integration step, and only through the one layer module
 
     def test_that_check_would_catch_a_real_import(self):
         for line in ("from app.governance import strategic_framework", "from app.governance import db, strategic_framework as sf", "from app.governance.strategic_framework import get_strategic_framework", "import app.governance.strategic_framework"):

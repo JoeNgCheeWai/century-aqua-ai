@@ -665,11 +665,12 @@ class WiringTests(unittest.TestCase):
     def test_the_polisher_uses_the_existing_haiku_tier(self):
         self.assertEqual(tp.MODEL_TIER, "haiku")
 
-    def test_no_agent_calls_the_polisher_yet_so_no_answer_changed(self):
-        for path in (BACKEND_DIR / "app").rglob("*.py"):
-            if path.name == "tone_polisher.py":
-                continue
-            self.assertNotIn("tone_polisher", path.read_text(encoding="utf-8", errors="ignore"), path.name)
+    IMPORTS = re.compile(r"(?m)^\s*(?:from\s+app\.governance\s+import\s+[^\n#]*\btone_polisher\b|from\s+app\.governance\.tone_polisher\s+import|import\s+app\.governance\.tone_polisher)")
+
+    def test_only_the_strategic_layer_imports_the_polisher_no_agent_does_directly(self):
+        # Wired in the agent-integration step: the five agents reach the polisher ONLY through orchestration/strategic_layer.py, so the switch, the once-per-answer rule and the report bypass live in one place.
+        importers = sorted(p.name for p in (BACKEND_DIR / "app").rglob("*.py") if p.name != "tone_polisher.py" and self.IMPORTS.search(p.read_text(encoding="utf-8", errors="ignore")))
+        self.assertEqual(importers, ["strategic_layer.py"])
 
     def test_the_prompt_asks_for_chat_tone_and_never_for_report_formatting(self):
         for needle in ("casual, friendly, plain language", "Short sentences", "Warm and encouraging"):

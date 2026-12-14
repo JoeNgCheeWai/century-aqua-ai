@@ -42,7 +42,7 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import tone_adjuster
+from app.orchestration import strategic_layer, tone_adjuster
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
@@ -1024,6 +1024,9 @@ async def get_cto_result(
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
+    # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
+    # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not reader)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -1115,6 +1118,10 @@ async def get_cto_result(
     if kept_text or kept_chat:
         format_findings.append("language guard kept a deflecting sentence because it carries a command: " + " | ".join((kept_text + kept_chat)[:2]))
     text = text or ""
+    # Steps C and D: ONE polish of the finished, model-written text (the chat reply, else the body), after the whole tool loop and BEFORE code adds its notes, so no code-written line is ever rewritten.
+    # A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    text, chat_text, polished_field = await strategic_layer.polish_answer(text, chat_text, AGENT_ID, query, is_report=not reader, principles=strategic_principles)
+    review_body = text if polished_field == "text" else parsed.response  # the human-review line is looked for in the words the reader will see
     if plan_dropped:
         # The model may have told the CEO a plan is ready, but code dropped it (it would overwrite a file that was not read first). The
         # friendly wording must never promise something that no longer exists, so code adds the truth, in the same friendly voice.
@@ -1157,7 +1164,7 @@ async def get_cto_result(
         if chat_text and chat_text.strip():
             chat_text = chat_text.rstrip() + "\n\n" + CHIEF_OF_STAFF_TRUNCATION_NOTE
         format_findings.append("the Chief of Staff's round/token limits cut the answer short: " + CHIEF_OF_STAFF_TRUNCATION_NOTE)
-    if "recommendation for human review:" not in parsed.response.lower():
+    if "recommendation for human review:" not in review_body.lower():
         text += "\n\n" + FRAMING_NOTICE
     if sources:
         from app.rag.retrieval import format_sources_note
