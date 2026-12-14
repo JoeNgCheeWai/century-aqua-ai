@@ -2,12 +2,12 @@
 THE AUDIT TRAIL FOR THE QWEN ROUTING TIER (immune_routing.tier2): ONE AdminAuditLog row, action ``immune_routing_decision``, for each message the Qwen tier looked at, and one for each message Haiku let
 through while the Qwen tier is on.
 
-    record(tier, decision, confidence, reasoning, query=...)      NEVER RAISES; a no-op with no database or while ENABLE_QWEN_ROUTING is off
+    record(tier, decision, confidence, reasoning, query=...)      NEVER RAISES; a no-op with no database or while both ENABLE_QWEN_ROUTING and ENABLE_CLAUDE_ROUTING are off
 
 WHY A NEW ACTION, NOT ``immune_system_triggered``. That action is read by the COO's review_immune_flags tool and GET /api/admin/immune-stats, which COUNT every row as something blocked or flagged. A row for
 every ALLOWED message would swamp them. The decisions that block still also write the existing ``immune_system_triggered`` row (chief_of_staff._immune_screen), so a block has two rows: the screen's and this one.
-What a row holds (``details``): tier (qwen | haiku), decision (block | allow | escalate | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
-message), the query length and a short hash (never the query), and for the Qwen tier the category, whether the call failed, its latency and its ESTIMATED cost. GET /api/admin/audit shows this action's
+What a row holds (``details``): tier (regex | qwen | claude | haiku), decision (block | allow | escalate | low_confidence | fallback | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
+message), the query length and a short hash (never the query), and for the Qwen tier the category, for the Claude tier the verdict and attack type, and for both whether the call failed, its latency and its ESTIMATED cost. GET /api/admin/audit shows this action's
 details as redacted: its key list (admin_store.DETAIL_KEYS) does not include it.
 THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
 """
@@ -20,7 +20,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-from app.governance import db, qwen_client
+from app.governance import claude_client, db, qwen_client
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ def _write_quietly(details: dict[str, Any], target_id: str, now: datetime) -> No
 def record(tier: str, decision: str, confidence: Any, reasoning: Any, *, query: str = "", **extra: Any) -> None:
     """Write one immune_routing_decision row (in a background thread unless BACKGROUND is False). Writes nothing without a database. NEVER RAISES."""
     try:
-        if not qwen_client.enabled() or not db.is_configured():
+        if not (qwen_client.enabled() or claude_client.enabled()) or not db.is_configured():
             return
         details = build_details(tier, decision, confidence, reasoning, query, **extra)
         args = (details, details["query_hash"] or AUDIT_TARGET, datetime.now(timezone.utc))

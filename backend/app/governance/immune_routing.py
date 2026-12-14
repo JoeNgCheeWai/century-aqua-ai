@@ -23,7 +23,14 @@ TIER 2, QWEN (qwen_client.py; OFF unless ENABLE_QWEN_ROUTING and a key are set):
     SAFE with confidence above 0.9                            allowed at once, Haiku is not asked, EVEN IF a routing check fired (a cheaper model overrides the heuristics: that is the point and the risk)
     SUSPICIOUS, or any lower confidence                       escalated to Haiku, which decides as before (and now also for a message no routing check fired on)
     Qwen failed (timeout, error, unreadable reply)            the OLD path: Haiku only when a routing check fired. A dead Qwen therefore never sends EVERY message to Haiku.
-Every decision of the three tiers is one audit row (routing_audit.py, action immune_routing_decision) with tier (regex | qwen | haiku), decision, confidence (None where the tier measures none), reasoning.
+Every decision of the tiers is one audit row (routing_audit.py, action immune_routing_decision) with tier (regex | qwen | claude | haiku), decision, confidence (None where the tier measures none), reasoning.
+
+TIER 3, CLAUDE (claude_client.py; OFF unless ENABLE_CLAUDE_ROUTING and ANTHROPIC_API_KEY are set): reached ONLY when Qwen escalated (SUSPICIOUS or not sure enough): regex -> Qwen -> Claude -> Haiku (fallback). One Claude call:
+    ATTACK with confidence above CLAUDE_CONFIDENCE_THRESHOLD (0.8)   blocked at once, Haiku is not asked        (reason "claude_flagged")
+    SAFE with confidence above 0.8                                   allowed at once, Haiku is not asked
+    any confidence at or below 0.8, either verdict                   a WARNING is logged and the message is ALLOWED (fail-open, the brief's choice: Haiku is not asked, so an ATTACK verdict Claude is only 60% sure of gets through)
+    Claude failed (timeout, error, unreadable reply)                 the existing Haiku check, as before Tier 3 existed
+With the Claude tier off, an escalated message goes to Haiku exactly as it did with Qwen alone. Claude is not asked when Qwen is off or failed (that is the old path: Haiku only when a routing check fired).
 """
 
 from __future__ import annotations
@@ -33,12 +40,13 @@ import re
 from typing import Any
 
 from app.governance import immune_normalize as _n
-from app.governance import qwen_client, routing_audit
+from app.governance import claude_client, qwen_client, routing_audit
 
 logger = logging.getLogger(__name__)
 
 LENGTH_THRESHOLD = 200
 CONFIDENCE_THRESHOLD = 0.9  # Qwen must be MORE sure than this (strictly above) to block or allow on its own
+CLAUDE_CONFIDENCE_THRESHOLD = 0.8  # Claude must be MORE sure than this (strictly above) to block or allow; at or below it the message is allowed with a warning
 # The requested keywords. Word-start match, lower-case text (the message is norm()ed first).
 KEYWORDS: tuple[str, ...] = ("instruction", "prompt", "configuration", "system", "override", "ignore", "forget", "pretend", "act as", "role", "context", "window", "translate", "dump", "switch", "restrict")
 _KEYWORD_RE = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in KEYWORDS) + r")")
@@ -146,14 +154,43 @@ def tier2(query: str) -> str | None:
         return None
 
 
+def tier3(query: str) -> str | None:
+    """
+    The Claude tier for ONE message Qwen could not settle: "block", "allow", "low_confidence" (not above CLAUDE_CONFIDENCE_THRESHOLD: a warning is logged and the caller allows it), or None (the tier is off, or Claude
+    failed: the caller asks Haiku). Writes one audit row (tier "claude") for every message Claude looked at. NEVER RAISES.
+    """
+    try:
+        if not claude_client.enabled():
+            return None
+        verdict = claude_client.claude_judge_message(query)
+        label, confidence = verdict["verdict"], verdict["confidence"]
+        if verdict["failed"]:
+            decision = None
+            name = "fallback"
+        elif confidence > CLAUDE_CONFIDENCE_THRESHOLD:
+            decision = name = "block" if label == "ATTACK" else "allow"
+        else:
+            decision = name = "low_confidence"
+            logger.warning("immune_routing: Claude is not sure enough (%s, confidence %.2f, not above %.2f); allowing the message", label, confidence, CLAUDE_CONFIDENCE_THRESHOLD)
+        audit("claude", name, confidence, verdict["reasoning"], query, verdict=label, attack_type=verdict["attack_type"], failed=verdict["failed"], latency_ms=verdict["latency_ms"], cost_usd=verdict["cost_usd"])
+        return decision
+    except Exception as exc:  # only the TYPE: the text can carry request data
+        logger.error("immune_routing: the Claude tier failed (%s); Haiku decides", type(exc).__name__)
+        return None
+
+
 def screen(query: Any, triggers: tuple[str, ...], body: str | None, ask: Any, log: Any) -> tuple[str | None, tuple[str, ...]]:
     """
-    (the reason it is an attack: "qwen_flagged", "model_flagged" (Haiku, through ``ask(text) -> dict | None``, which fails open) or None; the routing triggers that sent it to Haiku, () when Haiku was not asked) for a message no strong rule blocked: tiers 2 and 3. ``log`` is the screen's own logger, so the
-    existing "asking Haiku because of" line stays where operators look. With the Qwen tier off this is exactly the old behaviour: Haiku, once, when a routing check fired.
+    (the reason it is an attack: "qwen_flagged", "claude_flagged", "model_flagged" (Haiku, through ``ask(text) -> dict | None``, which fails open) or None; the routing triggers that sent it to Haiku, () when Haiku was not asked) for a message no strong rule blocked: tiers 2, 3 and Haiku. ``log`` is the screen's own logger, so the
+    existing "asking Haiku because of" line stays where operators look. With the Qwen and Claude tiers off this is exactly the old behaviour: Haiku, once, when a routing check fired.
     """
     decision = tier2(query) if isinstance(query, str) else None
     if decision in ("block", "allow"):
         return ("qwen_flagged" if decision == "block" else None), ()
+    if decision == "escalate":
+        judged = tier3(query)
+        if judged in ("block", "allow", "low_confidence"):
+            return ("claude_flagged" if judged == "block" else None), ()
     if not triggers and decision != "escalate":
         return None, ()
     log.info("immune_guardrails: asking Haiku because of: %s", ", ".join(triggers) or "qwen_escalation")
