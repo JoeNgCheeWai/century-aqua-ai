@@ -30,7 +30,7 @@ CORE_INFRASTRUCTURE = (
     "backend/app/orchestration/optimization_engine.py", "backend/app/memory/", "backend/app/agents/registry.py", "backend/app/agents/memory_tools.py", "backend/app/agents/exec_tools.py",
     "backend/app/agents/llm_cache.py", "backend/app/agents/model_tiers.py", "backend/app/agents/guard_rules.py", "backend/app/agents/dr_aqua_guards.py", "backend/app/agents/cto_emergency_tools.py",
     "backend/app/agents/hotfix_support.py", "backend/app/agents/hotfix_io.py", "backend/app/agents/sandbox_runner.py", "backend/app/agents/sandbox_guard.py", "backend/app/agents/hotfix_git.py", "backend/app/agents/coo_emergency_tools.py",
-    "backend/app/agents/coo_tools.py", "backend/app/main.py", "backend/app/api/admin/",
+    "backend/app/agents/coo_tools.py", "backend/app/agents/cto_code_tools.py", "backend/app/main.py", "backend/app/api/admin/",
 )
 MAX_FILES = 5
 MAX_PATCH_CHARS = 60_000
