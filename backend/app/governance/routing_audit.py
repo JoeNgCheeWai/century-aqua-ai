@@ -15,6 +15,9 @@ A THIRD ACTION, ``tier4_routing_decision`` (record_tier4_decision): one row for 
 confidence, complexity_score, how it was decided (heuristic | model | fallback), the threshold, the query length and a short hash (never the query). The reason is built by code from signal names, never from model text.
 Deliberately NOT ``immune_routing_decision``: those rows describe the security screen and are counted as such. Written whenever a database is configured (it does not depend on the Qwen or Claude screen switches).
 Also redacted by GET /api/admin/audit.
+TWO MORE ACTIONS for the Century Internal RAG (the proprietary "Walled Garden", internal_rag_ingestor.py): ``internal_rag_ingestion`` (record_internal_rag_ingestion): document_id, proposed_by, approved_by,
+classification, sensitivity, and NEVER the content; ``internal_rag_access`` (record_internal_rag_access): agent_role, tier, query_hash (the SHA256 of the query), results_count, access_granted, for every query
+attempt, granted or denied, and NEVER the raw query. Labels only (see _clean_label). Written whenever a database is configured. Also redacted by GET /api/admin/audit.
 THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
 """
 
@@ -35,6 +38,12 @@ THRESHOLD_ACTION, THRESHOLD_TARGET = "routing_threshold_adjusted", "RoutingThres
 THRESHOLD_KEYS = ("tier", "from", "to", "direction", "block_rate", "samples")
 TIER4_ACTOR, TIER4_ACTION, TIER4_TARGET, TIER4_TIER = "tier4_classifier", "tier4_routing_decision", "Tier4Routing", "tier4_inference"
 TIER4_KEYS = ("tier", "model", "reason", "confidence", "complexity_score", "source", "threshold", "query_chars", "query_hash", "agent_role")
+INTERNAL_RAG_ACTOR, INTERNAL_RAG_MAX_LABEL = "internal_rag", 64
+INTERNAL_RAG_INGESTION_ACTION, INTERNAL_RAG_INGESTION_TARGET = "internal_rag_ingestion", "InternalRagDocument"
+INTERNAL_RAG_ACCESS_ACTION, INTERNAL_RAG_ACCESS_TARGET = "internal_rag_access", "InternalRagQuery"
+INTERNAL_RAG_INGESTION_KEYS = ("document_id", "proposed_by", "approved_by", "classification", "sensitivity")
+INTERNAL_RAG_ACCESS_KEYS = ("agent_role", "tier", "query_hash", "results_count", "access_granted")
+
 MAX_REASON_CHARS = 200
 BACKGROUND = True
 
@@ -137,6 +146,73 @@ def record_tier4_decision(decision: Any, *, query: Any = "", agent_role: Any = N
             _write_tier4_quietly(*args)
     except Exception as exc:
         logger.error("routing_audit: the tier 4 routing row could not be prepared (%s)", type(exc).__name__)
+
+
+def _clean_label(value: Any, limit: int = INTERNAL_RAG_MAX_LABEL) -> str:
+    """A short plain label (letters, digits, ``_ - .``): an id, a role, a classification. Anything else is dropped, so free text can never ride into an audit row."""
+    return "".join(ch for ch in value if ch.isalnum() or ch in "_-.")[:limit] if isinstance(value, str) else ""
+
+
+def build_internal_rag_ingestion_details(document_id: Any, proposed_by: Any, approved_by: Any, classification: Any, sensitivity: Any) -> dict[str, Any]:
+    """The ingestion row's ``details`` (exactly INTERNAL_RAG_INGESTION_KEYS). Pure. Labels only: NEVER the document's content."""
+    return {"document_id": _clean_label(document_id), "proposed_by": _clean_label(proposed_by), "approved_by": _clean_label(approved_by),
+            "classification": _clean_label(classification), "sensitivity": _clean_label(sensitivity)}
+
+
+def build_internal_rag_access_details(agent_role: Any, tier: Any, query_hash: Any, results_count: Any, access_granted: Any) -> dict[str, Any]:
+    """The access row's ``details`` (exactly INTERNAL_RAG_ACCESS_KEYS). Pure. The query appears only as its SHA256 hash (the caller hashes it), never as text."""
+    count = results_count if isinstance(results_count, int) and not isinstance(results_count, bool) and results_count >= 0 else 0
+    return {"agent_role": _clean_label(agent_role), "tier": tier if isinstance(tier, int) and not isinstance(tier, bool) else None,
+            "query_hash": "".join(ch for ch in query_hash if ch in "0123456789abcdefABCDEF")[:64] if isinstance(query_hash, str) else "",
+            "results_count": count, "access_granted": access_granted is True}
+
+
+def _write_internal_rag_sync(action: str, target_type: str, details: dict[str, Any], target_id: str, now: datetime) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
+                    (INTERNAL_RAG_ACTOR, action, target_type, target_id, db.json_param(details), db.naive_utc(now)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+def _write_internal_rag_quietly(action: str, target_type: str, details: dict[str, Any], target_id: str, now: datetime) -> None:
+    try:
+        _write_internal_rag_sync(action, target_type, details, target_id, now)
+    except Exception as exc:  # only the TYPE: the text can carry request data
+        logger.error("routing_audit: the %s row could not be written (%s)", action, type(exc).__name__)
+
+
+def _submit_internal_rag_row(action: str, target_type: str, details: dict[str, Any], target_id: str) -> None:
+    args = (action, target_type, details, target_id or target_type, datetime.now(timezone.utc))
+    if BACKGROUND:
+        threading.Thread(target=_write_internal_rag_quietly, args=args, daemon=True).start()
+    else:
+        _write_internal_rag_quietly(*args)
+
+
+def record_internal_rag_ingestion(document_id: str, proposed_by: str, approved_by: str, classification: str, sensitivity: str) -> None:
+    """Write one ``internal_rag_ingestion`` row for a document stored in the Century Internal RAG: document_id, proposed_by, approved_by, classification, sensitivity. NEVER the content.
+    In a background thread unless BACKGROUND is False. A no-op with no database. NEVER RAISES."""
+    try:
+        if not db.is_configured():
+            return
+        details = build_internal_rag_ingestion_details(document_id, proposed_by, approved_by, classification, sensitivity)
+        _submit_internal_rag_row(INTERNAL_RAG_INGESTION_ACTION, INTERNAL_RAG_INGESTION_TARGET, details, details["document_id"])
+    except Exception as exc:
+        logger.error("routing_audit: the internal RAG ingestion row could not be prepared (%s)", type(exc).__name__)
+
+
+def record_internal_rag_access(agent_role: str, tier: int, query_hash: str, results_count: int, access_granted: bool) -> None:
+    """Write one ``internal_rag_access`` row for a query attempt on the Century Internal RAG, granted or denied: agent_role, tier, query_hash (the SHA256 of the query), results_count, access_granted.
+    NEVER the raw query. In a background thread unless BACKGROUND is False. A no-op with no database. NEVER RAISES."""
+    try:
+        if not db.is_configured():
+            return
+        details = build_internal_rag_access_details(agent_role, tier, query_hash, results_count, access_granted)
+        _submit_internal_rag_row(INTERNAL_RAG_ACCESS_ACTION, INTERNAL_RAG_ACCESS_TARGET, details, details["query_hash"][:16])
+    except Exception as exc:
+        logger.error("routing_audit: the internal RAG access row could not be prepared (%s)", type(exc).__name__)
+
 
 
 def record(tier: str, decision: str, confidence: Any, reasoning: Any, *, query: str = "", **extra: Any) -> None:
