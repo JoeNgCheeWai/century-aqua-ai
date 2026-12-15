@@ -35,6 +35,7 @@ BLOCK_HEADER = ("CENTURY PROPRIETARY KNOWLEDGE FOR THIS QUESTION (internal data:
 TOOL_NOTES = {
     tools.TOOL_QUERY: "You can search Century's own proprietary knowledge base with query_internal_rag when a question is about Century's own research, protocols, harvest data or methods.",
     tools.TOOL_PROPOSE: "You can propose a new proprietary document with propose_internal_document. It still has to pass the COO, the CAO and (when sensitive) the CEO.",
+    tools.TOOL_RECEIVE: "When the CEO hands you a document to keep, you can propose it with receive_human_document, passing the text exactly as given. It goes through the same approvals.",
     tools.TOOL_REVIEW: "You curate proposed proprietary documents with review_internal_document (list, view, then approve or reject).",
     tools.TOOL_VALIDATE: "You validate the accuracy of proposed proprietary documents with validate_internal_document (list, view, then validate or reject).",
     tools.TOOL_APPROVE: "You give final approval to high-sensitivity proprietary documents with approve_internal_document.",

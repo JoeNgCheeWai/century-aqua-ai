@@ -548,7 +548,7 @@ class ToolCase(WorkflowCase):
 
 class ToolOfferTests(ToolCase):
     def test_each_tool_is_offered_to_exactly_its_role_and_only_at_the_internal_tier(self):
-        expected = {"cso": ["query_internal_rag", "propose_internal_document"], "coo": ["query_internal_rag", "review_internal_document"],
+        expected = {"cso": ["query_internal_rag", "propose_internal_document", "receive_human_document"], "coo": ["query_internal_rag", "review_internal_document"],
                     "cao": ["query_internal_rag", "validate_internal_document"], "cto": ["query_internal_rag"], "cmo": ["query_internal_rag"], "cos": ["query_internal_rag"],
                     "ceo": ["approve_internal_document"]}
         for role, names in expected.items():
@@ -747,7 +747,7 @@ class ToolLoopTests(ToolCase):
         self.ingest_one("low")
         self.audit.rows.clear()
         response, client = self.loop("cso", "internal", [tool_reply(tool_use("query_internal_rag", {"query": "marine tilapia survival"})), text_reply("Found it.")])
-        self.assertEqual(client.tool_names(0), ["query_internal_rag", "propose_internal_document"])
+        self.assertEqual(client.tool_names(0), ["query_internal_rag", "propose_internal_document", "receive_human_document"])
         content, is_error = self.result_of(client)
         self.assertFalse(is_error)
         self.assertIn("PROPRIETARY-FORMULA-X", content)
@@ -909,7 +909,7 @@ class AgentCase(ToolCase):
 class RealAgentTierTests(AgentCase):
     reply = {"cao": COO_JSON, "coo": COO_JSON, "cmo": COO_JSON, "cto": COO_JSON, "cso": "Answer.\n\nRecommendation for human review: decide.", "cos": "Hold. Confidence: 70%."}
     expected = {"cao": ["query_internal_rag", "validate_internal_document"], "coo": ["query_internal_rag", "review_internal_document"], "cmo": ["query_internal_rag"],
-                "cto": ["query_internal_rag"], "cso": ["query_internal_rag", "propose_internal_document"], "cos": ["query_internal_rag"]}
+                "cto": ["query_internal_rag"], "cso": ["query_internal_rag", "propose_internal_document", "receive_human_document"], "cos": ["query_internal_rag"]}
 
     def offered_internal(self, client):
         return [n for n in client.tool_names(0) if n in tools.TOOL_NAMES]

@@ -7,7 +7,9 @@ recorded with audit.record_response('cso', ...), and RAG excerpts and recalled m
 
 WHAT IS DIFFERENT
   * NO TOOLS. The CSO advises; it runs no commands and writes no code. ``tools`` is accepted so the signature matches the CAO's and COO's, and defaults to False. The CSO
-    has no tool set, so True changes nothing (it is logged and ignored).
+    has no tool set, so True changes nothing (it is logged and ignored). The ONE exception: on the internal tier (Tier 4) it holds the Century Internal RAG tools
+    (agents/internal_rag_tools.py): query_internal_rag, propose_internal_document and receive_human_document (``receive_human_document`` below: a document the CEO hands over, proposed
+    to the Internal RAG, where it still has to pass the COO, the CAO and, when sensitive, the CEO).
   * A PLAIN-TEXT ANSWER in five sections (cso_prompt.SECTIONS), not the CAO's JSON object. Code guarantees the last one: a missing "Required Human Review" heading or
     "Recommendation for human review:" line is added. It never invents the other four sections: a missing one is reported in ``format_findings``.
   * PURE FARM ENGINEERING IS REDIRECTED IN CODE. A question that asks to size or design infrastructure (pump, blower, biofilter...) and says nothing of health or science gets
@@ -29,6 +31,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from anthropic import AsyncAnthropic
@@ -38,6 +41,7 @@ from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
+from app.governance import internal_rag_approval
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.orchestration import internal_knowledge, tone_adjuster
@@ -385,6 +389,42 @@ async def get_cso_result(
         audit_id, _ = await audit_module.record_response(AGENT_ID, who, query, text, cited, score=score, **({"execution_meta": plan_meta} if plan_meta is not None else {}))
     return CSOResult(reply=text, constitutional_score=score.score, needs_review=score.needs_review, findings=score.findings, sources=cited, audit_id=audit_id,
                      format_findings=findings, redirected=redirected, memory_notes=notes, model=model_id)
+
+
+CSO_ROLE = "CSO"  # the role every document this agent receives is proposed under: a constant, never an argument, so nothing a model or a caller writes can change it
+
+
+async def receive_human_document(content: str, source: str, classification: str, sensitivity: str) -> dict:
+    """
+    Receive a document from the CEO and propose it to the Century Internal RAG.
+
+    Args:
+        content: the document text (at most 12,000 characters; internal_rag_ingestor.MAX_CONTENT_CHARS).
+        source: where it comes from, e.g. "marine_tilapia_article", "farm_protocols".
+        classification: what it is about, e.g. "survival_rates", "grow_out_data".
+        sensitivity: "high", "medium" or "low" (high needs the CEO's own approval at the end).
+
+    Returns ``{"proposal_id": str, "status": str, "error": Optional[str]}``. A good proposal has the status ``pending_co_review``: it is NOT in the knowledge base, it now waits for the COO, then the
+    CAO and (when sensitive) the CEO. A refusal has an empty proposal_id and status and says why in ``error``. NEVER RAISES.
+
+    SECURITY. The role is a constant (CSO_ROLE): the function has no parameter for who proposes, so no caller and no model can propose as another role. ``approved_by`` is "pending" and
+    ``date_ingested`` is set here, but the approval module DISCARDS both and sets them itself when the last gate passes (and records that it ignored them in the proposal's history): a document
+    can never arrive pre-approved. All the validation (length, sensitivity, required fields, the switch ENABLE_INTERNAL_RAG) is the approval module's. THIS FUNCTION AUTHENTICATES NOBODY: it
+    cannot tell that the CEO is the one who handed over the text. The caller (the model's tool, in a Tier 4 answer; the Part B endpoint) is responsible for that.
+    """
+    try:
+        metadata = {
+            "source": source,
+            "classification": classification,
+            "sensitivity": sensitivity,
+            "date_ingested": datetime.now(timezone.utc).isoformat(),
+            "proposed_by": CSO_ROLE,
+            "approved_by": "pending",
+        }
+        return await internal_rag_approval.propose_internal_document(content, metadata, proposed_by=CSO_ROLE)
+    except Exception as exc:  # only the TYPE: the text can carry the document
+        logger.error("CSO: receive_human_document failed (%s)", type(exc).__name__)
+        return {"proposal_id": "", "status": "", "error": f"The document could not be proposed ({type(exc).__name__})."}
 
 
 async def get_cso_answer(

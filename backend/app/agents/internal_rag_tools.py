@@ -3,6 +3,7 @@ THE AGENT TOOLS OF THE CENTURY INTERNAL RAG (the proprietary "Walled Garden": go
 
     query_internal_rag            CTO, COO, CAO, CSO, CMO, CoS   search the proprietary knowledge base (access control and the audit row are the ingestor's own)
     propose_internal_document     CSO                            propose a new document          -> approval.propose_internal_document   (pending_co_review)
+    receive_human_document        CSO                            propose a document the CEO gave -> cso_agent.receive_human_document     (pending_co_review; the role is hard-coded there)
     review_internal_document      COO                            list / view / approve / reject  -> approval.coo_review                  (curation)
     validate_internal_document    CAO                            list / view / validate / reject -> approval.cao_validate               (biological and operational accuracy)
     approve_internal_document     CEO (agents/ceo_agent.py)      list / view / approve / reject  -> approval.ceo_approve                 (final authority, high sensitivity)
@@ -34,9 +35,11 @@ logger = logging.getLogger(__name__)
 
 TOOL_QUERY, TOOL_PROPOSE, TOOL_REVIEW, TOOL_VALIDATE, TOOL_APPROVE = ("query_internal_rag", "propose_internal_document", "review_internal_document",
                                                                      "validate_internal_document", "approve_internal_document")
-TOOL_NAMES = (TOOL_QUERY, TOOL_PROPOSE, TOOL_REVIEW, TOOL_VALIDATE, TOOL_APPROVE)
+TOOL_RECEIVE = "receive_human_document"  # the CSO's second proposing tool: a document the CEO handed over (cso_agent.receive_human_document)
+TOOL_NAMES = (TOOL_QUERY, TOOL_PROPOSE, TOOL_REVIEW, TOOL_VALIDATE, TOOL_APPROVE, TOOL_RECEIVE)
 QUERY_ROLES = ("cto", "coo", "cao", "cso", "cmo", "cos")  # the Tier 4 internal executives (internal_rag_access.INTERNAL_RAG_ROLES, in lower case)
 GATE_TOOLS = {"cso": TOOL_PROPOSE, "coo": TOOL_REVIEW, "cao": TOOL_VALIDATE, "ceo": TOOL_APPROVE}  # role -> the one approval tool it owns
+EXTRA_TOOLS = {"cso": (TOOL_RECEIVE,)}  # role -> any further tool it owns, after its gate tool
 TIER_NUMBERS = {"free": 1, "pro": 2, "enterprise": 3, "consultation": 3, "internal": 4}  # consultation is a paying-customer tier, so Tier 3
 MAX_QUERIES_PER_ANSWER, MAX_VIEWS_PER_ANSWER, MAX_DECISIONS_PER_ANSWER, MAX_PROPOSALS_PER_ANSWER = 3, 5, 3, 2
 MAX_TOOL_ROUNDS = 4
@@ -61,7 +64,7 @@ def _role(role: Any) -> str:
 def tools_for(role: Any) -> tuple[str, ...]:
     """The tool names ``role`` may use: the query tool for the six internal executives, plus the approval tool of its own gate. Empty for anyone else."""
     r = _role(role)
-    return tuple(name for name in (TOOL_QUERY if r in QUERY_ROLES else None, GATE_TOOLS.get(r)) if name)
+    return tuple(name for name in (TOOL_QUERY if r in QUERY_ROLES else None, GATE_TOOLS.get(r), *EXTRA_TOOLS.get(r, ())) if name)
 
 
 def _spec(name: str, description: str, props: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -90,6 +93,15 @@ SPECS: dict[str, dict[str, Any]] = {
         {"content": {"type": "string", "description": "The document text (at most 12000 characters)."},
          "source": {"type": "string", "description": "Where it comes from, e.g. sea_tilapia_research, farm_protocols, harvest_records."},
          "classification": {"type": "string", "description": "What it is about, e.g. survival_rates, grow_out_data, water_treatment, disease_patterns, breeding_techniques."},
+         "sensitivity": {"type": "string", "enum": ["high", "medium", "low"], "description": "high = core IP (needs the CEO's approval)."}}, ["content", "source", "classification", "sensitivity"]),
+    TOOL_RECEIVE: _spec(
+        TOOL_RECEIVE,
+        "CSO ONLY. Use this ONLY when the CEO has handed you a document in this conversation and wants it kept in Century's proprietary knowledge base: pass the document's text exactly as given. "
+        "It does NOT enter the knowledge base: it is proposed, then goes to the COO (curation), the CAO (accuracy) and, for high sensitivity, the CEO's own approval. Never use it for text you wrote "
+        "or found yourself (use propose_internal_document for that), and never change the document's meaning. One document per call.",
+        {"content": {"type": "string", "description": "The document text exactly as the CEO gave it (at most 12000 characters)."},
+         "source": {"type": "string", "description": "Where it comes from, e.g. marine_tilapia_article, farm_protocols."},
+         "classification": {"type": "string", "description": "What it is about, e.g. survival_rates, grow_out_data, water_treatment."},
          "sensitivity": {"type": "string", "enum": ["high", "medium", "low"], "description": "high = core IP (needs the CEO's approval)."}}, ["content", "source", "classification", "sensitivity"]),
     TOOL_REVIEW: _gate_spec(TOOL_REVIEW, "COO", "You curate: is this ours to keep, is the IP protected, is it worth storing? Approving sends it to the CAO.", "approve"),
     TOOL_VALIDATE: _gate_spec(TOOL_VALIDATE, "CAO", "You validate the biological and operational accuracy. Validating a medium or low sensitivity document ADDS IT to the knowledge base; "
@@ -168,6 +180,21 @@ async def _propose(role: str, args: dict[str, Any], counts: ToolCounts) -> tuple
             "Nothing is in the knowledge base yet."), True
 
 
+async def _receive(args: dict[str, Any], counts: ToolCounts) -> tuple[str, bool]:
+    """The CSO's receive_human_document tool. Shares the proposal budget with propose_internal_document. The role is NOT a parameter: cso_agent.receive_human_document hard-codes it."""
+    if counts.proposals >= MAX_PROPOSALS_PER_ANSWER:
+        return f"Proposal limit reached ({MAX_PROPOSALS_PER_ANSWER} per answer).", False
+    counts.proposals += 1
+    from app.agents import cso_agent  # here, not at import time: cso_agent imports this module
+
+    text = args.get("content")
+    result = await cso_agent.receive_human_document(text if isinstance(text, str) else "", args.get("source"), args.get("classification"), args.get("sensitivity"))
+    if result["error"]:
+        return f"Not proposed: {result['error']}", False
+    return (f"Received and proposed. proposal_id={result['proposal_id']}, status={result['status']}. It now waits for the COO, then the CAO (and the CEO if sensitivity is high). "
+            "Nothing is in the knowledge base yet."), True
+
+
 def _listing(role: str) -> tuple[str, bool]:
     rows = approval.list_pending(role)
     if not rows:
@@ -239,6 +266,8 @@ async def handle(role: Any, name: Any, args: Any, user_tier: Any, counts: Any = 
             return await _query(_role(role), 4, args, counts)
         if name == TOOL_PROPOSE:
             return await _propose(_role(role), args, counts)
+        if name == TOOL_RECEIVE:
+            return await _receive(args, counts)
         return await _decide(_role(role), name, args, counts)
     except Exception as exc:  # a tool must never take the answer down; only the TYPE is logged (the text can carry the document)
         logger.error("internal_rag_tools: %s failed (%s)", str(name)[:40], type(exc).__name__)
