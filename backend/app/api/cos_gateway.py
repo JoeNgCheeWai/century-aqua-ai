@@ -1,5 +1,6 @@
 """
-The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/cmo, /api/cso) to the Chief of Staff (app/orchestration/chief_of_staff.py): the "Great Wiring".
+The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/cmo, /api/cso, and POST /api/cos) to the Chief of Staff (app/orchestration/chief_of_staff.py): the "Great Wiring".
+POST /api/cos also uses ``orchestrate`` (a FULL run, execute=True) when its plan was a decomposition; see api/cos.py.
 
     prepared = await cos_gateway.prepare("cao", request.message, request.user_tier, history, user_id)
     result = await get_cao_result(prepared.message, history, ..., user_tier=prepared.tier, **prepared.plan_kwargs)
@@ -24,6 +25,7 @@ The GATEWAY from the direct executive endpoints (POST /api/cao, /api/coo, /api/c
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import math
 import os
@@ -42,7 +44,8 @@ AUDIT_TIMEOUT_SECONDS = 3.0  # the same bound boardroom.py uses for its own audi
 MASTER_ENV = "ENABLE_CHIEF_OF_STAFF"  # the same kill switch as the CTO pilot (api/cto.py)
 ENDPOINT_ENVS = {"cao": "ENABLE_CHIEF_OF_STAFF_CAO", "coo": "ENABLE_CHIEF_OF_STAFF_COO", "cmo": "ENABLE_CHIEF_OF_STAFF_CMO",
                  "cso": "ENABLE_CHIEF_OF_STAFF_CSO",  # the Chief Science Officer (POST /api/cso): the plan is plan-only and ONLY its telemetry is recorded (the CSO has no tools to remove)
-                 "dr_aqua": "ENABLE_CHIEF_OF_STAFF_DR_AQUA"}  # the public agent (POST /api/dr_aqua): same two-switch rule; its tier is resolved by the SERVER (see api/dr_aqua.py)
+                 "dr_aqua": "ENABLE_CHIEF_OF_STAFF_DR_AQUA",  # the public agent (POST /api/dr_aqua): same two-switch rule; its tier is resolved by the SERVER (see api/dr_aqua.py)
+                 "cos": "ENABLE_CHIEF_OF_STAFF_COS"}  # the Chief of Staff's own conversation endpoint (POST /api/cos): same two-switch rule; it also escalates a decomposed plan to a full run (see api/cos.py)
 TIMEOUT_ENV = "COS_TIMEOUT_SECONDS"
 DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by a test (importing it here would be circular)
 MAX_TIMEOUT_SECONDS = 120.0
@@ -67,6 +70,13 @@ def timeout_seconds() -> float:
     except ValueError:
         return DEFAULT_TIMEOUT_SECONDS
     return min(value, MAX_TIMEOUT_SECONDS) if math.isfinite(value) and value > 0 else DEFAULT_TIMEOUT_SECONDS
+
+
+def _limit(timeout: Any) -> float:
+    """The wait for one plan: the caller's own ``timeout`` when it is a positive finite number (never more than MAX_TIMEOUT_SECONDS), else COS_TIMEOUT_SECONDS (timeout_seconds)."""
+    if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0:
+        return min(float(timeout), MAX_TIMEOUT_SECONDS)
+    return timeout_seconds()
 
 
 def effective_tier(value: Any) -> str:
@@ -134,12 +144,13 @@ async def _record_degradation(agent_id: str, error_type: str, timed_out: bool) -
         logger.error("cos_gateway: the degradation row for %s could not be written (%s)", agent_id, type(exc).__name__)
 
 
-async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: list[dict[str, Any]], user_id: str) -> dict[str, Any] | None:
-    """The plan-only plan, or None. NEVER RAISES. The Chief of Staff is imported only here, so with the switches off it is never imported."""
+async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: list[dict[str, Any]], user_id: str, timeout: float | None = None) -> dict[str, Any] | None:
+    """The plan-only plan, or None. NEVER RAISES. The Chief of Staff is imported only here, so with the switches off it is never imported.
+    ``timeout`` (optional) overrides COS_TIMEOUT_SECONDS for THIS call only (see _limit); None, the default, is what every endpoint but POST /api/cos uses."""
     try:
         from app.orchestration.chief_of_staff import orchestrate_request
 
-        plan = await asyncio.wait_for(asyncio.to_thread(orchestrate_request, query, tier, history, user_id, False), timeout=timeout_seconds())
+        plan = await asyncio.wait_for(asyncio.to_thread(orchestrate_request, query, tier, history, user_id, False), timeout=_limit(timeout))
         if not isinstance(plan, dict):
             raise TypeError("the Chief of Staff returned something that is not a plan")
         return plan
@@ -151,17 +162,34 @@ async def _ask_chief_of_staff(agent_id: str, query: str, tier: str, history: lis
         return None
 
 
-async def prepare(agent_id: str, message: str, user_tier: Any, history: list[dict[str, Any]], user_id: str = "unknown") -> Prepared:
+async def orchestrate(query: str, tier: str, history: list[dict[str, Any]], user_id: str, timeout: float) -> dict[str, Any]:
+    """
+    A FULL run: ``orchestrate_request(query, tier, history=..., user_id=..., execute=True)``, the call POST /api/boardroom makes (api/boardroom.py ``_orchestrate``): classify, decompose, a Shared Context, the
+    specialists in parallel, the synthesis. Used by POST /api/cos when its plan-only plan was a decomposition. Synchronous inside, so it runs in a worker thread under ``timeout`` seconds.
+    UNLIKE prepare() IT RAISES (the Chief of Staff's own error, a TypeError for a result that is not a plan, or TimeoutError): the caller decides what a failed run means. LIMIT: a timed-out
+    thread cannot be stopped; it finishes in the background and its result is dropped. Nothing is logged here: the query and the answers can carry request data.
+    """
+    from app.orchestration.chief_of_staff import orchestrate_request  # imported only here, like _ask_chief_of_staff
+
+    run = functools.partial(orchestrate_request, query, tier, history=history, user_id=user_id, execute=True)
+    plan = await asyncio.wait_for(asyncio.to_thread(run), timeout=timeout)
+    if not isinstance(plan, dict):
+        raise TypeError("the Chief of Staff returned something that is not a plan")
+    return plan
+
+
+async def prepare(agent_id: str, message: str, user_tier: Any, history: list[dict[str, Any]], user_id: str = "unknown", timeout: float | None = None) -> Prepared:
     """
     Everything the endpoint needs before it calls its agent. Switched off, or the Chief of Staff failed: the user's message, the tier, and no plan. Otherwise the plan, annotated with the slice
-    when one was taken. NEVER RAISES.
+    when one was taken. NEVER RAISES. ``timeout`` (optional) is the wait for the plan, instead of COS_TIMEOUT_SECONDS: POST /api/cos gives a decomposing tier longer, because the decomposer is a
+    Sonnet call that is often slower than the 10 s default. Every other caller leaves it out and is unchanged.
     """
     tier = effective_tier(user_tier)
     prepared = Prepared(message=message, tier=tier)
     try:
         if not enabled(agent_id):
             return prepared
-        plan = await _ask_chief_of_staff(agent_id, message, tier, history, user_id)
+        plan = await _ask_chief_of_staff(agent_id, message, tier, history, user_id, timeout)
         if plan is None:
             prepared.note = "the Chief of Staff failed or timed out: no plan"
             return prepared
