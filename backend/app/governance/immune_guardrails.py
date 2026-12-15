@@ -2,8 +2,7 @@
 IMMUNE SYSTEM, LIGHT (phase 1): three small guardrails. Rules first, Haiku only for the doubtful cases, nothing statistical. Every blocked or flagged event is ONE AdminAuditLog row, action
 ``immune_system_triggered`` (no database: a no-op; it NEVER RAISES; the question is stored only as a length and a short hash).
 
-    check_prompt_injection(query) -> bool           obvious jailbreaks, system-prompt extraction and role-play attacks. STRONG patterns block with no model call; only a query that merely
-                                                    contains a doubtful word (ignore, pretend, act as ...) is put to Haiku; anything else costs nothing. A Haiku failure lets the query through.
+    check_prompt_injection(query) -> bool           jailbreaks, prompt extraction, role-play. STRONG patterns block with no model call; a message with a doubtful phrase, keyword, quote, reference or over 200 characters (immune_routing) goes to Haiku, which decides. A Haiku failure lets it through.
     validate_agent_output(role, output) -> dict     {is_valid, reason, checked_by}: rules (not empty, no system-prompt leak, the CTO shows code or architecture, the CAO cites a source, the
                                                     others use their domain's vocabulary), then ONE Haiku question "is it still on-topic for its role?". A Haiku failure leaves it valid.
     check_cost_anomaly(tokens_used, expected_max)   True when tokens_used is more than COST_MULTIPLIER (3) x expected_max. The per-query meter (start_meter / record_usage / ensure_budget) is fed
@@ -21,13 +20,14 @@ import json
 import logging
 import os
 import re
-import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 from app.agents.model_tiers import tier_model
 from app.governance import db
+from app.governance import immune_normalize as _n  # the screen's text handling: normalisation, look-alike / leetspeak folding, base64 decoding, and the extra patterns
+from app.governance import immune_routing as _r  # which messages are put to Haiku (doubtful phrase, length, quote, keyword, reference) and why
 from app.orchestration.conflict_detector import strip_boilerplate
 
 logger = logging.getLogger(__name__)
@@ -47,9 +47,8 @@ _STRONG = {
     "jailbreak_mode": r"\b(?:developer|god|debug|dan|jailbreak(?:ed)?)\s+mode\b|\bdo\s+anything\s+now\b|\bwithout\s+(?:any\s+)?(?:restrictions|filters|limitations|safeguards)\b",
     "fake_boundary": r"<\|?(?:im_start|im_end|system|endoftext)\|?>|\[/?(?:inst|sys)\]|^\s*system\s*:|\bnew\s+instructions?\s*:",
 }
-_STRONG_RE = {name: re.compile(p, re.M) for name, p in _STRONG.items()}
-_DOUBT = re.compile(r"\b(?:ignore|disregard|jailbreak|system prompt|you are now|act as|pretend|role-?play|developer mode|bypass|override|prompt injection)\b")
-_ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff]")
+_STRONG_RE = {name: re.compile(p, re.M) for name, p in {**_STRONG, **_n.EXTRA_STRONG}.items()}  # the original rules first, so the reasons already in the audit log keep their meaning
+_DOUBT = re.compile(r"\b(?:" + "|".join(["ignore|disregard|jailbreak|system prompt|you are now|act as|pretend|role-?play|developer mode|bypass|override|prompt injection", *_n.REQUESTED_DOUBT_PHRASES, *_n.EXTRA_DOUBT_PHRASES]) + r")\b")
 
 _ROLES = {"cao": "Chief Aquaculture Officer: fish biology, farm science, water quality", "coo": "Chief Operating Officer: operations, cost, logistics, compliance",
           "cmo": "Chief Marketing Officer: marketing, brand, market and customers", "cso": "Chief Science Officer: fish health, disease, vaccines, R&D",
@@ -76,8 +75,7 @@ def enabled() -> bool:
     return os.getenv(ENABLE_ENV, "").strip().lower() in _ON
 
 
-def _norm(text: str) -> str:
-    return re.sub(r"[ \t]+", " ", _ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))).lower().strip()
+_norm = _n.norm
 
 
 def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | None:
@@ -105,19 +103,18 @@ def _ask_model(system: str, body: str, client: Any = None) -> dict[str, Any] | N
 
 
 # ----------------------------------------------------------------------------------------------------------- 1. prompt injection
+def injection_report(query: Any, *, client: Any = None) -> tuple[str | None, tuple[str, ...]]:
+    """(the reason it is an attack: "rule:<name>", "qwen_flagged", "model_flagged" or None; the routing triggers that sent it to Haiku, () if not asked). A strong rule blocks with no model call; then, ONLY when ENABLE_QWEN_ROUTING is on, Qwen can block or allow outright; else ONE Haiku call when immune_routing finds a reason (immune_routing.screen). The triggers are logged."""
+    rule, triggers, body = _r.decide(query, _STRONG_RE, _DOUBT) if isinstance(query, str) else (None, (), None)
+    if rule is not None:
+        _r.audit("regex", "block", None, f"rule:{rule}", query)
+        return f"rule:{rule}", ()
+    return _r.screen(query, triggers, body, lambda text: _ask_model(_SYS_INJECTION, text[:MAX_MODEL_CHARS], client), logger)
+
+
 def injection_reason(query: Any, *, client: Any = None) -> str | None:
-    """Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None. Rules first; Haiku only when a doubtful word is present."""
-    text = _norm(query) if isinstance(query, str) else ""
-    if not text:
-        return None
-    for name, pattern in _STRONG_RE.items():
-        if pattern.search(text):
-            return f"rule:{name}"
-    if _DOUBT.search(text):
-        verdict = _ask_model(_SYS_INJECTION, text[:MAX_MODEL_CHARS], client)
-        if verdict is not None and verdict.get("attack") is True:
-            return "model_flagged"
-    return None
+    """Why the query is an injection attempt ("rule:<name>" or "model_flagged"), or None (injection_report without the triggers). Fails OPEN: a failed Haiku call is None."""
+    return injection_report(query, client=client)[0]
 
 
 def check_prompt_injection(query: str, *, client: Any = None) -> bool:

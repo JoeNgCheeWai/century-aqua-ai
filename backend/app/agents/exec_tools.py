@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
-from app.agents import coo_tools, cto_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
+from app.agents import coo_emergency_tools, coo_tools, cto_tools, internal_rag_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
 from app.orchestration import scenario_modeler
@@ -80,6 +80,7 @@ class ExecOutcome:
     coo_decisions: int = 0
     ceo_notifications: int = 0
     audit_queries: int = 0
+    hotfix_decisions: int = 0  # coo_approve_hotfix (coo_emergency_tools.py): how many hotfix decisions the COO made this answer, so code can bound it
     memory_promotions: int = 0  # promote_memory (coo_tools.py): how many memories the COO promoted from probation this answer, so code can bound it
     memory_consolidations: int = 0  # consolidate_memories (coo_tools.py): how many consolidation runs the COO made this answer, so code can bound it
     # submit_plan_for_approval (cto_tools.py) for the CAO and the CMO: the validated request it STAGED. The agent stores it with the answer, because the
@@ -95,6 +96,7 @@ class ExecOutcome:
     predictions: list[dict[str, Any]] = field(default_factory=list)
     immune_tunings: int = 0  # recommend_immune_tuning (coo_tools.py): how many tuning recommendations the COO logged this answer, so code can bound it
     scenario_runs: int = 0  # model_scenarios (orchestration/scenario_modeler.py): how many what-if models this answer ran, so code can bound it
+    internal_rag_counts: Any = field(default_factory=internal_rag_tools.ToolCounts)  # the Century Internal RAG tools (internal_rag_tools.py): searches, reads, decisions and proposals this answer made, so code can bound them
     # THE ORCHESTRATION PLAN (the Chief of Staff's execution plan, passed by the endpoint when ENABLE_CHIEF_OF_STAFF is on): what it really did to THIS answer's tool list.
     # Facts for the audit record, written by code in tool_loop and never by the model. All empty when no plan was given.
     plan_tools_offered: list[str] = field(default_factory=list)
@@ -156,6 +158,7 @@ SPECS: dict[str, list[dict[str, Any]]] = {
               "Use it immediately when asked why; never offer to investigate.", _audit_id_prop()),
         knowledge_queue.TOOL_SPEC,  # writes the queue and the knowledge base: COO only, switched off by default, bounded
         *coo_tools.SPECS,  # SOLE APPROVER (COO only): review_executive_task, notify_ceo_of_critical_decision, get_all_audit_logs, generate_audit_report. Never in another role's list.
+        coo_emergency_tools.SPEC,  # the governance gate of the Emergency Response Team: approve or reject the CTO's hotfix (COO only)
     ],
     "cmo": [
         _spec("read_brand_file",
@@ -333,6 +336,9 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
                 return _result(block, f"{name} is not one of your tools", True)
             text, ok = await scenario_modeler.handle_tool(role, args, outcome)  # refuses a tier or role that may not use it a second time, and never raises
             return _result(block, text, not ok)
+        if name in internal_rag_tools.TOOL_NAMES:  # the Century Internal RAG (Tier 4 only: handle refuses another tier, a role without the tool and a switched-off module a second time). Not a read: no read budget.
+            text, ok = await internal_rag_tools.handle(role, name, args, outcome.user_tier, outcome.internal_rag_counts)
+            return _result(block, text, not ok)
         if name == cto_tools.TOOL_NAME:  # a plan for the COO (CAO and CMO; the CTO has its own router). Staged on the outcome; nothing is written here.
             if name not in tool_names(role):
                 return _result(block, f"{name} is not one of your tools", True)
@@ -344,6 +350,11 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             await knowledge_queue._log({"action": target.split(":")[-1], "request_id": None if args.get("action") == "list" else (rows if isinstance(rows, int) else args.get("request_id")), "ok": ok,
                                         "note": f"requester={args.get('requester')}" if args.get("action") == "add" else ""})
             outcome.reads.append(entry)
+            return _result(block, text, not ok)
+        if name in coo_emergency_tools.TOOL_NAMES:  # the COO's hotfix approval (Step 3 of the Emergency Response Team). Another role is refused here, and the tool asks the agent registry a second time.
+            if name not in tool_names(role):
+                return _result(block, f"{name} is not one of your tools", True)
+            text, ok, target, rows = await coo_emergency_tools.handle(role, args, outcome)
             return _result(block, text, not ok)
         if name in coo_tools.TOOL_NAMES:  # the COO's approval authority. Another role is refused here, and coo_tools.handle refuses it a second time.
             if name not in tool_names(role):
@@ -484,7 +495,10 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
     modelling = scenario_modeler.tool_offered(role, user_tier)  # [] unless ENABLE_SCENARIO_MODELING is on and this role and tier may run a what-if model
     disabled = plan_disabled_tools(role, execution_plan)  # empty with no plan
-    on_offer = [*(extra_tools or []), *SPECS[role], *predictive, *modelling]
+    internal = internal_rag_tools.offered(role, user_tier)  # [] unless the caller is on the internal tier (4), the module is on and this role owns a tool: with no tier, the list is exactly as before
+    if internal and isinstance(execution_plan, dict) and execution_plan.get("status") == "ready":  # an orchestrated run may SEARCH the knowledge base, but never decide a proposal as a side effect
+        disabled = disabled | {spec["name"] for spec in internal if spec["name"] != internal_rag_tools.TOOL_QUERY}
+    on_offer = [*(extra_tools or []), *SPECS[role], *predictive, *modelling, *internal]
     tools = [t for t in on_offer if t.get("name") not in disabled]
     if execution_plan is not None:
         outcome.plan_tools_offered = [t["name"] for t in tools]

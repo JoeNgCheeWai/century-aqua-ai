@@ -38,7 +38,7 @@ from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_obje
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.cmo_authorization import audit_summary, normalize_authorization_request
 from app.agents.model_tiers import resolve_model
-from app.orchestration import tone_adjuster
+from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import strategy_store
@@ -196,7 +196,7 @@ async def _create_with_image_tool(client, *, model: str, system: str, messages: 
     return response, produced
 
 
-async def _create_with_tools(client, *, model: str, system: str, messages: list[dict], execution_plan: dict | None = None):
+async def _create_with_tools(client, *, model: str, system: str, messages: list[dict], execution_plan: dict | None = None, user_tier: str | None = None):
     """
     ONE answer with ALL the CMO's tools: generate_image (as before, at most MAX_IMAGES_PER_ANSWER) and the new READ-ONLY file reader and
     diagnostic (exec_tools). One bounded loop. Returns (the final response, the set of Blob addresses the image tool returned, an ExecOutcome).
@@ -219,7 +219,7 @@ async def _create_with_tools(client, *, model: str, system: str, messages: list[
         return {"type": "tool_result", "tool_use_id": block.id, "content": image_tool.tool_result_text(result)}
 
     response, outcome = await exec_tools.tool_loop(client, AGENT_ID, model=model, max_tokens=CMO_MAX_TOKENS, system=system, messages=messages,
-                                                   extra_tools=[image_tool.IMAGE_TOOL_SPEC], extra_handler=image_handler, execution_plan=execution_plan,
+                                                   extra_tools=[image_tool.IMAGE_TOOL_SPEC], extra_handler=image_handler, execution_plan=execution_plan, user_tier=user_tier,
                                                    log_suffix=" (openai_key set: {openai_key}, blob_token set: {blob_token})".format(**image_tool.readiness()))
     return response, produced, outcome
 
@@ -267,9 +267,13 @@ async def get_cmo_result(
     images: bool = True,
     memory: bool = True,
     execution_plan: dict | None = None,
+    user_tier: str | None = None,
 ) -> CMOResult:
     """
     Generate an AI_CMO response and record it for accountability.
+
+    ``user_tier`` (optional; the endpoint passes it ONLY for the internal tier): "internal" adds the Century Internal RAG query tool and its prompt note (internal_rag_tools.py,
+    orchestration/internal_knowledge.py). With no tier (every existing caller) or any other tier nothing changes: same prompt, same tools.
 
     ``execution_plan`` (optional): the orchestration plan the endpoint got from the Chief of Staff. A "ready" plan removes the tools it switched off from the list the model is offered
     and refuses a call to one (exec_tools.plan_disabled_tools), and is recorded in the audit row's telemetry. Nothing else changes. None (the default) is exactly the old behaviour.
@@ -313,6 +317,11 @@ async def get_cmo_result(
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
+    # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
+    # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not images)
+    # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only, never for a review without tools; AFTER the cached prefix; unchanged for any other tier. Never raises.
+    system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not images)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -321,7 +330,8 @@ async def get_cmo_result(
     produced_images: set[str] = set()
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if images:  # the CMO's tools: generate_image plus the read-only brand-file reader and diagnostic (exec_tools)
-        response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages, execution_plan=execution_plan)
+        response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages, execution_plan=execution_plan,
+                                                                      **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await llm_cache.create(
@@ -381,6 +391,10 @@ async def get_cmo_result(
     if guard_findings:
         logger.warning("CMO language guard: %s", "; ".join(guard_findings))
     text = guarded_text.text
+    # Steps C and D: ONE polish of the finished, model-written text (the chat reply, else the body), after the whole tool loop and BEFORE code adds its notes, so no code-written line is ever rewritten.
+    # A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    text, chat_polished, polished_field = await strategic_layer.polish_answer(text, guarded_chat.text, AGENT_ID, query, is_report=not images, principles=strategic_principles)
+    review_body = text if polished_field == "text" else guarded_text.text  # the human-review line is looked for in the words the reader will see
     if dropped:  # a rule dropped the request or its plan: the truth goes FIRST, before any model words that may say it is ready
         text = exec_checks.failed_note(AGENT_ID, dropped) + "\n\n" + text
     if outcome.diagnostic is not None:  # the diagnostic really ran: code puts what it found at the TOP of the first reply
@@ -396,7 +410,7 @@ async def get_cmo_result(
                 " The structured answer was cut off, so any authorization request it contained was NOT "
                 "recovered. Ask again, and do not publish content that was only partly delivered."
             )
-    if "recommendation for human review:" not in guarded_text.text.lower():
+    if "recommendation for human review:" not in review_body.lower():
         text += "\n\n" + FRAMING_NOTICE
     if sources:
         from app.rag.retrieval import format_sources_note
@@ -428,7 +442,7 @@ async def get_cmo_result(
     # COO-LED APPROVAL (ships OFF: COO_AUTO_APPROVAL), same rule as the CTO's. The CMO now has a file reader (read_brand_file), so a plan that
     # touches an EXISTING file can be routed when that file was read in full this answer (``originals``). It was previously approvable only for
     # brand-new files. Anything else waits for the CEO. Never raises.
-    chat_text = guarded_chat.text
+    chat_text = chat_polished  # the chat reply as polished above (the same text as guarded_chat.text when the layer is off)
     if chat_text and chat_text.strip():  # the same code-written notes go on the short reply, so the CEO reads them first there too
         if dropped:
             chat_text = exec_checks.failed_note(AGENT_ID, dropped) + "\n\n" + chat_text.lstrip()

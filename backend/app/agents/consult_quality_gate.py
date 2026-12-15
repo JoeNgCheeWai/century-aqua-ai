@@ -51,6 +51,7 @@ from typing import Any
 from app.agents import consult_context as ctxmod
 from app.agents import consult_synthesis as synthesis
 from app.agents import council
+from app.agents import tier4_routing
 from app.agents import council_governance as governance
 from app.agents.consult_context import ConsultContext, LedgerEntry
 
@@ -241,7 +242,7 @@ async def _call(ctx: ConsultContext, user: str, budget: council.Budget) -> _Call
                 out.ledger_status, out.error = "failed", f"verdict unusable: {verdict.failure}"
             else:
                 out.verdict = verdict
-    ctx.record_call(LedgerEntry(STAGE_GATE, GATE_ID, council.COUNCIL_MODEL, getattr(reply, "input_tokens", 0), getattr(reply, "output_tokens", 0), getattr(reply, "thinking_tokens", 0),
+    ctx.record_call(LedgerEntry(STAGE_GATE, GATE_ID, tier4_routing.active_model(council.COUNCIL_MODEL), getattr(reply, "input_tokens", 0), getattr(reply, "output_tokens", 0), getattr(reply, "thinking_tokens", 0),
                                 governance.flat_cost(GATE_ID, 0 if out.ledger_status == "blocked" else 1), out.ledger_status, round(time.monotonic() - started, 2)))
     return out
 
@@ -250,7 +251,7 @@ def _record(ctx: ConsultContext, status: str, reason: str, *, violations: list[d
             reply: Any = None, seconds: float = 0.0, calls: int = 0) -> dict[str, Any]:
     """Write ``ctx.gate``. ``status`` is "passed", "rejected" or "error"; the tokens are those of the reply (0 when there was none); ``calls`` is 0 or 1."""
     ctx.gate = {
-        "status": status, "reason": reason, "violations": violations or [], "error": error, "decided_by": decided_by, "model": council.COUNCIL_MODEL if calls else None,
+        "status": status, "reason": reason, "violations": violations or [], "error": error, "decided_by": decided_by, "model": tier4_routing.active_model(council.COUNCIL_MODEL) if calls else None,
         "stop_reason": getattr(reply, "stop_reason", None), "input_tokens": getattr(reply, "input_tokens", 0), "output_tokens": getattr(reply, "output_tokens", 0),
         "thinking_tokens": getattr(reply, "thinking_tokens", 0), "cache_creation_input_tokens": getattr(reply, "cache_creation_input_tokens", 0),
         "cache_read_input_tokens": getattr(reply, "cache_read_input_tokens", 0), "seconds": round(seconds, 2), "calls": calls,

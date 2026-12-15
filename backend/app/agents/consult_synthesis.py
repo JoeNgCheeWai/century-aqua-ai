@@ -41,6 +41,7 @@ from typing import Any
 
 from app.agents import consult_context as ctxmod
 from app.agents import council
+from app.agents import tier4_routing
 from app.agents import council_governance as governance
 from app.agents.consult_context import ConsultContext, LedgerEntry
 
@@ -148,7 +149,7 @@ def _record(ctx: ConsultContext, status: str, *, text: str | None = None, error:
             seconds: float = 0.0, calls: int = 0) -> dict[str, Any]:
     """Write ``ctx.synthesis``. ``status`` is "ok" or "failed"; the tokens are those of the LAST reply (0 when there was none); ``calls`` is how many model calls were tried."""
     ctx.synthesis = {
-        "status": status, "text": text, "error": error, "agents": agents or [], "model": council.COUNCIL_MODEL, "stop_reason": getattr(reply, "stop_reason", None),
+        "status": status, "text": text, "error": error, "agents": agents or [], "model": tier4_routing.active_model(council.COUNCIL_MODEL), "stop_reason": getattr(reply, "stop_reason", None),
         "input_tokens": getattr(reply, "input_tokens", 0), "output_tokens": getattr(reply, "output_tokens", 0), "thinking_tokens": getattr(reply, "thinking_tokens", 0),
         "cache_creation_input_tokens": getattr(reply, "cache_creation_input_tokens", 0), "cache_read_input_tokens": getattr(reply, "cache_read_input_tokens", 0),
         "seconds": round(seconds, 2), "calls": calls,
@@ -204,7 +205,7 @@ async def _attempt(ctx: ConsultContext, user: str, budget: council.Budget) -> _A
             out.ledger_status, out.error, out.detail, out.malformed = "failed", "memo format invalid", "memo format invalid", True
         else:
             out.text = text
-    ctx.record_call(LedgerEntry(STAGE_SYNTHESIS, SYNTHESIZER_ID, council.COUNCIL_MODEL, getattr(reply, "input_tokens", 0), getattr(reply, "output_tokens", 0),
+    ctx.record_call(LedgerEntry(STAGE_SYNTHESIS, SYNTHESIZER_ID, tier4_routing.active_model(council.COUNCIL_MODEL), getattr(reply, "input_tokens", 0), getattr(reply, "output_tokens", 0),
                                 getattr(reply, "thinking_tokens", 0), governance.flat_cost(SYNTHESIZER_ID, 0 if out.ledger_status == "blocked" else 1), out.ledger_status,
                                 round(time.monotonic() - started, 2)))
     return out

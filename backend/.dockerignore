@@ -7,3 +7,4 @@ venv/
 .venv/
 test_api.py
 temp_literature/
+scripts/test_api_manual.py

@@ -692,7 +692,8 @@ class TheEngineStaysIsolatedTests(unittest.TestCase):
                            if p.name != "optimization_engine.py" and "optimization_engine" in p.read_text(encoding="utf-8", errors="ignore"))
         # memory_controller.py names the engine only for its default ParamStore (a deferred import, because the engine imports the controller): no agent file does.
         # api/founder_console.py is a READ-ONLY reader (GET /api/system/pulse reports the optimizer's mode and its stored tunings): it is not an agent and changes nothing.
-        self.assertEqual(importers, ["api/founder_console.py", "main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
+        # agents/hotfix_support.py only NAMES the engine, as a path the CTO's hotfix tool must never modify (its CORE_INFRASTRUCTURE list): it does not import or call it.
+        self.assertEqual(importers, ["agents/hotfix_support.py", "api/founder_console.py", "main.py", "orchestration/chief_of_staff.py", "orchestration/memory_controller.py"])
 
     def test_every_threshold_only_makes_the_engine_more_reluctant_when_raised(self):
         self.assertGreaterEqual(oe.MIN_SAMPLES, 30)

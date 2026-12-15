@@ -259,15 +259,16 @@ MEMORY_TOOLS = frozenset({"save_memory", "search_memory", "promote_memory", "con
 # Tools switched off for EVERY orchestrated run: the COO's authority and housekeeping tools. An orchestrated COO is giving a cost view of a plan; it must not decide other
 # executives' tasks, page the CEO, or rewrite the shared memory as a side effect of someone's question.
 WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_of_critical_decision", "promote_memory", "consolidate_memories",
-                                           "review_immune_flags", "recommend_immune_tuning"})  # the immune-oversight tools are for the COO's own conversation, never an orchestrated run (no latency, no recursion)
+                                           "review_immune_flags", "recommend_immune_tuning", "coo_approve_hotfix"})  # the immune-oversight tools are for the COO's own conversation, never an orchestrated run (no latency, no recursion)
 # Memory per type. A routine edit, small talk and a simple fact have nothing worth saving or recalling (the live CTO prompt says the same for edits), so BOTH memory tools are
 # off. An analysis may RECALL past decisions but not write; only a strategic question may save a lasting lesson.
 _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
 # A health diagnosis, like an analysis, may RECALL past decisions but not write a durable lesson on its own: the CSO has no memory tools of its own
 # (agent_registry.py), so this never changes what the CSO itself is offered, but keeps the rule consistent if a future CSO tool ever uses MEMORY_TOOLS.
 _MEMORY_READ_ONLY_FOR = frozenset({"analytical", "scientific"})
-# A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit): it keeps its repository read and its plan tool.
-_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session"})
+# A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit), a literature search (an embedding and a Haiku call) or the emergency triage fetch (live system data, for
+# an incident only): it keeps its repository read and its plan tool.
+_DISABLED_FOR_ROUTINE = frozenset({"diagnose_boardroom_session", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix"})  # the emergency tools are for an incident only
 _LIGHT_TYPES = frozenset({"chitchat", "factual", "routine_code"})  # run on Haiku
 
 
@@ -707,10 +708,10 @@ def _immune_screen(query: Any, tier: str) -> dict[str, Any] | None:
     try:
         if not immune_guardrails.enabled():
             return None
-        why = immune_guardrails.injection_reason(query)
+        why, routing = immune_guardrails.injection_report(query)  # routing: which checks sent it to Haiku (() for a rule block); kept in the audit row
         if why is None:
             return None
-        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier))
+        audit_id = _run_sync(immune_guardrails.log_event("prompt_injection", "blocked", why, query=query if isinstance(query, str) else "", tier=tier, routing=list(routing)))
         logger.warning("chief_of_staff: a request was blocked by the immune system (%s)", why)
         return {"execution_mode": "single", "decomposition": None, "parallel_execution": None, "synthesis": None, "final_response": IMMUNE_BLOCK_MESSAGE, "status": "refused", "query_type": None,
                 "classification_source": "immune_system", "user_tier": tier, "selected_agents": [], "constraints": generate_execution_constraints("factual", []), "confidence_score": None,

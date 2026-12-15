@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 from anthropic import AsyncAnthropic
 
-from app.agents import cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
+from app.agents import cto_emergency_tools, cto_response_validator, cto_tools, diagnostics, internal_rag_tools, language_guard, memory_tools, operational_approval, plan_checks, tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
@@ -42,7 +42,7 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import tone_adjuster
+from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
@@ -423,7 +423,7 @@ def apply_cos_enforcement(all_tools: list[dict], enforcement: dict, default_roun
     return offered, {t["name"] for t in all_tools} - kept, rounds
 
 
-async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None):
+async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None, user_tier: str | None = None):
     """
     ONE answer with the CTO's two READ-ONLY tools on offer: github_read_file and diagnose_boardroom_session. Returns (the final response,
     a ToolOutcome: the files read in full, their text, and the diagnostic report if one ran).
@@ -437,13 +437,20 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     """
     # The two read-only tools above, plus the executives' shared episodic memory (memory_tools.py: save_memory, search_memory), the same module and
     # limits the other three executives use through exec_tools. The memory counters are per answer, like the file-read count.
-    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, *memory_tools.SPECS]
+    all_tools = [tools.READ_TOOL_SPEC, diagnostics.TOOL_SPEC, cto_tools.SPEC, cto_tools.FEEDBACK_SPEC, cto_tools.RESEARCH_SPEC, cto_emergency_tools.SPEC, cto_emergency_tools.HOTFIX_SPEC, cto_emergency_tools.SANDBOX_SPEC, cto_emergency_tools.PR_SPEC, cto_emergency_tools.ROLLBACK_SPEC, *memory_tools.SPECS]
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
     removed: set[str] = set()
-    offered = all_tools
+    internal = internal_rag_tools.offered(AGENT_ID, user_tier)  # the Century Internal RAG query tool: [] unless the caller is on the internal tier (4) and the module is on, so by default the list is exactly as before
+    offered = [*all_tools, *internal]
     if enforcement:  # THE CHIEF OF STAFF PILOT: the plan's limits replace the defaults above, before the first model call. No plan: this block never runs.
         offered, removed, max_rounds = apply_cos_enforcement(all_tools, enforcement, max_rounds)
+        if offered:  # a round cap of 0 offers no tool at all; otherwise the internal tool rides along unless the plan switched it off by name
+            off = enforcement.get("disabled") or set()
+            offered = [*offered, *(spec for spec in internal if spec["name"] not in off)]
+            removed = removed | {spec["name"] for spec in internal if spec["name"] in off}
+        else:
+            removed = removed | {spec["name"] for spec in internal}
     token_cap = CTO_MAX_TOKENS  # HARD LIMIT: the plan's max_output_tokens (already clamped to CTO_MAX_TOKENS by cos_enforcement) caps EVERY call of this answer
     if enforcement and enforcement.get("max_output_tokens"):
         token_cap = min(enforcement["max_output_tokens"], CTO_MAX_TOKENS)
@@ -452,6 +459,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
         common["tools"] = offered
     log_tools_available(offered)
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
+    internal_counts = internal_rag_tools.ToolCounts()  # the Century Internal RAG tool's per-answer counters
     convo = list(messages)
     outcome = ToolOutcome()
     if enforcement:
@@ -469,6 +477,9 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     made = 0
     continued = 0
     diagnosed = 0
+    emergency_fetches = 0  # emergency_fetch calls in THIS answer (cto_emergency_tools.MAX_PER_ANSWER)
+    hotfix_calls = {cto_emergency_tools.HOTFIX_TOOL_NAME: 0, cto_emergency_tools.SANDBOX_TOOL_NAME: 0}  # propose_hotfix / run_sandbox_tests calls in THIS answer (MAX_HOTFIX_PER_ANSWER, MAX_SANDBOX_PER_ANSWER)
+    git_calls = {cto_emergency_tools.PR_TOOL_NAME: 0, cto_emergency_tools.ROLLBACK_TOOL_NAME: 0}  # create_emergency_pr / rollback_hotfix calls in THIS answer (MAX_PR_PER_ANSWER, MAX_ROLLBACK_PER_ANSWER)
     response = await _logged_create(client, call="initial", messages=convo, **common)
     for round_no in range(1, max_rounds + 1):
         if response.stop_reason != "tool_use":
@@ -508,9 +519,49 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
             elif getattr(block, "name", None) == cto_tools.FEEDBACK_TOOL_NAME:
                 # The rejection feedback loop: a READ of why a plan was rejected (never raises; "no reason found" is an answer, not an error).
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": False, "content": await cto_tools.get_rejection_feedback(args.get("audit_id"))})
+            elif getattr(block, "name", None) == cto_tools.RESEARCH_TOOL_NAME:
+                # The literature research tool: a READ of the tech_literature library plus one Haiku synthesis (never raises; "no papers" is an answer, not an error).
+                research = await cto_tools.research_tech_literature(**cto_tools.research_args(args))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": "note" in research, "content": cto_tools.research_result_text(research)})
+            elif getattr(block, "name", None) == cto_emergency_tools.TOOL_NAME:
+                # The emergency triage tool: a bounded READ of curated system data for incident diagnosis. Every call is audited (cto_emergency_fetch), a call past the per-answer limit is refused
+                # (and audited), and it never raises: a refusal or an outage is an answer for the model, flagged as an error.
+                emergency_fetches += 1
+                fetched = (await cto_emergency_tools.refuse_over_limit(args) if emergency_fetches > cto_emergency_tools.MAX_PER_ANSWER
+                           else await cto_emergency_tools.emergency_fetch(**cto_emergency_tools.fetch_args(args)))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not fetched.get("ok"), "content": cto_emergency_tools.result_text(fetched)})
+            elif getattr(block, "name", None) in hotfix_calls:
+                # Step 2 of the Emergency Response Team: propose a hotfix (a patch and a report in backend/emergency_fixes/, never the real code) and test it in a sandbox (a throw-away copy, a separate
+                # process). Every call is audited; a call past the per-answer limit is refused (and audited); neither tool raises, and a refusal comes back to the model flagged as an error.
+                name = block.name
+                hotfix_calls[name] += 1
+                limit = cto_emergency_tools.MAX_HOTFIX_PER_ANSWER if name == cto_emergency_tools.HOTFIX_TOOL_NAME else cto_emergency_tools.MAX_SANDBOX_PER_ANSWER
+                if hotfix_calls[name] > limit:
+                    fixed = await cto_emergency_tools.refuse_hotfix_over_limit(name, args)
+                elif name == cto_emergency_tools.HOTFIX_TOOL_NAME:
+                    fixed = await cto_emergency_tools.propose_hotfix(**cto_emergency_tools.hotfix_args(args))
+                else:
+                    fixed = await cto_emergency_tools.run_sandbox_tests(**cto_emergency_tools.sandbox_args(args))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not fixed.get("ok"), "content": cto_emergency_tools.result_text(fixed)})
+            elif getattr(block, "name", None) in git_calls:
+                # Step 3 of the Emergency Response Team: branch, commit, push and a pull request for a hotfix the COO APPROVED (create_emergency_pr), and the high-risk revert of a deployed one
+                # (rollback_hotfix). Every call is audited; a call past the per-answer limit is refused (and audited); neither tool raises, merges or deploys; a refusal is flagged as an error.
+                name = block.name
+                git_calls[name] += 1
+                if git_calls[name] > (cto_emergency_tools.MAX_PR_PER_ANSWER if name == cto_emergency_tools.PR_TOOL_NAME else cto_emergency_tools.MAX_ROLLBACK_PER_ANSWER):
+                    shipped = await cto_emergency_tools.refuse_git_over_limit(name, args)
+                elif name == cto_emergency_tools.PR_TOOL_NAME:
+                    shipped = await cto_emergency_tools.create_emergency_pr(**cto_emergency_tools.git_args(args))
+                else:
+                    shipped = await cto_emergency_tools.rollback_hotfix(**cto_emergency_tools.git_args(args))
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not shipped.get("ok"), "content": cto_emergency_tools.result_text(shipped)})
+            elif internal_rag_tools.handles(block):
+                # The Century Internal RAG (Tier 4 only): handle refuses another tier, a switched-off module and a tool that is not the CTO's a second time. Bounded per answer, never raises.
+                text, ok = await internal_rag_tools.handle(AGENT_ID, block.name, args, user_tier, internal_counts)
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
             elif getattr(block, "name", None) != tools.READ_TOOL_NAME:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, save_memory and search_memory exist."})
+                                "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, emergency_fetch, propose_hotfix, run_sandbox_tests, create_emergency_pr, rollback_hotfix, save_memory and search_memory exist."})
             elif req_offset > 0 and continued >= MAX_CONTINUATION_READS:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                 "content": f"Chunk limit reached ({MAX_CONTINUATION_READS} follow-up chunks per answer). Work with what you have read."})
@@ -926,9 +977,13 @@ async def get_cto_result(
     memory: bool = True,
     execution_plan: dict | None = None,
     shared_context=None,
+    user_tier: str | None = None,
 ) -> CTOResult:
     """
     Generate an AI_CTO response and record it for accountability.
+
+    ``user_tier`` (optional; POST /api/cto passes the internal tier, a constant): "internal" adds the Century Internal RAG query tool and its prompt note (internal_rag_tools.py,
+    orchestration/internal_knowledge.py). With no tier (every other caller) nothing changes: same prompt, same tools.
 
     ``execution_plan`` (optional, the Chief of Staff pilot): the plan from chief_of_staff.orchestrate_request, passed only by POST /api/cto when ENABLE_CHIEF_OF_STAFF is
     on. None (the default) leaves every limit exactly as it always was. A "ready" plan sets the tool-round cap and the output-token cap (HARD LIMITS, never above the CTO's
@@ -985,6 +1040,11 @@ async def get_cto_result(
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none
+    # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
+    # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not reader)
+    # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only, never for a review without tools; AFTER the cached prefix; unchanged for any other tier. Never raises.
+    system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not reader)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -999,7 +1059,7 @@ async def get_cto_result(
         print(f"CoS recommended model: {recommended}, using: {used} (current)", flush=True)
         logger.info("CoS recommended model: %s, using: %s (current); enforcing: %s", recommended, used, bool(enforcement))
     if reader:
-        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement)
+        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement, **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await _logged_create(
@@ -1076,6 +1136,10 @@ async def get_cto_result(
     if kept_text or kept_chat:
         format_findings.append("language guard kept a deflecting sentence because it carries a command: " + " | ".join((kept_text + kept_chat)[:2]))
     text = text or ""
+    # Steps C and D: ONE polish of the finished, model-written text (the chat reply, else the body), after the whole tool loop and BEFORE code adds its notes, so no code-written line is ever rewritten.
+    # A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
+    text, chat_text, polished_field = await strategic_layer.polish_answer(text, chat_text, AGENT_ID, query, is_report=not reader, principles=strategic_principles)
+    review_body = text if polished_field == "text" else parsed.response  # the human-review line is looked for in the words the reader will see
     if plan_dropped:
         # The model may have told the CEO a plan is ready, but code dropped it (it would overwrite a file that was not read first). The
         # friendly wording must never promise something that no longer exists, so code adds the truth, in the same friendly voice.
@@ -1118,7 +1182,7 @@ async def get_cto_result(
         if chat_text and chat_text.strip():
             chat_text = chat_text.rstrip() + "\n\n" + CHIEF_OF_STAFF_TRUNCATION_NOTE
         format_findings.append("the Chief of Staff's round/token limits cut the answer short: " + CHIEF_OF_STAFF_TRUNCATION_NOTE)
-    if "recommendation for human review:" not in parsed.response.lower():
+    if "recommendation for human review:" not in review_body.lower():
         text += "\n\n" + FRAMING_NOTICE
     if sources:
         from app.rag.retrieval import format_sources_note

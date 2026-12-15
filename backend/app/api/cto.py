@@ -187,7 +187,8 @@ async def cto(
             from app.orchestration.shared_context import SharedContext
 
             extra = {"execution_plan": execution_plan, "shared_context": SharedContext(user_id or "cto-user")}
-        result = await get_cto_result(request.message, history_dicts, user_id=user_id, model_tier=request.model, **extra)
+        # The CTO is internal-only (its registry gate is "internal"), so its caller is on the internal tier (Tier 4): the Century Internal RAG query tool. Deliberately the same constant as the CoS pilot.
+        result = await get_cto_result(request.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=COS_PILOT_TIER, **extra)
         return CTOResponse(
             response=result.reply,
             reply=result.reply,
