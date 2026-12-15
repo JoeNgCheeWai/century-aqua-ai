@@ -23,6 +23,7 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): now active — chained all the way to retrieval (`rag_config`) and the memory write gate (`salience_floor`) through the live Chief of Staff. The optimizer is **built and wired, but its learning cycle requires `ORCHESTRATION_OPTIMIZER_SCHEDULE=true` to activate**. That variable is **currently NOT set** in `render.yaml` or `backend/.env` (`.env.example` defaults it to `false`), so the 24-hour learning job never starts and the optimizer **remains in the `"withheld"` state** (no tuned entry can be created). It live-fire-tested correctly with a seeded entry (`gaussian.decision` flips to `"applied"` and the tuned `top_k`/`similarity_threshold`/`salience_threshold` propagate into `rag_config`/`memory_config`), but it will **not** transition to `"applied"` on its own from real traffic until `ORCHESTRATION_OPTIMIZER_SCHEDULE` is set to `true` (and enough resolved outcomes accumulate to meet the evidence bar). Its parameter file (`backend/var/orchestration_params.json`) is also on ephemeral disk on Render's free plan, so learned values are lost on a redeploy.
 - **CSO routing fully integrated** (commit `df3805d`): a new `"scientific"` query type was added to the Chief of Staff's `_ROUTES` table (`chief_of_staff.py`), and `/api/cso.py` is now wired through `cos_gateway.py` exactly like `/api/cao`, `/api/coo` and `/api/cmo`. Since the CSO has no tools, a plan can only be recorded in its audit telemetry, never enforced. Live-fire verified: the decomposer independently assigned a biosecurity sub-task to the CSO, which ran in parallel and contributed to the synthesis.
 - **Graceful degradation with an `AdminAuditLog` audit trail** (commit `df3805d`): every Chief of Staff failure or timeout was already logged and already fell back to the pre-CoS behaviour (this was true before Dec 11 too); as of this commit it ALSO writes one `AdminAuditLog` row (action `cos_degraded`: agent, error type, whether it timed out), via `app/api/cos_gateway._record_degradation`, wired into both the CAO/COO/CMO/CSO gateway and the CTO pilot.
+- **Century Internal RAG, the "Walled Garden"** (merged to `main` as PR #77 and deployed; full description in Section 33): an isolated Pinecone namespace (`century_internal_rag`) for Century's proprietary IP, readable only by Tier 4 internal agents (CTO, COO, CAO, CSO, CMO, CoS) and fed only through a CSO, COO, CAO (and, for high sensitivity, CEO) approval chain. `ENABLE_INTERNAL_RAG` defaults to on and is not set in `render.yaml`. Limits: the proposal store is in memory, and there is no HTTP endpoint yet for the CEO's final approval, so a high-sensitivity document cannot be completed over HTTP.
 
 ### 🔌 Built but Gated Off (feature flags are `false` in `render.yaml`)
 - **Dr. Aqua public endpoint:** `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` on both services. Public traffic through `/api/dr_aqua` still runs the old keyword-based path; the tier is still resolved on the server, the rate limit and Haiku-only model are unaffected either way. Left off deliberately: the internal, key-gated executive endpoints go live first, and the public endpoint follows once their telemetry is observed to be stable.
@@ -1550,4 +1551,83 @@ Nothing about the Qwen service has been checked against Alibaba's documentation 
 - **Haiku's own failure is still fail-open** (Section 11): the one remaining place a doubtful message can get through.
 - **The CoS cost tools are not callable by any model yet.** `cos_agent.get_cos_result` makes one plain model call with no tool loop and its prompt says it has no tools; the tools are functions with specs and a dispatcher (`cos_cost_tools.handle`) ready for that wiring. They are not in `orchestration/agent_registry.py` (the router's table deliberately omits the CoS and four tests pin that). They refuse every caller but the CoS, refuse a killed CoS, and make no change without an audit row.
 - **Qwen is skipped, not substituted.** When Qwen is over budget or off, a message takes the old Haiku-only-when-a-routing-check-fired path; it does not jump to Claude, and Claude is only ever reached after a Qwen escalation.
+
+## 33. Century Internal RAG: the "Walled Garden" for proprietary IP (merged to `main`, PR #77)
+
+**What this is.** An isolated Pinecone namespace, `century_internal_rag` (override: `PINECONE_INTERNAL_INDEX`), for Century's proprietary IP: survival rates (for example 80-85% for marine tilapia), coastal farming protocols and proprietary formulas. It is separate from the public RAG (Section 8, which this code never reads or writes) and from the `tech_literature` store (Section 31). **Why it exists:** this is the crown-jewel data, and it must not be reachable by external callers or lower tiers. **Status:** built on `feat/internal-rag` in four commits (`210367f`, `e656300`, `08e2b81`, `97d78d2`), squash-merged to `main` as PR #77 (`93751db`) and deployed. That squash also carried the `feat/cto-inline-rules` work the branch was built on, so the "not yet merged to `main`" notes in the Build Status above are out of date for it.
+
+**Feature flag.** `ENABLE_INTERNAL_RAG`, **default on** (unset or blank is on; `true`/`on`/`1`/`yes` on; `false`/`off`/`0`/`no` off; any typo is off; read on every call). It is not set in `render.yaml`, so production runs on the default. Off: ingestion fails, every query returns `[]`, every workflow step and the upload endpoint refuse. An unusable `PINECONE_INTERNAL_INDEX` name is an error and never falls back to the default namespace (where the public library lives).
+
+### Access control (`internal_rag_access.py`)
+- Hard-coded, no setting can widen it: the tier must be exactly 4 **and** the role one of **CTO, COO, CAO, CSO, CMO, CoS** (case-insensitive). The CEO reaches the data through them.
+- Tier 1-3 callers, external callers, unknown roles and a tier that is not a plain integer get `[]`. **Fail-fast:** the check runs first, so a denied caller gets `[]` before any embedding or Pinecone call. The denied attempt is still audited.
+- `get_internal_rag_access_summary(role, tier)` returns `{"allowed", "reason"}` with fixed wording that never echoes the caller's text.
+
+### Approval workflow (`internal_rag_approval.py`)
+Nothing reaches the namespace without passing these gates, in this order:
+
+| Step | Who | Function | From status | To status |
+|---|---|---|---|---|
+| 1 Propose | CSO | `propose_internal_document` (or the CEO upload endpoint) | none | `pending_co_review` |
+| 2 Review | COO | `coo_review` | `pending_co_review` | `pending_cao_validation`, or `rejected` |
+| 3 Validate | CAO | `cao_validate` | `pending_cao_validation` | `pending_ceo_approval` (high), `approved` (medium, low), or `rejected` |
+| 4 Approve | CEO | `ceo_approve` | `pending_ceo_approval` | `approved`, or `rejected` |
+
+- **Sensitivity:** medium and low auto-approve after the CAO validates. High always needs the CEO's final approval.
+- **Order:** a step runs only from its own status (no skipping a gate, no deciding twice, no deciding while another decision on the same proposal is still running). A rejection at any stage is final.
+- **The actor role is set by the system, never by the model.** Each decision takes a keyword-only `actor_role` with no default; a missing or wrong role is refused. The agents' tool handlers pass the agent's own id (not a tool argument), and the CSO's proposer role is a constant, so no model can act as another role.
+- **The proposer cannot self-approve.** `approved_by` and `date_ingested` in a proposal are discarded (the history records that they were ignored) and are set by the workflow when the last gate passes: `approved_by` is `"CEO"` for a high-sensitivity document and `"CAO"` otherwise.
+- **"Approved" means ingested.** The last decision and the ingestion are one step. If the ingestion fails, the proposal stays at its status, the history records the failure and the same approver can decide again. An approved or rejected proposal drops its content.
+
+### Agent tools and prompt integration (`internal_rag_tools.py`, `internal_knowledge.py`)
+- `query_internal_rag`: CTO, COO, CAO, CSO, CMO, CoS. `propose_internal_document` and `receive_human_document`: CSO. `review_internal_document`: COO. `validate_internal_document`: CAO. Offered only at Tier 4 and only with the flag on; bounded per answer; retrieved text is fenced and marked as proprietary data, never as instructions.
+- When a Tier 4 executive gets a question about Century's own data (a keyword check, no model), one search runs and the top 3 matches (1,200 characters each) go into the system prompt. Fail-open: a failure leaves the prompt unchanged. Never used for calls the system makes itself (cross-checks, sub-tasks) and never below Tier 4.
+- `ceo_agent.py` holds the CEO's tool surface (`approve_internal_document`). **Nothing imports it** (a test pins that), so no route, agent or model can reach the CEO's approval today.
+
+### CEO upload endpoint (`POST /api/cso/upload`, `backend/app/api/cso_upload.py`)
+- **Auth:** header `X-Internal-CEO-Key` (`INTERNAL_CEO_KEY`, the existing `require_ceo_key`), checked before the body is validated. The key identifies the caller system, not a person.
+- **Body (JSON):** `content` (1-12,000 characters), `source` (1-100), `classification` (1-100), `sensitivity` (must be `high`, `medium` or `low`). Validated by Pydantic; anything else is a 422.
+- **Gating:** `ENABLE_INTERNAL_RAG` and `require_agent_active("cso")` (the CSO kill switch). Either one off, or an unreadable kill-switch state, is a 503 (fails closed).
+- **What it does:** calls the CSO's `receive_human_document` tool (role hard-coded to CSO), which proposes the document to the workflow. It returns `proposal_id`, `status` (`pending_co_review`) and a message. The document is **not** in the knowledge base yet. A refusal by the workflow (a blank document, a store full of open proposals) is a 400. It never approves anything.
+
+### Audit and privacy (`AdminAuditLog` rows)
+- `internal_rag_ingestion`: one row per **successful** ingestion; labels only (document id, proposed by, approved by, classification, sensitivity), never the content. A failed ingestion writes no ingestion row.
+- `internal_rag_access`: one row per query attempt, granted or denied (role, tier, result count, granted flag). Only the **SHA256 of the query** is stored, never the query.
+- `internal_rag_approval`: one row per approval attempt, refusals included (proposal id, step, actor, decision, status before and after, sensitivity, **length** of the comment, a reason code). Never the comment text.
+- Logging captures only exception types, never document or query text; the upload endpoint logs only sizes and the sensitivity label on a refusal.
+- The document text itself **is** stored in the Pinecone metadata (`text`), because retrieval returns it.
+
+### Sample metadata (as stored with a document)
+```
+{
+    "source": "sea_tilapia_research",
+    "classification": "survival_rates",
+    "date_ingested": "2026-12-15T09:30:00+00:00",   # set by the workflow at the final approval
+    "proposed_by": "CSO",
+    "approved_by": "CEO",                           # set by the workflow ("CEO" for high, "CAO" for medium and low), not by the proposer
+    "sensitivity": "high",
+}
+```
+The ingestor also adds `document_id`, `chunk_id`, `text` and `type` (`century_internal`); a caller's metadata cannot set those.
+
+### Key files
+- `backend/app/governance/internal_rag_access.py`: access control (`can_access_internal_rag`, `get_internal_rag_access_summary`).
+- `backend/app/governance/internal_rag_ingestor.py`: ingestion and query (`ingest_internal_document`, `query_internal_rag`).
+- `backend/app/governance/internal_rag_approval.py`: the approval workflow and its in-memory proposal store.
+- `backend/app/agents/internal_rag_tools.py`: tool specs and handlers for the agents.
+- `backend/app/agents/cso_agent.py`: adds the `receive_human_document` tool.
+- `backend/app/agents/ceo_agent.py`: the CEO's tool surface (not wired to anything).
+- `backend/app/api/cso_upload.py`: the CEO upload endpoint.
+- `backend/app/orchestration/internal_knowledge.py`: orchestration integration (the prompt note and the one search per answer).
+- Tests: `test_internal_rag.py`, `test_internal_rag_approval.py`, `test_cso_receive_human_document.py`, `test_cso_upload.py`.
+
+### Honest limits (DO NOT OVERSTATE)
+- **The proposal store is in memory.** Proposals vanish on a restart and are not shared between workers (a proposal made on one worker cannot be reviewed on another). Bounded at 1,000 proposals. A database-backed store is required before this can be relied on in production; the approval functions are the only door to it, so it can be swapped in.
+- **No live HTTP endpoint for the CEO's approval.** The CEO (a person) cannot yet approve a high-sensitivity document over HTTP, so such proposals stay in `pending_ceo_approval` until one is built. The pieces are in place: `CEO_KEY_HEADER` and `require_ceo_key` in `security.py`, and the unwired tool surface in `ceo_agent.py`. Combined with the in-memory store, a high-sensitivity proposal can be lost at a restart before anyone can approve it.
+- **Document size limit.** Content is capped at 12,000 characters: one vector per document, no chunking. Longer documents must be split before upload.
+- **The sequence is enforced, the people are not verified.** The order CSO, COO, CAO, CEO is enforced by status transitions, and each step checks the actor role, but that role is supplied by the calling code. The system does not cryptographically verify that each step was performed by the right human; it only checks that the correct agent role performed it. The upload endpoint's key identifies the caller system, not a person.
+- **Isolation is by namespace, not by index or account.** The namespace sits inside the same Pinecone index and uses the same keys as the public RAG. Document text is sent to OpenAI to be embedded, stored in Pinecone metadata, and (when retrieved) sent to Anthropic in a prompt. Confirm the vendors' data policies before ingesting the most sensitive material.
+- **No update or delete tool.** These modules only ingest and query; removing or replacing a document is manual (the Pinecone console or API).
+- **The "is this about Century's own data?" test is keywords**, so an unusual phrasing is missed (the agent can still call its tool). One search per answer.
+- **Tested with fakes only.** The tests use fake OpenAI, Pinecone, database and model clients and make no network calls; no live end-to-end run is recorded here.
 
