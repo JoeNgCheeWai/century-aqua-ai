@@ -33,14 +33,14 @@ from typing import Any
 
 from anthropic import AsyncAnthropic
 
-from app.agents import exec_tools, language_guard, llm_cache, memory_tools
+from app.agents import exec_tools, internal_rag_tools, language_guard, llm_cache, memory_tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.model_tiers import resolve_model
 from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import tone_adjuster
+from app.orchestration import internal_knowledge, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
@@ -302,9 +302,14 @@ async def get_cso_result(
     memory: Any = None,
     tools: bool = False,
     execution_plan: dict | None = None,
+    user_tier: str | None = None,
 ) -> CSOResult:
     """
     Generate an AI_CSO answer and record it for accountability.
+
+    ``user_tier`` (optional; POST /api/cso passes it ONLY for the internal tier): "internal" gives the CSO the Century Internal RAG tools, query_internal_rag and propose_internal_document, in a small
+    bounded tool loop (internal_rag_tools.run_tool_loop), plus their prompt note. Those are the ONLY tools it has: ``tools`` below still changes nothing. With no tier (every existing caller)
+    or any other tier the CSO makes exactly one plain call with no tool, as before.
 
     ``audit`` None (the default) records one AgentAuditLog row under agent id 'cso'; False does not (an internal call such as a cross-check has its own log). Recording is
     best-effort: a database problem is logged and the answer is still returned. ``user_id`` None is recorded as 'unknown'. ``memory`` None means ON for a real conversation
@@ -344,9 +349,13 @@ async def get_cso_result(
             if block:
                 system = system + "\n\n" + block
         system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: AFTER the cached prefix; unchanged when there is no tone
+        # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only and never for an internal call (audit False: a cross-check), AFTER the cached prefix; unchanged otherwise. Never raises.
+        system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not record)
         system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # the constitution + role prompt are the cached prefix; RAG and memory come after it
         model_id = resolve_model(model_tier, CSO_MODEL)
-        response = await llm_cache.create(_get_client(), model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages, **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
+        # With no internal tier this is exactly ONE plain call (run_tool_loop offers nothing); on the internal tier the CSO may search and propose in a bounded loop.
+        response = await internal_rag_tools.run_tool_loop(_get_client(), AGENT_ID, user_tier if record else None, model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages,
+                                                          create=llm_cache.create, **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
         raw = "".join(block.text for block in response.content if block.type == "text")
         stop = response.stop_reason
 

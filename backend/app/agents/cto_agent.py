@@ -30,7 +30,7 @@ from types import SimpleNamespace
 
 from anthropic import AsyncAnthropic
 
-from app.agents import cto_emergency_tools, cto_response_validator, cto_tools, diagnostics, language_guard, memory_tools, operational_approval, plan_checks, tools
+from app.agents import cto_emergency_tools, cto_response_validator, cto_tools, diagnostics, internal_rag_tools, language_guard, memory_tools, operational_approval, plan_checks, tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
 from app.agents.cao_agent import FRAMING_NOTICE
@@ -42,7 +42,7 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import strategic_layer, tone_adjuster
+from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
@@ -423,7 +423,7 @@ def apply_cos_enforcement(all_tools: list[dict], enforcement: dict, default_roun
     return offered, {t["name"] for t in all_tools} - kept, rounds
 
 
-async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None):
+async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None, user_tier: str | None = None):
     """
     ONE answer with the CTO's two READ-ONLY tools on offer: github_read_file and diagnose_boardroom_session. Returns (the final response,
     a ToolOutcome: the files read in full, their text, and the diagnostic report if one ran).
@@ -441,9 +441,16 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     routine_task = is_routine_edit_task(_task_text(messages))  # the memory-save guard above: decided once, from the user's message
     max_rounds = tool_round_limit(routine_task)  # the same verdict sets this answer's round cap: 3 for a routine edit, 6 for everything else
     removed: set[str] = set()
-    offered = all_tools
+    internal = internal_rag_tools.offered(AGENT_ID, user_tier)  # the Century Internal RAG query tool: [] unless the caller is on the internal tier (4) and the module is on, so by default the list is exactly as before
+    offered = [*all_tools, *internal]
     if enforcement:  # THE CHIEF OF STAFF PILOT: the plan's limits replace the defaults above, before the first model call. No plan: this block never runs.
         offered, removed, max_rounds = apply_cos_enforcement(all_tools, enforcement, max_rounds)
+        if offered:  # a round cap of 0 offers no tool at all; otherwise the internal tool rides along unless the plan switched it off by name
+            off = enforcement.get("disabled") or set()
+            offered = [*offered, *(spec for spec in internal if spec["name"] not in off)]
+            removed = removed | {spec["name"] for spec in internal if spec["name"] in off}
+        else:
+            removed = removed | {spec["name"] for spec in internal}
     token_cap = CTO_MAX_TOKENS  # HARD LIMIT: the plan's max_output_tokens (already clamped to CTO_MAX_TOKENS by cos_enforcement) caps EVERY call of this answer
     if enforcement and enforcement.get("max_output_tokens"):
         token_cap = min(enforcement["max_output_tokens"], CTO_MAX_TOKENS)
@@ -452,6 +459,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
         common["tools"] = offered
     log_tools_available(offered)
     memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
+    internal_counts = internal_rag_tools.ToolCounts()  # the Century Internal RAG tool's per-answer counters
     convo = list(messages)
     outcome = ToolOutcome()
     if enforcement:
@@ -547,6 +555,10 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
                 else:
                     shipped = await cto_emergency_tools.rollback_hotfix(**cto_emergency_tools.git_args(args))
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not shipped.get("ok"), "content": cto_emergency_tools.result_text(shipped)})
+            elif internal_rag_tools.handles(block):
+                # The Century Internal RAG (Tier 4 only): handle refuses another tier, a switched-off module and a tool that is not the CTO's a second time. Bounded per answer, never raises.
+                text, ok = await internal_rag_tools.handle(AGENT_ID, block.name, args, user_tier, internal_counts)
+                results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
             elif getattr(block, "name", None) != tools.READ_TOOL_NAME:
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
                                 "content": "Unknown tool. Only github_read_file, diagnose_boardroom_session, submit_plan_for_approval, get_rejection_feedback, research_tech_literature, emergency_fetch, propose_hotfix, run_sandbox_tests, create_emergency_pr, rollback_hotfix, save_memory and search_memory exist."})
@@ -965,9 +977,13 @@ async def get_cto_result(
     memory: bool = True,
     execution_plan: dict | None = None,
     shared_context=None,
+    user_tier: str | None = None,
 ) -> CTOResult:
     """
     Generate an AI_CTO response and record it for accountability.
+
+    ``user_tier`` (optional; POST /api/cto passes the internal tier, a constant): "internal" adds the Century Internal RAG query tool and its prompt note (internal_rag_tools.py,
+    orchestration/internal_knowledge.py). With no tier (every other caller) nothing changes: same prompt, same tools.
 
     ``execution_plan`` (optional, the Chief of Staff pilot): the plan from chief_of_staff.orchestrate_request, passed only by POST /api/cto when ENABLE_CHIEF_OF_STAFF is
     on. None (the default) leaves every limit exactly as it always was. A "ready" plan sets the tool-round cap and the output-token cap (HARD LIMITS, never above the CTO's
@@ -1027,6 +1043,8 @@ async def get_cto_result(
     # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
     # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
     system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not reader)
+    # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only, never for a review without tools; AFTER the cached prefix; unchanged for any other tier. Never raises.
+    system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not reader)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -1041,7 +1059,7 @@ async def get_cto_result(
         print(f"CoS recommended model: {recommended}, using: {used} (current)", flush=True)
         logger.info("CoS recommended model: %s, using: %s (current); enforcing: %s", recommended, used, bool(enforcement))
     if reader:
-        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement)
+        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement, **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await _logged_create(

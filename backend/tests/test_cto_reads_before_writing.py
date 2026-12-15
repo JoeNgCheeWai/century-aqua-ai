@@ -216,8 +216,9 @@ class TheLoopIsBoundedAndTheEndpointEnforcesItTests(GuardedTestCase):
             response = TestClient(app).post("/api/cto", headers={"X-Internal-CTO-Key": CTO_KEY}, json={"message": QUERY})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIsNone(response.json()["authorization_request"]["execution_plan"])
-        self.assertEqual([t["name"] for t in client.calls[0]["tools"]], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix", "save_memory", "search_memory"])
-        self.assertTrue(out.getvalue().startswith("CTO tools available: ['github_read_file', 'diagnose_boardroom_session', 'submit_plan_for_approval', 'get_rejection_feedback', 'research_tech_literature', 'emergency_fetch', 'propose_hotfix', 'run_sandbox_tests', 'create_emergency_pr', 'rollback_hotfix', 'save_memory', 'search_memory']"))
+        # POST /api/cto is on the INTERNAL tier (Tier 4), which adds the Century Internal RAG query tool after the CTO's own tools.
+        self.assertEqual([t["name"] for t in client.calls[0]["tools"]], ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix", "save_memory", "search_memory", "query_internal_rag"])
+        self.assertTrue(out.getvalue().startswith("CTO tools available: ['github_read_file', 'diagnose_boardroom_session', 'submit_plan_for_approval', 'get_rejection_feedback', 'research_tech_literature', 'emergency_fetch', 'propose_hotfix', 'run_sandbox_tests', 'create_emergency_pr', 'rollback_hotfix', 'save_memory', 'search_memory', 'query_internal_rag']"))
         self.assertNotIn(TOKEN, out.getvalue())
 
     def test_a_cross_check_review_gets_no_tools_at_all(self):

@@ -87,7 +87,8 @@ async def cos(
 
     try:
         history = [{"role": m.role, "content": m.content} for m in request.history]
-        result = await get_cos_result(query, history, request.context, audit=True, user_id=user_id, model_tier=request.model)
+        # The CoS is the founder's own advisor behind INTERNAL_COS_KEY, so its caller is on the internal tier (Tier 4): the Century Internal RAG query tool. A constant, never from the request.
+        result = await get_cos_result(query, history, request.context, audit=True, user_id=user_id, model_tier=request.model, user_tier="internal")
         return COSResponse(
             response=result.reply,
             reply=result.reply,

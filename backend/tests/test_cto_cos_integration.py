@@ -49,6 +49,7 @@ NO_DB = ("GOVERNANCE_DATABASE_URL", "DATABASE_URL", "PINECONE_API_KEY", "PINECON
 CTO_KEY = "test-internal-cto-key"
 COMPLEX_TASK = "Design a retry policy for the fetch queue"  # NOT a routine edit by the CTO's own check
 ALL_TOOLS = ["github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix", "save_memory", "search_memory"]
+ENDPOINT_TOOLS = [*ALL_TOOLS, "query_internal_rag"]  # POST /api/cto passes the INTERNAL tier (Tier 4), which adds the Century Internal RAG query tool after the CTO's own tools
 SEVEN_KEYS = {"tool_rounds", "max_tool_rounds", "hit_round_cap", "duration_seconds", "stop_reason", "format_findings", "is_routine_task"}
 
 
@@ -333,7 +334,7 @@ class TheFeatureFlagIsAnInstantKillSwitchTests(EndpointCase):
             self.assertEqual(response.status_code, 200, (flag, response.text))
             orchestrate.assert_not_called()
             self.assertNotIn("execution_plan", seen, flag)  # the keyword is not even passed
-            self.assertEqual(self.names(client), ALL_TOOLS, flag)
+            self.assertEqual(self.names(client), ENDPOINT_TOOLS, flag)
             self.assertEqual(set(meta), SEVEN_KEYS, flag)
             self.assertNotIn("CoS", out, flag)
 
@@ -363,7 +364,7 @@ class WithTheFlagOnThePlanReachesTheCtoTests(EndpointCase):
         orchestrate.assert_called_once_with(COMPLEX_TASK, "internal", history)
         self.assertEqual(seen["execution_plan"], plan)
         self.assertEqual(len(client.calls), 3 + 2)  # a non-routine task, stopped at the plan's 3 rounds, through the real HTTP route
-        self.assertEqual(self.names(client), [t for t in ALL_TOOLS if t not in ("save_memory", "search_memory")])
+        self.assertEqual(self.names(client), [t for t in ENDPOINT_TOOLS if t not in ("save_memory", "search_memory")])  # the plan switched the memory tools off; the internal RAG tool rides along
         self.assertIn("CoS plan: status=ready", out)
         self.assertIn("CoS recommended model: haiku, using: sonnet (current)", out)
 
@@ -391,7 +392,7 @@ class WhenTheCosFailsTheCtoStillAnswersAsBeforeTests(EndpointCase):
             self.assertTrue(any("CoS failed" in line and type(error).__name__ in line for line in logs.output), logs.output)
             self.assertNotIn("execution_plan", seen)  # no constraints
             self.assertEqual(len(client.calls), 6 + 2)  # the CTO's own full 6 rounds
-            self.assertEqual(self.names(client), ALL_TOOLS)
+            self.assertEqual(self.names(client), ENDPOINT_TOOLS)
             self.assertEqual(set(meta), SEVEN_KEYS)  # recorded exactly as it is with the flag off
             self.assertIn("CoS failed", out)
 

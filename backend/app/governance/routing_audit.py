@@ -18,6 +18,8 @@ Also redacted by GET /api/admin/audit.
 TWO MORE ACTIONS for the Century Internal RAG (the proprietary "Walled Garden", internal_rag_ingestor.py): ``internal_rag_ingestion`` (record_internal_rag_ingestion): document_id, proposed_by, approved_by,
 classification, sensitivity, and NEVER the content; ``internal_rag_access`` (record_internal_rag_access): agent_role, tier, query_hash (the SHA256 of the query), results_count, access_granted, for every query
 attempt, granted or denied, and NEVER the raw query. Labels only (see _clean_label). Written whenever a database is configured. Also redacted by GET /api/admin/audit.
+A THIRD INTERNAL RAG ACTION, ``internal_rag_approval`` (record_internal_rag_approval, internal_rag_approval.py): one row per step of the approval workflow (propose, coo_review, cao_validate, ceo_approve, view),
+GRANTED OR REFUSED: proposal_id, step, actor_role, decision, from_status, to_status, sensitivity, comments_chars (a length) and a reason code for a refusal. NEVER the content or the comments.
 THE WRITE IS A BACKGROUND THREAD, so a database that is slow adds nothing to the message's latency; a write that fails is logged (its error type only) and dropped. BACKGROUND is False in tests.
 """
 
@@ -41,6 +43,8 @@ TIER4_KEYS = ("tier", "model", "reason", "confidence", "complexity_score", "sour
 INTERNAL_RAG_ACTOR, INTERNAL_RAG_MAX_LABEL = "internal_rag", 64
 INTERNAL_RAG_INGESTION_ACTION, INTERNAL_RAG_INGESTION_TARGET = "internal_rag_ingestion", "InternalRagDocument"
 INTERNAL_RAG_ACCESS_ACTION, INTERNAL_RAG_ACCESS_TARGET = "internal_rag_access", "InternalRagQuery"
+INTERNAL_RAG_APPROVAL_ACTION, INTERNAL_RAG_APPROVAL_TARGET = "internal_rag_approval", "InternalRagProposal"
+INTERNAL_RAG_APPROVAL_KEYS = ("proposal_id", "step", "actor_role", "decision", "from_status", "to_status", "sensitivity", "comments_chars", "reason")
 INTERNAL_RAG_INGESTION_KEYS = ("document_id", "proposed_by", "approved_by", "classification", "sensitivity")
 INTERNAL_RAG_ACCESS_KEYS = ("agent_role", "tier", "query_hash", "results_count", "access_granted")
 
@@ -212,6 +216,29 @@ def record_internal_rag_access(agent_role: str, tier: int, query_hash: str, resu
         _submit_internal_rag_row(INTERNAL_RAG_ACCESS_ACTION, INTERNAL_RAG_ACCESS_TARGET, details, details["query_hash"][:16])
     except Exception as exc:
         logger.error("routing_audit: the internal RAG access row could not be prepared (%s)", type(exc).__name__)
+
+
+def build_internal_rag_approval_details(proposal_id: Any, step: Any, actor_role: Any, decision: Any, from_status: Any, to_status: Any, sensitivity: Any, comments_chars: Any = 0,
+                                        reason: Any = "") -> dict[str, Any]:
+    """The approval row's ``details`` (exactly INTERNAL_RAG_APPROVAL_KEYS). Pure. Labels and one length only: NEVER the document, the metadata values or the reviewer's comments."""
+    count = comments_chars if isinstance(comments_chars, int) and not isinstance(comments_chars, bool) and comments_chars >= 0 else 0
+    return {"proposal_id": _clean_label(proposal_id), "step": _clean_label(step), "actor_role": _clean_label(actor_role), "decision": _clean_label(decision),
+            "from_status": _clean_label(from_status), "to_status": _clean_label(to_status), "sensitivity": _clean_label(sensitivity), "comments_chars": count,
+            "reason": _clean_label(reason)}
+
+
+def record_internal_rag_approval(proposal_id: str, step: str, actor_role: str, decision: str, from_status: str, to_status: str, sensitivity: str, comments_chars: int = 0,
+                                 reason: str = "") -> None:
+    """Write one ``internal_rag_approval`` row for a step of the Internal RAG approval workflow (propose, coo_review, cao_validate, ceo_approve, view), granted or REFUSED: who, which step, the
+    decision, the status before and after, the sensitivity, the length of the comments and a short reason code for a refusal. NEVER the content or the comments. In a background thread
+    unless BACKGROUND is False. A no-op with no database. NEVER RAISES."""
+    try:
+        if not db.is_configured():
+            return
+        details = build_internal_rag_approval_details(proposal_id, step, actor_role, decision, from_status, to_status, sensitivity, comments_chars, reason)
+        _submit_internal_rag_row(INTERNAL_RAG_APPROVAL_ACTION, INTERNAL_RAG_APPROVAL_TARGET, details, details["proposal_id"])
+    except Exception as exc:
+        logger.error("routing_audit: the internal RAG approval row could not be prepared (%s)", type(exc).__name__)
 
 
 

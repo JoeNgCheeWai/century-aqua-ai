@@ -17,7 +17,7 @@ from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, langua
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
-from app.orchestration import strategic_layer, tone_adjuster
+from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import strategy_store
@@ -217,6 +217,9 @@ async def get_cao_result(
     # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the role's strategic principles go in AFTER the cached prefix,
     # with the note that the answer will be polished into plain language. A call made without its tools is made by the system (a cross-check, a consultation sub-task, a review), not by a person in the chat: it gets neither. Never raises.
     system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not tools)
+    # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): only for the INTERNAL tier (Tier 4) and never for a call made without its tools; a tool note and, for a question about Century's
+    # own data, the matching proprietary documents, AFTER the cached prefix. Any other tier (and no tier, every existing caller) gets the prompt back unchanged with no call. Never raises.
+    system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not tools)
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 

@@ -28,14 +28,14 @@ from typing import Any
 
 from anthropic import AsyncAnthropic
 
-from app.agents import llm_cache
+from app.agents import internal_rag_tools, llm_cache
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.chat_reply import strip_boilerplate, vetted_chat_reply
 from app.agents.model_tiers import tier_model
 from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
-from app.orchestration import strategic_layer
+from app.orchestration import internal_knowledge, strategic_layer
 from app.orchestration.llm_executor import select_model_tier, thinking_for
 from app.orchestration.orchestrator_agent import classify_query
 from app.prompts.cos_prompt import COS_SYSTEM_PROMPT
@@ -137,9 +137,14 @@ async def get_cos_result(
     audit: bool = True,
     user_id: str = "unknown",
     model_tier: str | None = None,
+    user_tier: str | None = None,
 ) -> COSResult:
     """
     Generate an AI_COS answer and record it for accountability.
+
+    ``user_tier`` (optional; POST /api/cos passes the internal tier, a constant: the CoS is the founder's own advisor): "internal" gives the CoS the Century Internal RAG query tool in a small bounded
+    tool loop (internal_rag_tools.run_tool_loop) plus its prompt note and, for a question about Century's own data, the matching documents. With no tier (every other caller) the CoS makes exactly
+    one plain call with no tool, as before.
 
     ``context`` is optional background the caller supplies (a dict): it is added to the question inside a delimited block labelled as data, and it is part of what is audited.
     ``model_tier`` ("haiku", "sonnet" or "opus") forces a tier; left out, choose_model_tier decides. With ``audit=True`` (default) one row goes into AgentAuditLog under agent id
@@ -165,6 +170,8 @@ async def get_cos_result(
     # THE STRATEGIC LAYER (orchestration/strategic_layer.py; ships OFF: ENABLE_STRATEGIC_LAYER). Steps A and B: for a strategic or planning question the CoS's strategic principles go in AFTER the cached prefix, with the
     # note that the answer will be polished. Every call here is a person talking to the CoS (POST /api/cos), so none is exempt. Never raises.
     system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID)
+    # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only, AFTER the cached prefix; unchanged for any other tier (and no tier). Never raises.
+    system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier)
     params: dict[str, Any] = {
         "model": model_id,
         "max_tokens": COS_MAX_TOKENS,
@@ -174,7 +181,12 @@ async def get_cos_result(
     thinking = thinking_for(tier)
     if thinking is not None:
         params["thinking"] = thinking  # keeps hidden thinking from eating the output cap (see llm_executor.THINKING_BY_TIER)
-    response = await llm_cache.create(_get_client(), **params)
+    if internal_rag_tools.offered(AGENT_ID, user_tier):  # the internal tier: a small bounded tool loop (the CoS has no other tool)
+        loop_args = {key: params[key] for key in params if key not in ("model", "max_tokens", "system", "messages")}
+        response = await internal_rag_tools.run_tool_loop(_get_client(), AGENT_ID, user_tier, model=params["model"], max_tokens=params["max_tokens"], system=params["system"],
+                                                          messages=params["messages"], create=llm_cache.create, **loop_args)
+    else:
+        response = await llm_cache.create(_get_client(), **params)
 
     raw = "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
     if not raw.strip():

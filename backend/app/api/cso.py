@@ -124,8 +124,10 @@ async def cso(
         # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CSO on, else nothing is called). A failure or timeout is
         # logged and the CSO answers as before. The CSO has no tools, so the plan's only effect is that it is recorded in the audit row's telemetry (see cso_agent.get_cso_result).
         prepared = await cos_gateway.prepare("cso", asked, request.user_tier, history, user_id)
+        # The tier is passed ONLY when it is the internal tier (Tier 4: the Century Internal RAG tools); for every other tier this call is exactly what it was.
+        tier_kwargs = {"user_tier": "internal"} if normalize_tier(request.user_tier) == "internal" else {}
         result = await get_cso_result(
-            prepared.message, history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False, **prepared.plan_kwargs,
+            prepared.message, history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False, **tier_kwargs, **prepared.plan_kwargs,
         )
         return CSOResponse(
             response=result.reply,
