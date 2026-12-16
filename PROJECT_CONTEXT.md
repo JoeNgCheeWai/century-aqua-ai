@@ -1,6 +1,53 @@
 # Century Aqua AI (CAIP) - Architect's Blueprint
 
+## Audit-Verified Build Status (2026-12-16)
+
+Source: `backend/AUDIT_REPORT_2026-12-16.md` (local, untracked at audit time). This section supersedes earlier build-status notes wherever they conflict.
+
+### Verified on main @ 85a5499
+- `main` matched `origin/main` at audit time.
+- CAO statutory block is present: `app/prompts/cao_prompt.py:103`.
+- Audience-Aware Delivery Rule 4 is present: `app/prompts/communication_protocol.py:40`.
+- Language guard runs inline for CAO, COO, CMO, and CTO. CSO and CoS have no guard call site.
+- Only CTO guard findings reach the audit trail, and they are truncated. Other agents log guard findings to console only.
+- `POST /api/cso/upload` contract was verified by code read, not live-called: JSON only; header `X-Internal-CEO-Key` checked against `INTERNAL_CEO_KEY`; required fields are `content`, `source`, `classification`, `sensitivity`.
+- Stray root files `test_direct_qwen.py` and `test_qwen_key.py` no longer exist.
+
+### Built but unmerged / not on remote
+- `bc1aa02` (`feat/cos-orchestration-wiring`): `/api/cos` escalation and `ENABLE_CHIEF_OF_STAFF_COS`. Not on `main` or any remote.
+- `41392821` (`docs/update-build-status`): earlier “Current Build Status” doc update. Not merged.
+
+### Flag wiring truth
+- `ENABLE_CHIEF_OF_STAFF_COS` is dead config on `main`; setting it in Render does nothing until the branch is merged or rebuilt.
+- `KNOWLEDGE_INGEST`, `ENABLE_STRATEGIC_LAYER`, and about ten other flags are referenced in code but absent from `render.yaml`; dashboard values are owner-reported.
+- `ORCHESTRATION_OPTIMIZER_SCHEDULE` IS set to "true" in `render.yaml:110`. Any earlier note saying it is not set is wrong.
+- Production `ENABLE_TIER4_ROUTING`, `ENABLE_QWEN_ROUTING`, and `QWEN_MODEL` are owner-only; check these first when triaging test/env failures.
+
+### Constitution and governance
+- No “Epistemic Humility” clause and no “Concrete Deliverable First” amendment exists anywhere in the repo. The approved wording is not wired.
+- “Recommendation for human review:” and “Recommendation for CEO review:” are distinct closing/opening lines, not an inconsistency.
+- No general author != approver enforcement exists. Only role rules exist, such as COO deciding CTO/CAO/CMO tasks.
+- All four trimmed CTO safety lines are absent from `cto_prompt.py`, including the qualified-professionals line.
+
+### Memory and metabolism
+- The memory-failure phrases are not hardcoded. Raw tool errors from `memory_tools.py:268-329` can reach the model; no code filters them before the CEO-facing reply.
+- Optimizer starvation: only CTO writes/reads retrieval tuning; its `internal` tier is excluded at `chief_of_staff.py:567`. Optimizer state is local-disk JSON, lost on Render redeploy.
+- Predictions can resolve only when `FarmRecord` rows exist; nothing in `backend/app` loads them.
+- Scheduled fetcher first sweep is 48 hours after startup; free-tier sleep/redeploy can reset it. A manual admin-gated trigger exists in `app/api/fetch_orchestration.py`.
+
+### Test-suite truth (audit run)
+- Full suite: 6319 tests, 42 failures, 3 errors. Owner previously saw 4 errors; delta unexplained.
+- 34 of 45 failing entries pass when `ENABLE_TIER4_ROUTING`, `ENABLE_QWEN_ROUTING`, and `QWEN_MODEL` are blanked. Local `.env` sets these three.
+- Remaining 11 are all `test_consultation_decomposition` and fail only inside the full run; cause unknown.
+
+### Audit caveats / owner-only
+- Audit ran extra targeted reruns with env vars blanked; temp outputs live in `%TEMP%`, outside the repo.
+- `require_internal_key` / `require_actor` were not read; some auth internals remain unverified.
+- Owner must verify Render env var names, fetch-sweep logs, free-vs-paid hosting, and production Qwen/Tier-4 flags.
+
 ## Build Status (Updated: 2026-12-14)
+
+Superseded by ‘Audit-Verified Build Status (2026-12-16)’ wherever they conflict.
 
 This section is the ground truth, verified by direct file reads, import/usage searches and git history (not inferred from other docs). It supersedes anything below that conflicts with it. The rest of this file was last substantively updated **Nov 17, 2026**, which is **before all orchestration-layer work began** (first orchestration commit `d4dc514`, Dec 7) — treat Sections 1-17 below as historical/Phase 1-2 context, not current architecture, wherever they touch routing, memory or self-tuning.
 
@@ -20,7 +67,7 @@ This section is the ground truth, verified by direct file reads, import/usage se
 - **Shared Context Store** (`app/orchestration/shared_context.py`): cross-agent working memory for one request, now active — the whiteboard the parallel executor and synthesizer share for each run.
 - **Synthesizer** (`app/orchestration/synthesizer.py`): multi-agent output synthesis, now active — live-fire verified: one Sonnet call combined 4 agents' findings into a single labelled bottom-line recommendation.
 - **Optimization Engine** (`app/orchestration/optimization_engine.py`): self-tuning feedback loop, built and wired — the live Chief of Staff reads its output (tuned constraints) on every request, but its 24-hour background learning cycle is **opt-in, not unconditional**: `start_learning_job()` does nothing unless `ORCHESTRATION_OPTIMIZER_SCHEDULE` is `true`/`on`/`1`/`yes` (default `false`; see Critical Issues).
-- **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): now active — chained all the way to retrieval (`rag_config`) and the memory write gate (`salience_floor`) through the live Chief of Staff. The optimizer is **built and wired, but its learning cycle requires `ORCHESTRATION_OPTIMIZER_SCHEDULE=true` to activate**. That variable is **currently NOT set** in `render.yaml` or `backend/.env` (`.env.example` defaults it to `false`), so the 24-hour learning job never starts and the optimizer **remains in the `"withheld"` state** (no tuned entry can be created). It live-fire-tested correctly with a seeded entry (`gaussian.decision` flips to `"applied"` and the tuned `top_k`/`similarity_threshold`/`salience_threshold` propagate into `rag_config`/`memory_config`), but it will **not** transition to `"applied"` on its own from real traffic until `ORCHESTRATION_OPTIMIZER_SCHEDULE` is set to `true` (and enough resolved outcomes accumulate to meet the evidence bar). Its parameter file (`backend/var/orchestration_params.json`) is also on ephemeral disk on Render's free plan, so learned values are lost on a redeploy.
+- **Gaussian Optimizer** (`app/orchestration/gaussian_optimizer.py`): now active — chained all the way to retrieval (`rag_config`) and the memory write gate (`salience_floor`) through the live Chief of Staff. The optimizer is **built and wired, and its learning cycle requires `ORCHESTRATION_OPTIMIZER_SCHEDULE=true`**. That variable **IS set to `"true"` in `render.yaml`** (line 110; staging line 238), so the 24-hour learning job is scheduled on Render (it is not in the local `backend/.env`, and `.env.example` defaults it to `false`; the Render dashboard value is owner-only). Setting it does not by itself make the optimizer learn: no tuned entry can be created from real traffic yet, so it can stay in the `"withheld"` state (see optimizer starvation in "Audit-Verified Build Status (2026-12-16)" above). It live-fire-tested correctly with a seeded entry (`gaussian.decision` flips to `"applied"` and the tuned `top_k`/`similarity_threshold`/`salience_threshold` propagate into `rag_config`/`memory_config`), but it will **not** transition to `"applied"` on its own from real traffic until enough qualifying resolved outcomes accumulate to meet the evidence bar (the flag is already set). Its parameter file (`backend/var/orchestration_params.json`) is also on ephemeral disk on Render's free plan, so learned values are lost on a redeploy.
 - **CSO routing fully integrated** (commit `df3805d`): a new `"scientific"` query type was added to the Chief of Staff's `_ROUTES` table (`chief_of_staff.py`), and `/api/cso.py` is now wired through `cos_gateway.py` exactly like `/api/cao`, `/api/coo` and `/api/cmo`. Since the CSO has no tools, a plan can only be recorded in its audit telemetry, never enforced. Live-fire verified: the decomposer independently assigned a biosecurity sub-task to the CSO, which ran in parallel and contributed to the synthesis.
 - **Graceful degradation with an `AdminAuditLog` audit trail** (commit `df3805d`): every Chief of Staff failure or timeout was already logged and already fell back to the pre-CoS behaviour (this was true before Dec 11 too); as of this commit it ALSO writes one `AdminAuditLog` row (action `cos_degraded`: agent, error type, whether it timed out), via `app/api/cos_gateway._record_degradation`, wired into both the CAO/COO/CMO/CSO gateway and the CTO pilot.
 - **Century Internal RAG, the "Walled Garden"** (merged to `main` as PR #77 and deployed; full description in Section 33): an isolated Pinecone namespace (`century_internal_rag`) for Century's proprietary IP, readable only by Tier 4 internal agents (CTO, COO, CAO, CSO, CMO, CoS) and fed only through a CSO, COO, CAO (and, for high sensitivity, CEO) approval chain. `ENABLE_INTERNAL_RAG` defaults to on and is not set in `render.yaml`. Limits: the proposal store is in memory, and there is no HTTP endpoint yet for the CEO's final approval, so a high-sensitivity document cannot be completed over HTTP.
@@ -62,7 +109,7 @@ New CTO tools: `research_tech_literature`, `emergency_fetch`, `propose_hotfix`, 
 - Nothing is outstanding in this category now: the two items that were listed here (cross-agent conflict detection and predictive scenario modeling) are built; see **Built but Gated Off** above. A memory's `disputed` status is still set by a person only: the conflict detector flags disagreements between agents' answers and changes no memory.
 
 ### ⚠️ Critical Issues
-- **`ORCHESTRATION_OPTIMIZER_SCHEDULE` not set — optimizer cannot learn from production traffic until this flag is enabled.** `app/main.py` calls `optimization_engine.start_learning_job()` at startup, which returns without starting anything unless the flag is `true`/`on`/`1`/`yes`. It is absent from `render.yaml` and `backend/.env`, so no 24-hour learning cycle runs, no source weights are recalibrated and the Gaussian Optimizer stays `"withheld"`. Earlier versions of this file wrongly said the cycle runs unconditionally.
+- **`ORCHESTRATION_OPTIMIZER_SCHEDULE` IS set to `"true"` in `render.yaml:110` (corrected 2026-12-16: an earlier version of this note said it was not set).** `app/main.py` calls `optimization_engine.start_learning_job()` at startup, which starts the 24-hour job when the flag is `true`/`on`/`1`/`yes`. The audit found it set in `render.yaml` (production line 110, staging line 238) and absent from the local `backend/.env`; whether the Render dashboard overrides it is owner-only. Setting the flag does not by itself make the optimizer learn from production traffic: see optimizer starvation in "Audit-Verified Build Status (2026-12-16)" above. Earlier versions of this file wrongly said the cycle runs unconditionally.
 - **Predictive memory storage — now URGENT:** predictions are stored in `backend/var/orchestration_params.json`, a local file on ephemeral disk. On Render's free plan this **does not survive a redeploy** — every prediction is lost on the next deploy. This was a known gap while the orchestration layer was gated off; now that it is **live in production** (commit `df3805d`) and actively generating predictions on real traffic, every one of them is at risk on the next redeploy. Needs migration to Postgres before it can be relied on.
 - **PROJECT_CONTEXT.md staleness:** the rest of this file was last updated Nov 17, 2026, three weeks before the orchestration layer existed. Update this file after every major milestone going forward, or it will keep drifting from the live system. (Updated Dec 13 for the CTO heart: Section 31, the Section 11 governance rules, and this Build Status.)
 
