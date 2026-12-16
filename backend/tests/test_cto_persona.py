@@ -135,7 +135,9 @@ class TheOldNoToolsWordingWasCorrectedNotLeftContradictingTests(unittest.TestCas
         # tells the CTO to call get_rejection_feedback, so it cannot be left out. The hard ceiling above (16500) is unchanged. Still a ceiling, not a target.
         # 15700 -> 17000 for the balanced conversational style block (prompts/response_style.py, about 1,300 tokens; the prompt is now about 16,970, so this guard has almost no
         # headroom left: the next addition must trim something first). The hard ceiling above is 17500 now.
-        self.assertLessEqual(len(SYSTEM) // 4, 17000, "the CTO prompt has less than 500 tokens of headroom under the 17,500 ceiling: trim before you add")
+        # 17000 -> 17400 for the MANDATORY COMMUNICATION RULES block (prompts/communication_protocol.py, 2,466 characters, about 616 estimated tokens; the prompt was about 16,694 and is
+        # now about 17,311). That leaves under 200 tokens below the hard ceiling of 17500, which is unchanged: the NEXT addition must trim something first.
+        self.assertLessEqual(len(SYSTEM) // 4, 17400, "the CTO prompt has less than 100 tokens of headroom under the 17,500 ceiling: trim before you add")
 
 class TheConcisenessRuleIsThereTests(unittest.TestCase):
     """Long feature designs ran past the serverless time limit, so the CTO must open with a short outline (CRITICAL RESPONSE RULE)."""
