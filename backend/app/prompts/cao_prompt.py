@@ -107,6 +107,11 @@ from app.prompts.response_style import style_block  # noqa: E402
 
 CAO_SYSTEM_PROMPT = CAO_SYSTEM_PROMPT + "\n\n" + style_block("cao")
 
+# The Zero-Friction Communication Protocol (prompts/communication_protocol.py): MANDATORY COMMUNICATION RULES and the CAO's DO NOT list, appended LAST. Wording only.
+from app.prompts.communication_protocol import mandatory_communication_rules  # noqa: E402
+
+CAO_SYSTEM_PROMPT = CAO_SYSTEM_PROMPT + "\n\n" + mandatory_communication_rules("cao")
+
 
 
 

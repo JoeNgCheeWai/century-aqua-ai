@@ -89,6 +89,12 @@ from app.prompts.response_style import style_block  # noqa: E402
 # connected prose and natural citation within them, and adds no heading of its own. CSO_FORMAT_PROMPT itself is unchanged.
 CSO_SYSTEM_PROMPT = _CSO_ROLE + "\n" + _CSO_SCIENCE + "\n" + CSO_FORMAT_PROMPT + "\n\n" + style_block("cso")
 
+# The Zero-Friction Communication Protocol (prompts/communication_protocol.py): MANDATORY COMMUNICATION RULES and the CSO's DO NOT list, appended LAST. Wording only: the block says it
+# changes no required section, and CSO_FORMAT_PROMPT (the five headings code checks for) is untouched.
+from app.prompts.communication_protocol import mandatory_communication_rules  # noqa: E402
+
+CSO_SYSTEM_PROMPT = CSO_SYSTEM_PROMPT + "\n\n" + mandatory_communication_rules("cso")
+
 # What the CSO returns, with NO model call, for a question that is pure farm engineering. It is written in the same five sections as every other CSO answer, so it
 # carries the Required Human Review line and a stated confidence, and the constitutional score reads it like any other answer.
 ENGINEERING_REDIRECT = """**Diagnosis / Assessment**

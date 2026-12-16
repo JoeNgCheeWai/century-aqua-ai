@@ -160,6 +160,12 @@ from app.prompts.response_style import style_block  # noqa: E402
 
 CTO_SYSTEM_PROMPT = CTO_SYSTEM_PROMPT + "\n\n" + style_block("cto")
 
+# The Zero-Friction Communication Protocol (prompts/communication_protocol.py): MANDATORY COMMUNICATION RULES and the CTO's DO NOT list, appended LAST. Wording only: the block says it
+# changes no required format, so the RESPONSE FORMAT for a plan or a change (which cto_response_validator enforces in code) still wins.
+from app.prompts.communication_protocol import mandatory_communication_rules  # noqa: E402
+
+CTO_SYSTEM_PROMPT = CTO_SYSTEM_PROMPT + "\n\n" + mandatory_communication_rules("cto")
+
 
 
 

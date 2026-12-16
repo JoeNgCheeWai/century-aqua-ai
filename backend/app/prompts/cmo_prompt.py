@@ -131,6 +131,11 @@ from app.prompts.response_style import style_block  # noqa: E402
 
 CMO_SYSTEM_PROMPT = CMO_SYSTEM_PROMPT + "\n\n" + style_block("cmo")
 
+# The Zero-Friction Communication Protocol (prompts/communication_protocol.py): MANDATORY COMMUNICATION RULES and the CMO's DO NOT list, appended LAST. Wording only.
+from app.prompts.communication_protocol import mandatory_communication_rules  # noqa: E402
+
+CMO_SYSTEM_PROMPT = CMO_SYSTEM_PROMPT + "\n\n" + mandatory_communication_rules("cmo")
+
 
 
 

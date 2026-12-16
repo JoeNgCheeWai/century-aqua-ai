@@ -81,9 +81,14 @@ class StyleBlockTests(unittest.TestCase):
 
 class EveryPromptCarriesTheStyleTests(unittest.TestCase):
     def test_all_seven_prompts_end_with_their_own_block_exactly_once(self):
+        # The six executives now carry the MANDATORY COMMUNICATION RULES (prompts/communication_protocol.py) AFTER the style block, so for them the style block is the last thing
+        # BUT that one wording-only block; Dr. Aqua has no such block and still ends with the style block itself.
+        from app.prompts.communication_protocol import mandatory_communication_rules
+
         for agent, prompt in PROMPTS.items():
             with self.subTest(agent=agent):
-                self.assertTrue(prompt.endswith(style_block(agent)), "the style block is the last thing in the prompt")
+                tail = style_block(agent) + ("" if agent == "dr_aqua" else "\n\n" + mandatory_communication_rules(agent))
+                self.assertTrue(prompt.endswith(tail), "the style block is the last thing in the prompt, followed only by the communication rules for an executive")
                 self.assertEqual(prompt.count(HEADING), 1)
                 self.assertEqual(sum(prompt.count(name) for name in RULE_NAMES), len(RULE_NAMES))
 
