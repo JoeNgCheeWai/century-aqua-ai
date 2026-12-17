@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from app.agents import coo as coo_module 
+from app.agents import coo_agent as coo_module 
 from app.governance import internal_rag_approval as approval
 from app.api.security import require_agent_active
 
@@ -31,7 +31,7 @@ async def _process_proposal(proposal_id: str) -> None:
         message = f"Please review internal RAG proposal {proposal_id}. Read the document, then decide whether to approve or reject it on the merits."
         
         result = await coo_module.get_coo_result(
-            message=message,
+            query=message,
             history=[],
             user_id="proposal_automator",
             user_tier="internal",
@@ -57,7 +57,8 @@ async def _poll_loop() -> None:
     while True:
         try:
             pending = approval.list_pending("COO")
-            for proposal_id in pending:
+            for p in pending:
+                proposal_id = p["proposal_id"]
                 if _attempts.get(proposal_id, 0) >= MAX_ATTEMPTS:
                     continue
                 await _process_proposal(proposal_id)
