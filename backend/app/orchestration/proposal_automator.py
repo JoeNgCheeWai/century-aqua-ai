@@ -41,7 +41,7 @@ async def _process_proposal(proposal_id: str) -> None:
         new_status = proposal.get("status") if proposal else None
         
         if new_status and new_status != PENDING_COO:
-            logger.info(f"proposal_automator: {proposal_id} moved from {PENDING_COO} to {new_status}")
+            print(f"proposal_automator: {proposal_id} moved from {PENDING_COO} to {new_status}", flush=True)
             _attempts.pop(proposal_id, None)
         else:
             logger.warning(f"proposal_automator: {proposal_id} still {PENDING_COO} after COO call")
@@ -53,7 +53,7 @@ async def _process_proposal(proposal_id: str) -> None:
         _attempts[proposal_id] = _attempts.get(proposal_id, 0) + 1
 
 async def _poll_loop() -> None:
-    logger.info(f"proposal_automator: starting poll loop (interval={POLL_INTERVAL}s)")
+    print(f"proposal_automator: starting poll loop (interval={POLL_INTERVAL}s)", flush=True)
     while True:
         try:
             pending = approval.list_pending("COO")
@@ -72,16 +72,16 @@ _task: asyncio.Task | None = None
 def start_automator() -> None:
     global _task
     if os.getenv("PROPOSAL_AUTOMATOR_ENABLED", "false").lower() != "true":
-        logger.info("proposal_automator: disabled (set PROPOSAL_AUTOMATOR_ENABLED=true to enable)")
+        print("proposal_automator: disabled (set PROPOSAL_AUTOMATOR_ENABLED=true to enable)", flush=True)
         return
     if _task and not _task.done():
-        logger.warning("proposal_automator: already running")
+        print("proposal_automator: already running", flush=True)
         return
     _task = asyncio.create_task(_poll_loop())
-    logger.info("proposal_automator: background task started")
+    print("proposal_automator: background task started", flush=True)
 
 def stop_automator() -> None:
     global _task
     if _task and not _task.done():
         _task.cancel()
-        logger.info("proposal_automator: background task stopped")
+        print("proposal_automator: background task stopped", flush=True)
