@@ -17,7 +17,6 @@ import secrets
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from app.orchestration import proposal_automator
 from app.agents.gatekeeper import is_aquaculture_related
 from app.agents.dr_aqua import get_aquaculture_answer
 from app.api.admin.agents.kill import router as admin_kill_router
