@@ -45,6 +45,10 @@ Source: `backend/AUDIT_REPORT_2026-12-16.md` (local, untracked at audit time). T
 - `require_internal_key` / `require_actor` were not read; some auth internals remain unverified.
 - Owner must verify Render env var names, fetch-sweep logs, free-vs-paid hosting, and production Qwen/Tier-4 flags.
 
+### Live-verification updates (2026-12-16, post-audit)
+- **CEO-key gated upload: CONFIRMED LIVE (owner-reported).** `POST /api/cso/upload` authenticated with the CEO key, received the document and returned a `proposal_id` with status `pending_co_review`. This closes the audit caveat that the contract was verified by code read only. What this proves: the key gate, the request schema and the CSO proposal step work in the live deployment. What it does not prove: the document is not in the knowledge base yet. It stays a proposal until the COO, CAO and, if sensitive, the CEO approve it. The proposal store is in memory (lost on a restart or sleep), and no HTTP route exists for the CEO approval (see the audit report, section D). Those later stages are not confirmed live.
+- **Metabolism mechanism (fetcher): wired, execution of a sweep still unverified.** The scheduling paths exist (in-process 48-hour loop, GitHub Actions daily call, Render cron). A sweep actually fetching needs `KNOWLEDGE_INGEST` on and `TAVILY_API_KEY` set; neither is in `render.yaml`. Whether either is set, and whether any sweep has run, is owner-only and has not been verified. A green GitHub Actions run does not prove a fetch: the endpoint answers 200 with `started: false` when fetching is off.
+
 ## Build Status (Updated: 2026-12-14)
 
 Superseded by ‘Audit-Verified Build Status (2026-12-16)’ wherever they conflict.
