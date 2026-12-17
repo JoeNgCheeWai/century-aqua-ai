@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from app.agents import coo as coo_module 
+from app.agents.coo_agent import get_coo_result
 from app.governance import internal_rag_approval as approval
 from app.api.security import require_agent_active
 
@@ -30,7 +30,8 @@ async def _process_proposal(proposal_id: str) -> None:
         
         message = f"Please review internal RAG proposal {proposal_id}. Read the document, then decide whether to approve or reject it on the merits."
         
-        result = await coo_module.get_coo_result(
+        # Call the COO agent directly
+        result = await get_coo_result(
             message=message,
             history=[],
             user_id="proposal_automator",
