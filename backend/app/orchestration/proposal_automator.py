@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from app.agents import coo as coo_module 
+from app.agents import coo_agent as coo_module 
 from app.governance import internal_rag_approval as approval
 from app.api.security import require_agent_active
 
