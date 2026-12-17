@@ -43,6 +43,9 @@ async def _process_proposal(proposal_id: str) -> None:
         if new_status and new_status != PENDING_COO:
             print(f"proposal_automator: {proposal_id} moved from {PENDING_COO} to {new_status}", flush=True)
             _attempts.pop(proposal_id, None)
+            history = proposal.get("history") or []
+            last = history[-1] if history and isinstance(history[-1], dict) else {}
+            print(f"proposal_automator: {proposal_id} COO decision={last.get('decision')} comments={str(last.get('comments') or '')[:500]!r}", flush=True)
         else:
             logger.warning(f"proposal_automator: {proposal_id} still {PENDING_COO} after COO call")
             _attempts[proposal_id] = _attempts.get(proposal_id, 0) + 1
