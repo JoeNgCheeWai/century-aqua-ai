@@ -72,13 +72,13 @@ _task: asyncio.Task | None = None
 def start_automator() -> None:
     global _task
     if os.getenv("PROPOSAL_AUTOMATOR_ENABLED", "false").lower() != "true":
-        logger.info("proposal_automator: disabled (set PROPOSAL_AUTOMATOR_ENABLED=true to enable)")
+        print("proposal_automator: disabled (set PROPOSAL_AUTOMATOR_ENABLED=true to enable)", flush=True)
         return
     if _task and not _task.done():
-        logger.warning("proposal_automator: already running")
+        print("proposal_automator: already running", flush=True)
         return
     _task = asyncio.create_task(_poll_loop())
-    logger.info("proposal_automator: background task started")
+    print("proposal_automator: background task started", flush=True)
 
 def stop_automator() -> None:
     global _task
