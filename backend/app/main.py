@@ -17,7 +17,7 @@ import secrets
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-
+from app.orchestration import proposal_automator
 from app.agents.gatekeeper import is_aquaculture_related
 from app.agents.dr_aqua import get_aquaculture_answer
 from app.api.admin.agents.kill import router as admin_kill_router
@@ -171,6 +171,29 @@ async def _stop_scheduled_fetch_job() -> None:
         await fetch_scheduler.stop_fetch_job()
     except Exception as exc:
         print(f"scheduled fetch: could not stop cleanly ({type(exc).__name__})", flush=True)
+
+# The proposal automator (app/orchestration/proposal_automator.py): polls the
+# in-memory _PROPOSALS dictionary and automatically routes pending_co_review
+# documents to the COO agent. OFF unless PROPOSAL_AUTOMATOR_ENABLED=true.
+# Phase 1: COO-only. Phase 2: add CAO automation.
+@app.on_event("startup")
+async def _start_proposal_automator() -> None:
+    try:
+        from app.orchestration import proposal_automator
+
+        proposal_automator.start_automator()
+    except Exception as exc:  # the app must always start, whatever the automator does
+        print(f"proposal automator: could not start ({type(exc).__name__}); the app starts without it", flush=True)
+
+
+@app.on_event("shutdown")
+async def _stop_proposal_automator() -> None:
+    try:
+        from app.orchestration import proposal_automator
+
+        proposal_automator.stop_automator()
+    except Exception as exc:
+        print(f"proposal automator: could not stop cleanly ({type(exc).__name__})", flush=True)
 
 
 # Comma-separated list of allowed frontend origins (no trailing slashes).
