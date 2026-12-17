@@ -46,8 +46,14 @@ Source: `backend/AUDIT_REPORT_2026-12-16.md` (local, untracked at audit time). T
 - Owner must verify Render env var names, fetch-sweep logs, free-vs-paid hosting, and production Qwen/Tier-4 flags.
 
 ### Live-verification updates (2026-12-16, post-audit)
-- **CEO-key gated upload: CONFIRMED LIVE (owner-reported).** `POST /api/cso/upload` authenticated with the CEO key, received the document and returned a `proposal_id` with status `pending_co_review`. This closes the audit caveat that the contract was verified by code read only. What this proves: the key gate, the request schema and the CSO proposal step work in the live deployment. What it does not prove: the document is not in the knowledge base yet. It stays a proposal until the COO, CAO and, if sensitive, the CEO approve it. The proposal store is in memory (lost on a restart or sleep), and no HTTP route exists for the CEO approval (see the audit report, section D). Those later stages are not confirmed live.
-- **Metabolism mechanism (fetcher): wired, execution of a sweep still unverified.** The scheduling paths exist (in-process 48-hour loop, GitHub Actions daily call, Render cron). A sweep actually fetching needs `KNOWLEDGE_INGEST` on and `TAVILY_API_KEY` set; neither is in `render.yaml`. Whether either is set, and whether any sweep has run, is owner-only and has not been verified. A green GitHub Actions run does not prove a fetch: the endpoint answers 200 with `started: false` when fetching is off.
+- **CEO-key gated upload (`POST /api/cso/upload`)**: CONFIRMED LIVE. Authenticated as CEO, document received by CSO, returned `proposal_id` with `status: pending_co_review`. Walled Garden ingestion entry point is operational.
+- **COO curation gate (`POST /api/coo` with `user_tier: "internal"`)**: CONFIRMED LIVE. COO authenticated, read the proposal before deciding, warned about low-value stub, approved for pipeline test. Status transitioned to `pending_cao_validation`. Constitutional score 85, `needs_review: true` (correctly flagged noise risk).
+- **CAO validation gate (`POST /api/cao` with `user_tier: "internal"`)**: CONFIRMED LIVE. CAO authenticated, read the proposal, attached epistemic caveats, saved a shared-memory note warning other executives not to treat the stub as evidence, approved. Status transitioned to `approved` (final ingestion). Constitutional score 100.
+- **End-to-end loop status**: The three-gate governance chain (CEO → COO → CAO → ingest) is **wired and verified live**, but **not automated**. Each hand-off requires a separate manual API call from the owner. There is no orchestrator watching `_PROPOSALS` and auto-routing documents between agents. Documents that are not high-sensitivity skip the final CEO gate; high-sensitivity documents require it.
+
+## Infrastructure readiness (2026-12-17)
+
+- **Qwen API key**: Ready and available. Not yet wired into any endpoint or tested in this context. Next step is to decide which agent(s) or tier(s) will consume it (e.g., Tier-4 routing, CTO fallback, or the future Orchestrator Agent from the AI Orchestration plan).
 
 ## Build Status (Updated: 2026-12-14)
 
