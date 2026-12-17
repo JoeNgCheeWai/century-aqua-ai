@@ -28,7 +28,7 @@ async def _process_proposal(proposal_id: str) -> None:
             logger.warning(f"proposal_automator: COO is inactive (kill switch), skipping {proposal_id}")
             return
         
-        message = f"Please review internal RAG proposal {proposal_id}. Read the document, then decide whether to approve or reject it on the merits."
+        message = f"Please review internal RAG proposal {proposal_id}. Read the document, then decide whether to approve or reject it on the merits. Record your decision with the review_internal_document tool."
         
         result = await coo_module.get_coo_result(
             query=message,
