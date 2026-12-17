@@ -183,8 +183,9 @@ async def _start_proposal_automator() -> None:
 
         proposal_automator.start_automator()
     except Exception as exc:  # the app must always start, whatever the automator does
-        print(f"proposal automator: could not start ({type(exc).__name__}); the app starts without it", flush=True)
-
+        import traceback
+        print(f"proposal automator: could not start ({type(exc).__name__}: {exc}); the app starts without it", flush=True)
+        traceback.print_exc()
 
 @app.on_event("shutdown")
 async def _stop_proposal_automator() -> None:
