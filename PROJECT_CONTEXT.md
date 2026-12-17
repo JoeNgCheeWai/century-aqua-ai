@@ -51,6 +51,16 @@ Source: `backend/AUDIT_REPORT_2026-12-16.md` (local, untracked at audit time). T
 - **CAO validation gate (`POST /api/cao` with `user_tier: "internal"`)**: CONFIRMED LIVE. CAO authenticated, read the proposal, attached epistemic caveats, saved a shared-memory note warning other executives not to treat the stub as evidence, approved. Status transitioned to `approved` (final ingestion). Constitutional score 100.
 - **End-to-end loop status**: The three-gate governance chain (CEO → COO → CAO → ingest) is **wired and verified live**, but **not automated**. Each hand-off requires a separate manual API call from the owner. There is no orchestrator watching `_PROPOSALS` and auto-routing documents between agents. Documents that are not high-sensitivity skip the final CEO gate; high-sensitivity documents require it.
 
+## Current Development Status (2026-12-17)
+
+Supersedes the "not automated" note in the live-verification updates above.
+
+- ✅ **Proposal Automator (Phase 1) is LIVE on Render** (`app/orchestration/proposal_automator.py`, started from `app/main.py`; gated by `PROPOSAL_AUTOMATOR_ENABLED`).
+- ✅ **Background polling task deployed**: polls every 10 seconds (`PROPOSAL_AUTOMATOR_POLL_INTERVAL`, default 10).
+- ✅ **Automatically routes `pending_co_review` documents to the COO agent**, one proposal at a time, with a cap of 2 attempts per proposal (`PROPOSAL_AUTOMATOR_MAX_ATTEMPTS`); stuck proposals are left pending for human review. CAO automation is not built yet (Phase 2).
+- ✅ **Defensive architecture**: the top-level `proposal_automator` import was removed from `main.py` (the startup/shutdown hooks import it inside a try/except, so a broken automator cannot stop the app booting), and lifecycle messages use `print(..., flush=True)` for guaranteed Render log visibility.
+- 🚧 **Next: fix COO agent JSON output formatting.** Per the owner, the COO currently returns plain text, which causes a safe rejection. Not yet verified in code or against live logs by this update.
+
 ## Infrastructure readiness (2026-12-17)
 
 - **Qwen API key**: Ready and available. Not yet wired into any endpoint or tested in this context. Next step is to decide which agent(s) or tier(s) will consume it (e.g., Tier-4 routing, CTO fallback, or the future Orchestrator Agent from the AI Orchestration plan).
