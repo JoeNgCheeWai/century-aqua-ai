@@ -1,0 +1,226 @@
+# Century Aqua AI - Project Backlog
+
+- **Last Updated:** December 18, 2026
+- **Owner:** Joe Ng (CEO)
+- **Executor:** AI CTO (Cline)
+- **Status:** Active Development
+- **Verified against:** `origin/main` at `7643733` (PR #95)
+- **Companion:** `SYSTEM_MANUAL.md` says how the system works today. This file says what to build next.
+
+## How to use this file (rules for the AI CTO)
+
+- Pick the highest item whose `Depends on` items are all `[x]`.
+- Audit before build: read the matching `SYSTEM_MANUAL.md` section and search the code first. Each item lists what already exists.
+- One PR per item. Flag-gated, default off. Update `SYSTEM_MANUAL.md` in the same PR.
+- Tick `[x]` only after the PR is merged. Add the PR number.
+- Never merge your own PR. Never touch a dashboard (Render, Vercel, Neon, GitHub): ask Joe.
+- `Who: Joe` means only Joe can do it. `Who: AI` means a PR.
+- IDs are stable. Never reuse one.
+- Priority: P0 now, P1 next, P2 later, P3 future.
+
+## 🚀 Current Sprint / Focus
+
+- [x] **B-001** PR #94 Memory Controller prerequisites (tier plumbing, probation review, learned state in Postgres, event-loop protection) — **MERGED** (`4de48cb`)
+- [x] **B-002** PR #95 `SYSTEM_MANUAL.md` and dead-reference fixes (20 files) — **MERGED** (`7643733`)
+- [ ] **B-003** Apply the Memory Controller migration to a STAGING Neon branch and monitor for 1 week (P0, Who: Joe, with AI reading the logs)
+  - Migration: `frontend/prisma/migrations/20261218100000_add_memory_rule_and_source_reliability`
+  - The `Prisma migrate` workflow uses the PRODUCTION secret only. For a Neon branch run `npx prisma migrate deploy --config prisma7.config.ts` from `frontend/` with `DATABASE_URL` set to the branch's direct (non-pooled) URL.
+  - Staging service `caip-backend-staging` follows branch `feat/memory-controller`. That branch is NOT on origin (checked). Confirm the service exists, or repoint it (changing `render.yaml` needs a `tests/test_render_yaml.py` update).
+  - Watch: the log line "the MemoryRule/SourceReliability tables do not exist" must be gone.
+  - Watch: `GET /api/admin/audit?action=memory_decision` rows, and `scripts/memory_decision_report.py --days 7`. A non-Render process may need `ALLOW_REMOTE_GOVERNANCE_DB=1` for that one command.
+  - RISK: staging has no real users, so shadow mode may log nothing. A quiet week is not evidence. Feed test traffic, or read the report from production shadow data (B-004).
+  - Done when: 7 days, no warning, the report read and its numbers written into this item.
+- [ ] **B-004** Production Neon migration: verify status (P0, Who: Joe)
+  - Status is UNVERIFIED. The AI has never run it against Neon (it was applied to the local database by hand).
+  - Verify: re-run the `Prisma migrate` workflow. It is safe to repeat and says nothing is pending if applied. Or check the production deploy log for the warning above.
+  - Also confirm `20261211235218_add_prediction` is applied (`Prediction` table).
+  - Done when: both migrations confirmed applied and recorded here.
+- [ ] **B-005** Flip `MEMORY_CONTROLLER_MODE` to `enforce` (P0, Who: AI writes the PR, Joe sets any dashboard value)
+  - Depends on: B-003, B-004.
+  - Gates before the PR: the decision report read on real traffic, and `INTERNAL_CEO_KEY` set in Render (the review endpoints need it).
+  - Change: `render.yaml` value `shadow` to `enforce`. `tests/test_render_yaml.py` line 117 pins `shadow` and must be changed in the same PR, on purpose.
+  - Rollback: set `shadow` or `off` in the dashboard. No deploy needed.
+  - Held (probation) memories are reviewed with `GET /api/memory/probation` and `POST /api/memory/{signature}/promote`. There is no UI for it yet (B-035). Plan for curl until then.
+  - Done when: merged, enforce live, first week of `memory_decision` rows reviewed.
+
+## 🧠 Phase 1: Complete the AI Layer (Priority: High)
+
+Gate for Phase 2: B-010 to B-013 done and validated.
+
+- [ ] **B-010** Epistemic calibration loop: prove it works end to end (P1, Who: AI)
+  - ALREADY BUILT, do not rebuild: `OptimizationEngine._learn_memory` in `orchestration/optimization_engine.py` runs in the 24 h job. It resolves due predictions, calls `update_epistemic_weight`, expires stale ones, and consolidates episodes.
+  - ALREADY BUILT: source weights live in Postgres (`SourceReliability`, PR #94).
+  - Gap: nothing proves it runs on real data. `ORCHESTRATION_OPTIMIZER_SCHEDULE` is `true` in `render.yaml`. `ORCHESTRATION_MEMORY` defaults to `on` and is not in `render.yaml` (the dashboard value is owner-only).
+  - Do: a non-production run where one prediction resolves and one weight moves. The rows must show in `GET /api/admin/prediction-stats` and the audit log.
+  - Depends on: B-011.
+  - Done when: the run is repeatable and a test or script pins it.
+- [ ] **B-011** Predictive memory: outcome intake (P1, Who: AI, decision from Joe)
+  - ALREADY BUILT: `agents/prediction_tools.py::record_prediction`, the `Prediction` table, `orchestration/memory_controller.py::resolve_prediction` and `due_predictions`.
+  - Gap: resolution needs a measured value, and no code inserts `FarmRecord` rows (it only reads them). Predictions expire unresolved after 60 days.
+  - Decide first (Joe): where do outcomes come from? Options: a person-supplied endpoint, a CSV or script loader for `FarmRecord`, or IoT later (B-052).
+  - Do: build the chosen intake, with an audit row per outcome.
+  - Done when: a logged prediction resolves from intake without a code edit.
+- [ ] **B-012** Wire epistemic and predictive tier policy to end users (P2, Who: AI)
+  - Gap: `memory/controller.py::POLICY["tiers"]` has epistemic and predictive rows with no call site. Only `episodic` is checked.
+  - Depends on: B-005, B-011.
+  - Done when: a Pro caller is refused predictive tooling and an Enterprise caller is not, pinned by tests.
+- [ ] **B-013** Tier 4 Boardroom: validate and enable (P1, Who: AI, Joe sets flags)
+  - ALREADY BUILT: `api/boardroom.py` (async jobs, dual key, CEO approval), `chief_of_staff.orchestrate_request`, `synthesizer.py`, `conflict_detector.py` (`ENABLE_CONFLICT_DETECTION`), `scenario_modeler.py` (`ENABLE_SCENARIO_MODELING`), tests `test_boardroom*.py`, live scripts `try_boardroom_session.py` and `try_boardroom_turn.py`.
+  - Gap: the conflict and scenario flags are off and not in `render.yaml`. No recorded live run with both on.
+  - Gap: the CTO is gated at `internal` in the live registry, so a consultation-tier run may not seat it (`TODO: verify`).
+  - Do: in a non-production environment, turn both flags on and run one complex strategic query. Check the conflict section, the scenario section, the CEO approval step and the cost (needs B-021, then B-014).
+  - Done when: one live run is recorded, with findings and fixes noted here.
+- [ ] **B-014** Turn on orchestration cost tracking in production (P1, Who: Joe sets the flag)
+  - Depends on: B-021.
+  - Flag: `ENABLE_ORCHESTRATION_COST_TRACKING`. Not in `render.yaml`.
+  - Check after: the plan's `cost` key, an `orchestration_plan` audit row, a clean log.
+  - Done when: confirmed on one real query.
+- [ ] **B-015** Test hygiene (P1, Who: AI)
+  - CMO leak: `tests.test_cmo_agent...test_the_positive_claim_check_would_catch_a_model_that_says_it_published` fails when run in one process with `test_api_wiring`. Reproduce: `python -m unittest tests.test_cmo_agent tests.test_api_wiring`. It passes alone. It also failed 2 of 3 such runs on the tree before PR #95, so the rename did not cause it. Cause not found.
+  - `test_cto_hotfix_tools`: 2 tests failed in every run observed, on the tree before PR #95 as well. They are `test_at_most_two_proposals_per_answer_and_the_rest_are_refused_but_audited` and `test_the_model_proposes_then_tests_and_gets_structured_results`. Cause not found. They are failing, not flaky, so "fix flaky tests" understates them.
+  - `test_executive_parity.test_a_well_behaved_reply_is_left_exactly_as_the_model_wrote_it` fails in a multi-module run and passes alone.
+  - Full suite (2026-12-18): 58 failures and 4 errors, not traced. Suspects: live-API dependence (`OPENAI_API_KEY` missing, Qwen auth) and `backend/.env` leaking `ENABLE_TIER4_ROUTING`, `ENABLE_QWEN_ROUTING`, `QWEN_MODEL`.
+  - Done when: the full suite is green, or every failure is traced and recorded here.
+- [ ] **B-016** Run backend tests in CI (P1, Who: AI)
+  - Gap: `.github/workflows/pr-check.yml` runs only the frontend lint and build. A backend-only PR gets no automated test run.
+  - Depends on: B-015 (a red suite cannot gate a PR).
+  - Constraints: no secrets in CI; blank the leaking env variables; `python -m unittest`, not pytest.
+  - Done when: a backend PR runs the suite and fails on a regression.
+
+### Phase 1b: Hardening of what already exists (found in the audit)
+
+- [ ] **B-017** Immune system rollout plan (P2, Who: AI plus Joe)
+  - Flags off: `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING`.
+  - Unverified: Qwen base URL, model id and prices. `EXPECTED_TOKENS` is a guess.
+  - Open decision: what happens when the screen cannot run (today it fails open). See SYSTEM_MANUAL 14.4, D4.
+  - Done when: enabled in staging, red team run (`scripts/red_team_immune_system.py`), numbers recorded.
+- [ ] **B-018** Proposal automator hardening (P2, Who: AI)
+  - Atomic claim of a proposal (two instances can double-route). Persist `_PROPOSALS` (in memory today). A status for proposals that hit the attempt cap. Phase 2: the CAO step.
+  - Verify first (Joe): is `PROPOSAL_AUTOMATOR_ENABLED` set in production? It is not in `render.yaml`.
+- [ ] **B-019** HTTP path for the CEO's final approval of a high-sensitivity document (P2, Who: AI)
+  - `agents/ceo_agent.py` exists and nothing imports it. Needs a CEO-key endpoint (`INTERNAL_CEO_KEY`, `X-Admin-Id`).
+- [ ] **B-020** Move learned and tuned state off the ephemeral disk (P2, Who: AI)
+  - Still JSON in `backend/var/`: Gaussian state, `constraints`, `rag_config`, `memory_config`. Lost on a free-plan redeploy.
+  - Also per process and reset on restart: immune thresholds and the spend ledger.
+- [ ] **B-022** Wrap `main.py::_start_optimization_job` in try/except and configure logging once at startup (P2, Who: AI)
+  - The other two startup hooks already protect the boot. No file under `backend/app` configures logging, so `logger.info` is dropped.
+- [ ] **B-021** Fix the Opus cost understatement in the orchestration ledger (P1, Who: AI)
+  - Cause: `orchestration/orchestration_ledger.py::MODEL_ALIASES["opus"]` points at `claude-sonnet-5-5`, so an Opus call is priced at Sonnet rates (understated by half).
+  - Fix: add a `claude-opus-5-5` row to `PRICING` ($4.00 in, $20.00 out per 1M tokens, the figure already in `governance/tier4_classifier.py::OPUS_USD_PER_MILLION`) and point `opus` at it.
+  - Tests that pin the current behaviour must change on purpose: `tests/test_orchestration_ledger.py` (`opus_expected = sonnet_expected`, `MODEL_ALIASES` equality, `test_opus_is_priced_at_the_sonnet_rates_for_now...`).
+  - Also fix the docstring and `PRICING_NOTE` that say Opus is understated, and `SYSTEM_MANUAL.md` 10.1.
+  - Not "blocked": the prices are known. Joe only needs to confirm the $4 and $20 figures are still current.
+  - Done when: an Opus call costs $4 / $20 per 1M tokens in the ledger and the tests say so.
+- [ ] **B-023** Add `orchestration_plan` to `admin_store.DETAIL_KEYS` (P2, Who: AI)
+  - Without it `GET /api/admin/audit` redacts the cost rows, so the dashboard in B-032 cannot read them.
+  - Done when: the cost fields show in the audit endpoint and a test pins the allow-list.
+
+## 💻 Phase 2: Frontend & Command Centre (Priority: Medium)
+
+Begins after the Phase 1 gate. IMPORTANT: most of the frontend ALREADY EXISTS. Do not re-initialise it. Next.js 16.4.5, React 19.3, Tailwind 4 are in `frontend/package.json`. No charting or realtime library is installed.
+
+What exists today (verified):
+- Mission Control (`/mission-control`, PIN login): dashboard, agents, audit, authorizations, COO decisions, council. Dashboard polls every 30 s (`REFRESH_MS` in `DashboardView.tsx`; the file says WebSockets are out of scope).
+- System Control, the founder console (`frontend/src/components/system-control/`, proxy routes `/api/foundry/*`).
+- Staff areas `/internal` and `/admin`. Every `/admin` page except the landing page is a `ComingSoon` placeholder: costs, system health, analytics, RAG, users.
+- Design specs live OUTSIDE the repo: `Desktop\Century Aquaculture\Admin\century-aqua website development\deepaqua-*-spec.md`.
+
+- [ ] **B-030** Frontend audit and design decision (P2, Who: AI plus Joe)
+  - Replaces "initialise the frontend" (already done). Read the five design specs, compare with what exists, list the gaps.
+  - Decide: one console or three (Mission Control, System Control, `/admin`)? Merge or keep?
+  - Move the design specs into the repo (`docs/design/`) so the AI can read them.
+  - Done when: a gap list with sizes is recorded here.
+- [ ] **B-031** Realtime transport (P3, Who: AI)
+  - Today: polling only. The backend has no SSE or WebSocket route (searched).
+  - Vercel and Render's free plan limit long-lived connections (`TODO: verify`). Prefer polling at a shorter interval or SSE through a Next.js route before WebSockets.
+  - Done when: one feed updates without a page reload, and the cost of keeping the connection is measured.
+- [ ] **B-032** Cost and metrics dashboard (P2, Who: AI)
+  - Depends on: B-014 (data), B-021 (correct Opus cost), B-023 (readable audit rows).
+  - Backend gap: no HTTP route exposes `cost_governance.get_spend_report()` (only the CoS tool reads it). Add a read-only admin route, or read `AdminAuditLog` plus `/api/admin/token-ledger`.
+  - Honest limits to show on screen: figures are ESTIMATES, flat per call in `token-ledger`, in memory and per process for the screen budgets.
+  - Replaces the `ComingSoon` page `frontend/src/app/admin/costs/page.tsx`.
+  - Done when: today's spend, month to date, and spend by agent and by model are shown from real rows.
+- [ ] **B-033** Budget alerts (P2, Who: AI)
+  - Depends on: B-032.
+  - Warn at a configurable share of `DAILY_BUDGET_USD` (10) and `MONTHLY_BUDGET_USD` (200). Note the daily budget times 30 exceeds the monthly cap.
+  - Done when: an alert shows before a tier is skipped, with a test.
+- [ ] **B-034** System health page (P2, Who: AI)
+  - Replaces `frontend/src/app/admin/system/page.tsx`. Planned items are listed on that page. Never show a secret value.
+- [ ] **B-035** Memory review screen for the CEO (P2, Who: AI)
+  - Depends on: B-005. UI over `GET /api/memory/probation` and `POST /api/memory/{signature}/promote` (`INTERNAL_CEO_KEY`, `X-Admin-Id`).
+- [ ] **B-036** Animated "living" visuals (P3, Who: AI)
+  - Gauges for health, cost burn and active queries, in the Bio-Tech style (navy `#0A2342`, teal `#00C9A7`).
+  - Depends on: B-030, B-032. Adds a chart library: choose one deliberately.
+  - "Active queries" has no data source today. Needs a backend counter first.
+- [ ] **B-037** Analytics and usage (P3, Who: AI)
+  - Blocked: `QueryLog` does not record anything yet (stated on the page). `frontend/src/app/admin/analytics/page.tsx`.
+- Not a task: wiring the frontend to `/api/cao`, `/api/coo` and the rest. Done. The browser never holds a backend key: it calls `/api/mc/*` and `/api/foundry/*`, and the server adds the keys. Keep it that way.
+
+## 📈 Phase 3: Scale & Advanced Features (Priority: Low / Future)
+
+None has any code today, except where stated.
+
+- [ ] **B-050** VIM, visual intelligence for farm renders (P3). Only the CMO's `generate_image` exists (`gpt-image-1-mini`, Vercel Blob). The Doctrine names DALL-E 3 and Runway ML. DALL-E 3 is shut down. No Runway code.
+- [ ] **B-051** Voice layer: speech to text, text to speech (P3). No code.
+- [ ] **B-052** IoT: live sensor webhooks for dissolved oxygen, pH, temperature, salinity (P3). No code. Would feed B-011.
+- [ ] **B-053** Subscription billing, Stripe (P2 once a paid tier launches). No billing code. The frontend has a `Role` enum that nothing upgrades (`role` is changed by hand).
+  - Must also add a `consultation` plan: there is no such role.
+- [ ] **B-054** Per-user memory (multi-tenant) (P2). `ExecutiveMemory` has `role` and no user or tenant column. The SaaS brief's "digital twin" needs it. Needs a migration, a decision on isolation (Doctrine Review D5), and a privacy review.
+- [ ] **B-055** Advanced RAG: hybrid search, re-ranking (P3). Today: vector search with an `agent_access_list` filter.
+- [ ] **B-056** Backend rate limits for Enterprise and Consultation (P2). Only free and pro are limited, in memory per process.
+- [ ] **B-057** Mobile app, third-party API, white label, multi-language (P3). From the SaaS brief.
+
+## 📋 Blocked / Awaiting Decisions
+
+Each item says who decides and what the options are. An item leaves this list when its decision is written here.
+
+- [ ] **B-060** `DR_AQUA_TRUSTED_PROXY_HOPS`: remove or implement (P3, Decider: Joe)
+  - Fact: `api/dr_aqua.py` defines `PROXY_HOPS_ENV` and never reads it. Setting it does nothing. Referenced only there and in `SYSTEM_MANUAL.md`.
+  - Why it might matter: anonymous callers are rate limited by IP. `_client_ip` trusts `X-Client-Ip` only on a keyed request, else the connection's own address. Behind a proxy that address may be shared, so all anonymous visitors could share ONE bucket (the docstring warns of this). `TODO: verify` what address Render shows.
+  - Option A (cheap): delete the constant and update the manual. Option B: implement a trusted-hop read of `X-Forwarded-For`. Only worth it if anonymous traffic reaches the backend directly rather than through the Next.js server.
+  - Recommendation: A, unless anonymous traffic is confirmed to hit the backend directly.
+- [ ] **B-061** Which memory controller stays (P2, Decider: Joe)
+  - Today: `memory/controller.py` is definitive and `orchestration/memory_controller.py` is its policy layer. Not merged. Doctrine Review D2.
+- [ ] **B-062** Who signs off deploys (P2, Decider: Joe)
+  - Law 5 says the COO. In code a person always merges and `COO_AUTO_APPROVAL` is `off`. Doctrine Review D1. Decide whether to turn the COO's authority on.
+- [ ] **B-063** What happens when the immune screen cannot run (P2, Decider: Joe)
+  - Fail closed, or a degraded mode (no tools, no internal knowledge, no writes). Today: fails open. Doctrine Review D4. Needed before B-017.
+- [ ] **B-064** Cross-farm learning and per-customer isolation (P2, Decider: Joe)
+  - Doctrine Review D5. Needed before B-054.
+- [ ] **B-065** When a vet or biologist must step in (P2, Decider: Joe)
+  - Doctrine Review D6. Medication, mass mortality, regulatory cases. Today only the CEO-only triggers exist.
+- [ ] **B-066** Should orchestration spend count against the immune screen budgets (P3, Decider: Joe)
+  - Today the ledger is not synced to `cost_governance` on purpose, so a busy day cannot switch off Qwen and Claude screening. Syncing changes that.
+- [ ] **B-067** Production dashboard values the repo cannot show (P1, Who: Joe)
+  - Record here: `PROPOSAL_AUTOMATOR_ENABLED`, `ORCHESTRATION_MEMORY`, `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `COO_AUTO_APPROVAL`, `INTERNAL_CEO_KEY` set or not, whether branch protection requires 1 approval and the PR check, and whether the staging service exists.
+  - These are the 20 `TODO: verify` marks in `SYSTEM_MANUAL.md`. Closing them makes the manual and this file trustworthy.
+
+## 🔗 Dependency map
+
+```
+B-004 --\
+         +--> B-005 (enforce) --> B-012, B-035
+B-003 --/
+B-011 --> B-010
+B-021 --> B-014 --> B-013, B-032 --> B-033, B-036
+B-023 -----------------------------> B-032
+B-015 --> B-016
+B-030 --> B-036
+Phase 1 gate (B-010..B-013) --> Phase 2
+B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
+```
+
+## 📜 Changelog
+
+Newest first. One line per change to THIS file. Add a line in the same PR as the change.
+
+- **2026-12-18**: Created the initial backlog. Moved the merged Memory Controller prerequisites (PR #94) and `SYSTEM_MANUAL.md` with the dead-reference fixes (PR #95) to Done.
+- **2026-12-18**: Corrections made while writing it, against the first draft of this plan:
+  - B-004: marked UNVERIFIED, not "already done". The migration was applied to the local database only.
+  - B-010 and B-011: the resolution job and source-weight update already exist (`_learn_memory`), so the item is to prove and feed them, not build them. Outcome intake is the real gap.
+  - B-013: the boardroom endpoint already exists, so the item is validation and enabling the flags.
+  - B-015: the two `test_cto_hotfix_tools` failures are constant, not flaky.
+  - B-021: moved out of "Blocked". The Opus price is known, so it is a normal fix.
+  - Phase 2: the frontend, Tailwind, Mission Control and System Control already exist, so "initialise the frontend" became B-030 (audit and design decision).
+  - Frontend-to-backend wiring and key authentication: already done, so not a task.
+  - Added B-016, B-017 to B-020, B-022, B-023, B-056 and B-067, found in the audit.
