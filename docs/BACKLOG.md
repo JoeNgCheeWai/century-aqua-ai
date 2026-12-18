@@ -1,6 +1,6 @@
 # Century Aqua AI - Project Backlog
 
-- **Last Updated:** December 18, 2026
+- **Last Updated:** December 19, 2026
 - **Owner:** Joe Ng (CEO)
 - **Executor:** AI CTO (Cline)
 - **Status:** Active Development
@@ -86,6 +86,13 @@ Gate for Phase 2: B-010 to B-013 done and validated.
   - Depends on: B-015 (a red suite cannot gate a PR).
   - Constraints: no secrets in CI; blank the leaking env variables; `python -m unittest`, not pytest.
   - Done when: a backend PR runs the suite and fails on a regression.
+- [ ] **B-068** Enforce documentation updates in CI (P2, Who: Joe merges, AI drafts)
+  - Why: the PR template (`.github/PULL_REQUEST_TEMPLATE.md`, SYSTEM_MANUAL 15) is a checklist, not a gate. Nothing fails a code PR that leaves the manual stale.
+  - Do: a script (for example `backend/scripts/check_docs_drift.py`) that fails when a path, `file::name` reference or env variable cited in `SYSTEM_MANUAL.md` or `docs/BACKLOG.md` no longer exists. Run it in `.github/workflows/pr-check.yml`.
+  - Do (optional): warn when a PR changes `backend/app/**` or `render.yaml` and touches neither doc, unless the PR says why.
+  - Constraint: `.github/` is on `execution_plan.PROTECTED_PREFIXES`, so an in-app agent cannot edit the workflow. A person opens the PR. Python only, no secrets in CI.
+  - Depends on: B-016 (shares the same workflow change).
+  - Done when: a PR that deletes a cited file fails the check, and a test pins the checker.
 
 ### Phase 1b: Hardening of what already exists (found in the audit)
 
@@ -204,7 +211,7 @@ B-003 --/
 B-011 --> B-010
 B-021 --> B-014 --> B-013, B-032 --> B-033, B-036
 B-023 -----------------------------> B-032
-B-015 --> B-016
+B-015 --> B-016 --> B-068
 B-030 --> B-036
 Phase 1 gate (B-010..B-013) --> Phase 2
 B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
@@ -214,6 +221,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-19**: Added B-068 (enforce documentation updates in CI). It follows from the new PR template and SYSTEM_MANUAL section 15.
 - **2026-12-18**: Created the initial backlog. Moved the merged Memory Controller prerequisites (PR #94) and `SYSTEM_MANUAL.md` with the dead-reference fixes (PR #95) to Done.
 - **2026-12-18**: Corrections made while writing it, against the first draft of this plan:
   - B-004: marked UNVERIFIED, not "already done". The migration was applied to the local database only.
