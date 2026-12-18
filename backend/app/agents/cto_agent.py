@@ -1037,6 +1037,7 @@ async def get_cto_result(
     if constraints_block:  # AFTER the base prompt (constitution first, then the role), so the prefix the prompt cache keys on is unchanged
         system = system + "\n\n" + constraints_block
     if memory:  # the learning loop: the CTO's own past approved strategies that bear on this question (never raises)
+        memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cto is internal-only and always passes "internal"); a direct call with none falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none

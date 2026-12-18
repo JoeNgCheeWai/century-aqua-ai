@@ -440,8 +440,7 @@ model IngestionAudit {
 // PREDICTIVE MEMORY (the orchestration layer's forecast tracking, app/governance/prediction_store.py): one row per forecast an executive logged through
 // record_prediction (app/agents/prediction_tools.py), formally tracked so it can be checked against real farm data after its resolution date and used to
 // calibrate how far the source behind it is trusted. Replaces the PRE-Dec-11-2026 storage in backend/var/orchestration_params.json's "predictions" section,
-// which did not survive a Render redeploy. Source reliability factors ("sources") and distilled rules ("rules") are UNCHANGED: they stay in that JSON file
-// (see app/orchestration/memory_controller.py) -- only the predictions themselves, the durable forecasts, move to Postgres.
+// which did not survive a Render redeploy. Source reliability factors and distilled rules were moved to Postgres afterwards: see SourceReliability and MemoryRule below.
 model Prediction {
   id             String    @id @default(uuid())
   // Who made the forecast: cao, coo, cmo, cso or cto (the orchestration layer's agent ids, never a tool argument -- set by code).
@@ -472,6 +471,50 @@ model Prediction {
   @@index([agentRole])
   @@index([status])
   @@index([targetDate])
+}
+
+// DISTILLED RULES (backend/app/orchestration/memory_controller.py, consolidate_episodes): one row per cluster of similar raw episodes, saved FIRST, so the raw episodes can then
+// be archived (never deleted). Replaces the "rules" section of backend/var/orchestration_params.json, which did not survive a Render redeploy. id is the deterministic cluster id
+// ("rule-" plus 20 hex characters), so a retried consolidation refreshes a row instead of duplicating it. Read back by rules_for (the Chief of Staff's plan, the CTO endpoint).
+model MemoryRule {
+  id              String   @id
+  // "executive_pool" for rules distilled from the shared executive pool, otherwise a tenant user id.
+  owner           String
+  // The executive role the episodes came from: CAO, CTO, CMO or COO.
+  role            String
+  rule            String
+  // How many raw episodes the rule stands for.
+  episodes        Int
+  // ExecutiveMemory.vectorId of each raw episode. NOT a foreign key: episodes are archived (soft), and a rule must outlive them.
+  sourceVectorIds String[] @default([])
+  // A plain string checked in code, like role above: active (served to agents) or retired.
+  status          String   @default("active")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([owner, status])
+}
+
+// SOURCE RELIABILITY (epistemic calibration): how far a knowledge source is trusted, learned from TWO independent signals that must not undo each other. Replaces the "sources"
+// section of backend/var/orchestration_params.json. Written by BOTH the memory controller (predictionFactor: did the source's measured predictions hold) and the optimization
+// engine (receptionFactor: how people received the answers that cited it). Readers use factor, the product of the two kept within 0.7 to 1.0 (never above 1.0: a source is never
+// trusted more than its curated base reliability). source is the label an answer cites (AgentAuditLog.sourcesCited).
+model SourceReliability {
+  source             String   @id
+  receptionFactor    Float    @default(1.0)
+  predictionFactor   Float    @default(1.0)
+  factor             Float    @default(1.0)
+  // Reception: judged answers that cited it, how many a person approved, how many a person rejected.
+  claims             Int      @default(0)
+  confirmed          Int      @default(0)
+  rejected           Int      @default(0)
+  // Prediction: resolved predictions, how many of them missed.
+  resolved           Int      @default(0)
+  missed             Int      @default(0)
+  // The most recent prediction ids that already moved this source's weight: what makes one prediction move it only once.
+  appliedPredictions String[] @default([])
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
 }
 
 // EXECUTIVE EPISODIC MEMORY: a lesson, operational rule or critical insight the executives chose to keep, found again by meaning in later chats.

@@ -272,7 +272,7 @@ async def get_cmo_result(
     """
     Generate an AI_CMO response and record it for accountability.
 
-    ``user_tier`` (optional; the endpoint passes it ONLY for the internal tier): "internal" adds the Century Internal RAG query tool and its prompt note (internal_rag_tools.py,
+    ``user_tier`` (optional; POST /api/cmo passes the caller's normalised tier for EVERY tier): the memory controller judges THIS tier, not the CMO's own minimum, and "internal" also adds the Century Internal RAG query tool and its prompt note (internal_rag_tools.py,
     orchestration/internal_knowledge.py). With no tier (every existing caller) or any other tier nothing changes: same prompt, same tools.
 
     ``execution_plan`` (optional): the orchestration plan the endpoint got from the Chief of Staff. A "ready" plan removes the tools it switched off from the list the model is offered
@@ -314,6 +314,7 @@ async def get_cmo_result(
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cmo" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
         system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     if memory:  # the learning loop: the CMO's own past approved strategies that bear on this question (never raises)
+        memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cmo always passes one); a direct call with none falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
 
     system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: the tone block goes AFTER the cached prefix, so it never breaks the prompt cache; unchanged when there is none

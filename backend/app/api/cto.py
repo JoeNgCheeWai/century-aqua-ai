@@ -86,12 +86,32 @@ async def _chief_of_staff_plan(query: str, history: list[dict[str, Any]]) -> dic
 
 
 RULES_TIER = "consultation"  # the internal tier is above consultation, so it may be shown what consultation may (the memory controller serves rules to enterprise and consultation only)
+# The most the request waits for the distilled rules. They come from Postgres (the orchestration layer's PgParamStore, cached for 15 s), and a database that is down must cost the CTO's answer at
+# most this long, never the 10 s connect timeout. Past it the CTO answers without them, exactly as it does when there are none.
+RULES_TIMEOUT_SECONDS = 2.0
 
 
-def _with_distilled_rules(plan: dict[str, Any], query: str) -> dict[str, Any]:
+def _fetch_distilled_rules(query: str) -> list[dict[str, Any]]:
+    """
+    The memory controller's distilled rules for this question: the ones that match its words, else the newest. BLOCKING (the store may read Postgres), so it is only ever run in a worker
+    thread, by _with_distilled_rules, and under a timeout.
+    """
+    from app.orchestration import memory_controller as mc
+
+    controller = mc.get_controller()
+    words = set(mc._WORD.findall(query.lower()))
+    return controller.rules_for(RULES_TIER, query_words=words) or controller.rules_for(RULES_TIER)
+
+
+async def _with_distilled_rules(plan: dict[str, Any], query: str) -> dict[str, Any]:
     """
     The plan with the memory controller's distilled rules added under ``distilled_rules``, for the CTO to show the Founder's request as context. Only for a "ready" plan at the internal
     tier. Rules the plan already carries are kept. NEVER RAISES; with no rules (or the controller off or failing) the SAME plan object comes back, so nothing changes.
+
+    The lookup runs in a worker thread and is given RULES_TIMEOUT_SECONDS: a slow or unreachable database must not block the event loop or hold the request. On a timeout or ANY error the
+    plan comes back unchanged and one warning says what happened: the exception's TYPE only, never its text (it can carry a connection string or the question). LIMIT: a thread cannot be
+    cancelled, so a timed-out lookup keeps waiting on the database in the background until the driver gives up (at most its connect timeout); the store's own cooldown stops the next
+    request from starting another while the database is known to be down.
     """
     try:
         if plan.get("status") != "ready" or plan.get("user_tier") != COS_PILOT_TIER or plan.get("distilled_rules"):
@@ -99,12 +119,9 @@ def _with_distilled_rules(plan: dict[str, Any], query: str) -> dict[str, Any]:
         gate = plan.get("memory_gate")
         rules = list(gate.get("rules") or []) if isinstance(gate, dict) else []
         if not rules:
-            from app.orchestration import memory_controller as mc
-
-            words = set(mc._WORD.findall(query.lower()))
-            rules = mc.get_controller().rules_for(RULES_TIER, query_words=words) or mc.get_controller().rules_for(RULES_TIER)
+            rules = await asyncio.wait_for(asyncio.to_thread(_fetch_distilled_rules, query), timeout=RULES_TIMEOUT_SECONDS)
         return {**plan, "distilled_rules": rules} if rules else plan
-    except Exception as exc:
+    except Exception as exc:  # includes TimeoutError; asyncio.CancelledError is not an Exception, so a cancelled request is still cancelled
         logger.warning("CTO: the distilled rules could not be fetched (%s); the plan stands without them", type(exc).__name__)
         return plan
 
@@ -181,7 +198,7 @@ async def cto(
         # The keyword is passed only when there IS a plan, so with the switch off this call is byte-for-byte what it always was.
         extra: dict[str, Any] = {}
         if execution_plan is not None:
-            execution_plan = _with_distilled_rules(execution_plan, request.message)
+            execution_plan = await _with_distilled_rules(execution_plan, request.message)  # off the event loop and under a 2 s timeout: see RULES_TIMEOUT_SECONDS
             # One whiteboard for THIS request only (nothing else holds it: no other user or run can see it). The CTO reads architectural findings from it and writes to it only
             # because the plan says the caller is on the internal tier. Imported here, with the plan, so the Chief of Staff stays behind its switch.
             from app.orchestration.shared_context import SharedContext
