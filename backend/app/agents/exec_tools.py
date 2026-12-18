@@ -46,11 +46,11 @@ ROLES = ("cao", "coo", "cmo")
 # What the CMO may read (a prefix match on the lower-case path): brand documents, the site's public copy and components, public assets.
 BRAND_PREFIXES = (
     "frontend/src/components/", "frontend/src/app/page.tsx", "frontend/src/app/layout.tsx", "frontend/src/app/globals.css",
-    "frontend/public/", "backend/app/prompts/cmo_prompt.py", "backend/app/prompts/persona.py", "project_context.md", "readme.md", "frontend/readme.md",
+    "frontend/public/", "backend/app/prompts/cmo_prompt.py", "backend/app/prompts/persona.py", "system_manual.md", "readme.md", "frontend/readme.md",
 )
 # ...and never these: Mission Control and the staff area belong to other roles.
 BRAND_REFUSED = ("frontend/src/components/mc/", "frontend/src/components/staff/")
-BRAND_RULE_FILES = ("backend/app/prompts/cmo_prompt.py", "project_context.md")  # reading one counts as "brand rules read"
+BRAND_RULE_FILES = ("backend/app/prompts/cmo_prompt.py", "system_manual.md")  # reading one counts as "brand rules read"
 
 
 @dataclass

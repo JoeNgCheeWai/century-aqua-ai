@@ -21,7 +21,7 @@ import { refusal, staffArea, staffGate } from "@/lib/staff-gate";
 // LOGGING. When the proxy itself refuses a request (any 4xx or 5xx) it says so, with the PATH and METHOD only: never the query string, a cookie, a
 // header or a body, so nothing secret can reach a log. There is deliberately NO line for requests that pass: it would fire on every page load and
 // health poll. (It was there briefly while a 403 on POST /api/mc/agents/cto was diagnosed; that 403 was a browser extension, not this code. See
-// PROJECT_CONTEXT.md Section 28.) A refusal that Vercel's request log shows but that has no "[MIDDLEWARE] Returning" line here was not sent by this proxy.
+// the retired project-context file, Section 28, in git history at 4de48cb.) A refusal that Vercel's request log shows but that has no "[MIDDLEWARE] Returning" line here was not sent by this proxy.
 function logDecision<T extends NextResponse | undefined>(request: NextRequest, response: T): T {
   if (response) {
     const pathname = request.nextUrl.pathname;

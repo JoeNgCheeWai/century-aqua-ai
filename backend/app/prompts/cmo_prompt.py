@@ -18,7 +18,7 @@ Two prompts:
                         (app/agents/cmo_authorization.py). Its CONTENT differs from the CTO's: it is about
                         publishing, not code. tests/test_cmo_agent.py pins the shared part to the CAO's.
 
-The SND Probiotic facts below must stay identical to cao_prompt.py and PROJECT_CONTEXT.md (Section 4).
+The SND Probiotic facts below must stay identical to cao_prompt.py and the retired project-context file (Section 4, git history at 4de48cb).
 Neither prompt is passed through str.format, so literal braces are safe here.
 """
 

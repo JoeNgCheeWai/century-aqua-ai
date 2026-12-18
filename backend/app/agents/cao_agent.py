@@ -54,7 +54,7 @@ FRAMING_NOTICE = (
     "The decision, and any action that follows, is yours to make."
 )
 
-# Same model tier as Dr. Aqua for now (PROJECT_CONTEXT.md, Section 4). A separate
+# Same model tier as Dr. Aqua for now (SYSTEM_MANUAL.md, Sections 3 and 9.3). A separate
 # variable lets the CAO be scaled independently later.
 CAO_MODEL = os.getenv("CAO_MODEL", "claude-sonnet-5-5")
 

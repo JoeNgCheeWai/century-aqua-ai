@@ -317,7 +317,7 @@ class TheFeatureFlagIsAnInstantKillSwitchTests(EndpointCase):
     def test_it_is_true_in_render_yaml_for_every_service_2026_12_11_and_the_env_example_template_stays_false(self):
         import yaml
 
-        # Enabled 2026-12-11 (see PROJECT_CONTEXT.md, "What's Next"): the master switch is now "true" on both the production and staging web services.
+        # Enabled 2026-12-11 (see SYSTEM_MANUAL.md, Section 14.1): the master switch is now "true" on both the production and staging web services.
         # The flag is still an INSTANT kill switch either way: setting it back to "false" in the Render dashboard needs no redeploy or restart (see the module docstring).
         services = [s for s in yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))["services"] if s.get("type") == "web"]
         self.assertGreaterEqual(len(services), 2)

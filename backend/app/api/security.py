@@ -10,7 +10,7 @@ trusted caller (the Next.js server, after its own staff check) sends the person'
 id in the X-Admin-Id header (kill switch) or X-User-Id header (agent queries).
 Those headers are only as trustworthy as the key that accompanies them: anyone
 holding the key can claim any id. That is a known limit of a shared-key design,
-documented in PROJECT_CONTEXT.md, and the reason the key must stay server-side.
+documented in the retired project-context file ("Honest limits", git history at 4de48cb), and the reason the key must stay server-side.
 """
 
 from __future__ import annotations

@@ -95,7 +95,7 @@ def check_cmo(request: dict[str, Any], outcome: ExecOutcome) -> Check:
     c = Check(not_run=["a legal or compliance review", "a check that any claim is true"])
     c.ran.append("brand rules read")
     if not any(norm(f) in outcome.texts for f in BRAND_RULE_FILES):
-        c.failures.append("the brand rules were not read this turn (read_brand_file on the CMO prompt or PROJECT_CONTEXT.md)")
+        c.failures.append("the brand rules were not read this turn (read_brand_file on the CMO prompt or SYSTEM_MANUAL.md)")
     c.ran.append("no unverifiable performance claim")
     claims = cmo_authorization.detect_claims(request.get("proposed_content"))
     unbacked = [x for x in claims if _PERFORMANCE.search(x) and not _HEDGE.search(x)]

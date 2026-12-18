@@ -243,8 +243,8 @@ class BrandFileScopeTests(GuardedTestCase):
         return exec_tools._read_brand(path)
 
     def test_the_cmo_reads_brand_docs_site_copy_and_public_assets(self):
-        self.repo.files.update({"frontend/src/app/page.tsx": b"<h1>Century Aqua</h1>", "PROJECT_CONTEXT.md": b"# brand rules", "frontend/public/images/products/ras.jpg": b"\xff\xd8\x00\x01"})
-        for path in ("frontend/src/app/page.tsx", "PROJECT_CONTEXT.md"):
+        self.repo.files.update({"frontend/src/app/page.tsx": b"<h1>Century Aqua</h1>", "SYSTEM_MANUAL.md": b"# brand rules", "frontend/public/images/products/ras.jpg": b"\xff\xd8\x00\x01"})
+        for path in ("frontend/src/app/page.tsx", "SYSTEM_MANUAL.md"):
             text, ok, target = self.read(path)
             self.assertTrue(ok, path)
             self.assertEqual(target, path.lower())
@@ -428,8 +428,8 @@ class CmoSelfCheckTests(unittest.TestCase):
         self.assertIn("brand rules were not read", " ".join(exec_checks.check_cmo(req("A calm headline."), outcome_with("cmo")).failures))
         self.assertTrue(exec_checks.check_cmo(req("A calm headline."), outcome_with("cmo", texts=self.RULES)).passed)
 
-    def test_reading_project_context_also_counts_as_reading_the_brand_rules(self):
-        self.assertTrue(exec_checks.check_cmo(req("A calm headline."), outcome_with("cmo", texts={"project_context.md": "x"})).passed)
+    def test_reading_system_manual_also_counts_as_reading_the_brand_rules(self):
+        self.assertTrue(exec_checks.check_cmo(req("A calm headline."), outcome_with("cmo", texts={"system_manual.md": "x"})).passed)
 
     def test_an_unverifiable_performance_claim_fails_and_a_labelled_one_passes(self):
         bad = exec_checks.check_cmo(req("Our probiotic improves survival by 40% and outperforms rivals."), outcome_with("cmo", texts=self.RULES))

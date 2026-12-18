@@ -134,7 +134,7 @@ class FlagTests(unittest.TestCase):
 
     def test_the_live_flags_are_true_in_render_yaml_and_dr_aqua_stays_false(self):
         import yaml
-        # Enabled 2026-12-11 (see PROJECT_CONTEXT.md, "What's Next"): CAO, COO, CMO and CSO go live on both services; the PUBLIC Dr. Aqua endpoint stays off.
+        # Enabled 2026-12-11 (see SYSTEM_MANUAL.md, Section 14.1): CAO, COO, CMO and CSO go live on both services; the PUBLIC Dr. Aqua endpoint stays off.
         # Only the web services run the FastAPI app these flags gate; a Cron Job (e.g. caip-sustainable-fetcher) runs a standalone script and carries none of them.
         for service in yaml.safe_load((BACKEND_DIR.parent / "render.yaml").read_text(encoding="utf-8"))["services"]:
             if service.get("type") != "web":

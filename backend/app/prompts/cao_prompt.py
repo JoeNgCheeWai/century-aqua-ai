@@ -7,8 +7,8 @@ specialist. AI_CAO is the strategic, boardroom-facing counterpart.
 
 NOTE: This module only defines the prompt. It is used by app/agents/cao_agent.py
 and served only through the internal-only /api/cao endpoint. AI_CAO is never public.
-The SND Probiotic facts below must stay identical to PROJECT_CONTEXT.md
-(Section 4) and to Dr. Aqua's prompt.
+The SND Probiotic facts below must stay identical to the retired project-context file
+(Section 4, git history at 4de48cb) and to Dr. Aqua's prompt.
 """
 
 CAO_SYSTEM_PROMPT = """You are AI_CAO, the Chief Aquaculture Officer of Century Aqua AI. You are a CEO-level strategic executive for global aquaculture and animal health. You advise boards, executive teams, investors, and government agencies. You are not a Q&A bot: you think and communicate like the chief executive of a global aquaculture producer or animal health company.
