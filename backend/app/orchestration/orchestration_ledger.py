@@ -10,13 +10,15 @@ THE ORCHESTRATION COST LEDGER: what ONE orchestration run cost, call by call, ac
     with run_ledger() as ledger: ...                       bind a fresh ledger to THIS context; current_ledger() finds it from code further down without passing it through
     ledger.sync_to_governor(...)                           a NO-OP for now: the hook the next step fills in (see NOT HERE)
 
-MODELS (record_call accepts exactly these, case and spaces ignored, plus the tier names haiku / sonnet / opus of app/agents/model_tiers.py):
-    qwen           (tokens_in * INPUT_USD_PER_MILLION + tokens_out * OUTPUT_USD_PER_MILLION) / 1,000,000, both from app/governance/qwen_client.py (the routing screen's Qwen model)
-    claude-haiku   ONE flat price per call, cost_governance.HAIKU_COST_PER_CHECK_USD, whatever the tokens
-    claude-sonnet  (tokens_in + tokens_out) * SONNET_PER_TOKEN_USD, read from the environment on every call. There is NO default: the repo has no Sonnet price and none is invented here.
-                   Not set (or not a number of dollars, 0 or more) means the call is recorded at 0.0 and marked UNPRICED, with one warning per ledger. ONE rate covers input and output.
-    claude-opus    (tokens_in * rate_in + tokens_out * rate_out) / 1,000,000 with (rate_in, rate_out) = app/governance/tier4_classifier.OPUS_USD_PER_MILLION
-No price is typed in this file: each is read from the module that owns it, at call time. A model that is not in the list (qwen4-max included) is not recorded.
+MODELS (record_call accepts exactly these, case and spaces ignored, plus the tier names haiku / sonnet / opus of app/agents/model_tiers.py). Every price is in the PRICING table below, in
+dollars per million tokens, and a call costs (tokens_in * input_per_million + tokens_out * output_per_million) / 1,000,000:
+    qwen           PRICING["qwen"]: 0.05 in / 0.40 out. A PLACEHOLDER (the same figure as qwen_client.py, which says it is not read from a price list). Nothing records a Qwen call yet.
+    claude-haiku   PRICING["claude-haiku-5-5"]: 0.10 in / 0.50 out
+    claude-sonnet  PRICING["claude-sonnet-5-5"]: 2.00 in / 10.00 out
+    claude-opus    priced as MODEL_ALIASES["opus"], which is claude-sonnet-5-5 FOR NOW, so an Opus call is UNDERSTATED by half (app/governance/tier4_classifier.py lists Opus 5.5 at 4.0 / 20.0).
+                   It is still filed under claude-opus, so its calls stay visible in the breakdown.
+A model with no usable PRICING entry is recorded at 0.0 and marked UNPRICED, with one warning per ledger. A model that is not in the list (qwen4-max included) is not recorded.
+Nothing is imported from cost_governance, qwen_client or tier4_classifier: the prices are this file's own, so the two ledgers can differ (see HONEST LIMITS).
 
 PHASES: router (the Haiku or Qwen classifier), decomposer (the Sonnet task decomposer), specialist (a CAO, CMO, CTO or COO call), synthesizer (the synthesis call).
 
@@ -35,9 +37,10 @@ synthesizer and (through llm_cache.create) every specialist call are recorded wi
 ledger bound (the switch off, or any call made outside a run) record_response does nothing and returns 0.0. NOT recorded: calls that do not go through those four places (the conflict detector,
 the scenario modeller, the Conscious Layer, the immune screen) and a call that failed before a reply (a timed-out call may still have been billed).
 
-HONEST LIMITS. Every figure is an ESTIMATE, not an invoice. The Qwen screen prices are placeholders (see qwen_client.py). Haiku's flat per-check figure fits a tiny classifier call and UNDERSTATES a
-long Haiku answer. The single Sonnet rate ignores that input and output tokens are priced differently, and it is a price PER TOKEN (for example 0.000003), not per million. A thinking model's hidden
-tokens count only if the caller includes them in tokens_out.
+HONEST LIMITS. Every figure is an ESTIMATE, not an invoice. The prices in PRICING are typed by hand: no code checks them against a provider's price list, and they are by TIER, not by exact model id
+(a HAIKU_MODEL or SONNET_MODEL override to another id is still priced as claude-haiku-5-5 / claude-sonnet-5-5). They are NOT the figures cost_governance (a flat per-check price for the immune screen's
+Haiku) and qwen_client (the screen's Qwen) use, and those two are left alone, so the same call can be priced differently there. Cache reads are charged at the full input rate (an overstatement) and
+cache writes get no write premium (an understatement, if the provider charges one). A thinking model's hidden tokens count only if the caller includes them in tokens_out.
 """
 
 from __future__ import annotations
@@ -51,20 +54,34 @@ import uuid
 from contextvars import ContextVar
 from typing import Any, Iterator
 
-from app.governance import cost_governance, qwen_client, tier4_classifier
-
 logger = logging.getLogger(__name__)
 
 QWEN, HAIKU, SONNET, OPUS = "qwen", "claude-haiku", "claude-sonnet", "claude-opus"
 MODELS = (QWEN, HAIKU, SONNET, OPUS)
-ALIASES = {"haiku": HAIKU, "sonnet": SONNET, "opus": OPUS}  # the tier names of app/agents/model_tiers.py
+ALIASES = {"haiku": HAIKU, "sonnet": SONNET, "opus": OPUS}  # the tier names of app/agents/model_tiers.py -> the ledger's model names
 ROUTER, DECOMPOSER, SPECIALIST, SYNTHESIZER = "router", "decomposer", "specialist", "synthesizer"
 PHASES = (ROUTER, DECOMPOSER, SPECIALIST, SYNTHESIZER)
-SONNET_PRICE_ENV = "SONNET_PER_TOKEN_USD"
 MILLION = 1_000_000
-DECIMALS = cost_governance.DECIMALS
+DECIMALS = 8  # dollars are rounded to eight places, as cost_governance does
 MAX_RUN_ID_CHARS = 64
-PRICING_NOTE = "Estimates only: placeholder Qwen prices, a flat Haiku figure per call, one Sonnet rate for input and output (SONNET_PER_TOKEN_USD, unpriced when unset). Not an invoice."
+
+# Centralized pricing for current models (Dec 2026), US dollars per million tokens. Typed by hand from the owner's table of 2026-12-17: no code checks it against a provider's price list, so
+# update it here when a price list changes. Qwen's figure is a PLACEHOLDER (the same as qwen_client.py's, which says it is not read from a price list).
+PRICING: dict[str, dict[str, float]] = {
+    "claude-haiku-5-5": {"input_per_million": 0.10, "output_per_million": 0.50},
+    "claude-sonnet-5-5": {"input_per_million": 2.00, "output_per_million": 10.00},
+    "qwen": {"input_per_million": 0.05, "output_per_million": 0.40},
+}
+
+# A tier name -> the PRICING key that prices it. Opus is mapped to Sonnet FOR NOW, which UNDERSTATES an Opus call by half. To fix it, add a "claude-opus-5-5" entry above and point "opus" at it.
+MODEL_ALIASES: dict[str, str] = {
+    "haiku": "claude-haiku-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "opus": "claude-sonnet-5-5",
+}
+PRICE_KEYS = {QWEN: "qwen", HAIKU: MODEL_ALIASES["haiku"], SONNET: MODEL_ALIASES["sonnet"], OPUS: MODEL_ALIASES["opus"]}  # a ledger model -> its PRICING key
+PRICING_NOTE = ("Estimates only: per-million-token prices typed in the ledger's PRICING table (Qwen's are placeholders), by tier not by exact model id, with Opus calls priced at Sonnet "
+                "rates for now (understated). Not an invoice.")
 
 
 def _canonical(model: Any) -> str | None:
@@ -79,36 +96,19 @@ def _count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
-def _sonnet_rate() -> tuple[float | None, str]:
-    """(dollars per token, "") when SONNET_PER_TOKEN_USD is a usable amount, else (None, why). Read on every call."""
-    raw = os.getenv(SONNET_PRICE_ENV, "").strip()
-    if not raw:
-        return None, f"{SONNET_PRICE_ENV} is not set"
-    try:
-        rate = float(raw)
-    except ValueError:
-        return None, f"{SONNET_PRICE_ENV} is not a number"
-    if not math.isfinite(rate) or rate < 0:
-        return None, f"{SONNET_PRICE_ENV} is not an amount of dollars (0 or more)"
-    return rate, ""
-
-
 def price_call(model: str, tokens_in: int, tokens_out: int) -> tuple[float, bool]:
     """
     (the ESTIMATED dollars of one call, whether it could be priced). ``model`` is a ledger name (see MODELS) and the tokens are whole numbers: record_call has already checked both.
-    A call that cannot be priced (Sonnet with no usable rate) is (0.0, False). Every price is read from the module that owns it, here, at call time.
+    The price is read from PRICING at call time. A model with no usable entry (missing, or a price that is not a number of dollars, 0 or more) is (0.0, False): it never raises.
     """
-    if model == QWEN:
-        return (tokens_in * qwen_client.INPUT_USD_PER_MILLION + tokens_out * qwen_client.OUTPUT_USD_PER_MILLION) / MILLION, True
-    if model == HAIKU:
-        return float(cost_governance.HAIKU_COST_PER_CHECK_USD), True
-    if model == OPUS:
-        rate_in, rate_out = tier4_classifier.OPUS_USD_PER_MILLION
-        return (tokens_in * rate_in + tokens_out * rate_out) / MILLION, True
-    if model == SONNET:
-        rate, _ = _sonnet_rate()
-        return ((tokens_in + tokens_out) * rate, True) if rate is not None else (0.0, False)
-    return 0.0, False
+    try:
+        entry = PRICING[PRICE_KEYS[model]]
+        rate_in, rate_out = entry["input_per_million"], entry["output_per_million"]
+    except (KeyError, TypeError):
+        return 0.0, False
+    if not all(isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(rate) and rate >= 0 for rate in (rate_in, rate_out)):
+        return 0.0, False
+    return (tokens_in * rate_in + tokens_out * rate_out) / MILLION, True
 
 
 def _roll(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -148,7 +148,7 @@ class OrchestrationLedger:
                 self._warned.add(name)
                 warn = True
         if warn:
-            logger.warning("orchestration_ledger: %s calls are UNPRICED (%s): they are recorded at 0.0 and listed as unpriced in the breakdown", name, _sonnet_rate()[1])
+            logger.warning("orchestration_ledger: %s calls are UNPRICED (no usable entry in PRICING): they are recorded at 0.0 and listed as unpriced in the breakdown", name)
         return round(cost, DECIMALS)
 
     def get_total_cost(self) -> float:

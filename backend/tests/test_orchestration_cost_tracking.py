@@ -6,7 +6,7 @@ cost-report tool loop of the CoS (cos_agent.py).
     cd backend; python -m unittest tests.test_orchestration_cost_tracking
 
 NO network, NO real model, NO database: every client is a scripted fake with real-shaped ``usage``, the kill-switch reader and the audit write are stubbed. Prices are read from the modules that own
-them (and SONNET_PER_TOKEN_USD is set here). What is proven:
+them. The ledger's own PRICING table is written out here as literals (Haiku 0.10 / 0.50, Sonnet 2.00 / 10.00 dollars per million tokens). What is proven:
   * switch OFF: the plan has exactly the keys it always had, no ledger is bound, nothing is audited, no cost tool is offered (the CoS answers with ONE plain call);
   * switch ON: the router, decomposer, every specialist and the synthesizer are recorded with their REAL tokens, the plan gains ``cost`` and ``kill_switch``, one audit row is written (no question text),
     a failing audit or kill-switch read never costs the plan, and a nested call does not start a second ledger;
@@ -43,7 +43,7 @@ from app.orchestration import synthesizer as synth_module  # noqa: E402
 from tests.test_chief_of_staff import COMPLEX_QUERY, SPLIT_PLAN  # noqa: E402
 
 FLAG = ol.COST_TRACKING_ENV
-RATE = 0.000003  # SONNET_PER_TOKEN_USD for these tests
+HAIKU_RATES, SONNET_RATES = (0.10, 0.50), (2.00, 10.00)  # the ledger's PRICING table, dollars per million (input, output) tokens: literals, so a price change is a visible change here
 DELTA = 1e-8
 SYNTHESIS = "Bottom line: scripted synthesis.\n\n## Confidence & Evidence\nScripted.\n\nRecommendation for human review: decide."
 OTHER_SWITCHES = ("ENABLE_IMMUNE_SYSTEM", "ENABLE_CONFLICT_DETECTION", "ENABLE_SCENARIO_MODELING", "ENABLE_CONSCIOUS_LAYER", "ENABLE_STRATEGIC_LAYER", "ENABLE_TIER4_ROUTING")
@@ -84,13 +84,16 @@ class AsyncClient:
 
 
 def sonnet_cost(tokens_in, tokens_out):
-    return (tokens_in + tokens_out) * RATE
+    return (tokens_in * SONNET_RATES[0] + tokens_out * SONNET_RATES[1]) / 1_000_000
+
+
+def haiku_cost(tokens_in, tokens_out):
+    return (tokens_in * HAIKU_RATES[0] + tokens_out * HAIKU_RATES[1]) / 1_000_000
 
 
 class TrackingCase(unittest.TestCase):
     def setUp(self):
         env = {name: "false" for name in OTHER_SWITCHES}
-        env["SONNET_PER_TOKEN_USD"] = str(RATE)
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -148,7 +151,7 @@ class RecordingHooksTests(TrackingCase):
             self.assertEqual(cos.classify("What does RAS stand for?").query_type, "factual")
         row = ledger.get_breakdown()["by_phase"]["router"]
         self.assertEqual((row["calls"], row["tokens_in"], row["tokens_out"]), (1, 120, 5))
-        self.assertAlmostEqual(row["cost_usd"], cg.HAIKU_COST_PER_CHECK_USD, delta=DELTA)
+        self.assertAlmostEqual(row["cost_usd"], haiku_cost(120, 5), delta=DELTA)
 
     def test_the_decomposer_records_one_sonnet_call(self):
         fake = SyncClient(json.dumps(SPLIT_PLAN), 300, 120)
@@ -288,7 +291,7 @@ class FlagOnTests(TrackingCase):
         self.assertEqual((phases["decomposer"]["tokens_in"], phases["decomposer"]["tokens_out"]), (300, 120))
         self.assertEqual((phases["specialist"]["tokens_in"], phases["specialist"]["tokens_out"]), (1000, 400))  # two specialists, 500 in and 200 out each
         self.assertEqual((phases["synthesizer"]["tokens_in"], phases["synthesizer"]["tokens_out"]), (900, 300))
-        expected = cg.HAIKU_COST_PER_CHECK_USD + sonnet_cost(300, 120) + sonnet_cost(1000, 400) + sonnet_cost(900, 300)
+        expected = haiku_cost(120, 5) + sonnet_cost(300, 120) + sonnet_cost(1000, 400) + sonnet_cost(900, 300)
         self.assertAlmostEqual(cost["total_usd"], expected, delta=DELTA)
         self.assertEqual(cost["total_usd"], breakdown["total_cost_usd"])
         self.assertEqual((cost["audit_id"], breakdown["unpriced_models"], breakdown["rejected_calls"]), ("77", [], 0))
