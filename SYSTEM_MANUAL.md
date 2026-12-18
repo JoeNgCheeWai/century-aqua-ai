@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.0
+- **Version:** 1.1
 - **Date:** December 18, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -682,7 +682,7 @@ Sources: `orchestration/orchestration_ledger.py`, `governance/cost_governance.py
 
 ### 11.3 Pull request checklist
 
-There is no PR template file in the repository (`.github/` holds only the three workflows). The checklist is the Doctrine's (15.3, 14.5), plus rules from this repository's history. Copy it into the PR body.
+The template is `.github/PULL_REQUEST_TEMPLATE.md`; GitHub pre-fills it into every new pull request body. It holds the checklist below plus the mandatory documentation checklist (section 15). The checklist is the Doctrine's (15.3, 14.5), plus rules from this repository's history.
 
 ```
 Title: <type>: <what it fixes>    (fix:, feat:, docs:, chore:)
@@ -700,7 +700,7 @@ Title: <type>: <what it fixes>    (fix:, feat:, docs:, chore:)
 - [ ] Cost governance respected (cap, budget, or no new model call)
 - [ ] render.yaml and backend/.env.example updated for any new variable
 - [ ] Prisma migration added for any schema change; apply order stated
-- [ ] SYSTEM_MANUAL.md updated (section and changelog)
+- [ ] SYSTEM_MANUAL.md updated (section and changelog) - see section 15
 - [ ] Not merged by the author
 ```
 
@@ -946,7 +946,7 @@ Differences from Doctrine Appendix B (current reality):
 | `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
 | `agents/cto_emergency_tools.py` is async functions `propose_hotfix`, `run_sandbox_tests` | Yes, plus the git half in `hotfix_git.py`, the file and process half in `hotfix_io.py`, the pure half in `hotfix_support.py`, and the child in `sandbox_runner.py` |
 
-Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (160 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `render.yaml`, `BUILD_LOG.md`.
+Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (160 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
 
 ```
 backend/app/
@@ -1241,7 +1241,8 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Subscription billing, mobile app, third-party API, white label, multi-language, IoT, voice, VIM, 5 to 10 year forecasts | SaaS Brief 7, Doctrine Appendix A |
 | Apply the `Prediction` and PR #94 migrations to production and confirm | Owner-only |
 | Schedule the red team, dependency scan and secret audit (all run by hand) | Section 7.1 |
-| Add a `.gitattributes` for line endings and a PR template under `.github/` | Doctrine Review (nice to have), section 11.3 |
+| Add a `.gitattributes` for line endings (the PR template now exists: section 15) | Doctrine Review (nice to have) |
+| Enforce documentation updates in CI, not only in a checklist (B-068) | Section 15.5, `docs/BACKLOG.md` |
 
 ### 14.4 Open design decisions (owner)
 
@@ -1258,13 +1259,68 @@ Taken from the Doctrine Review; none is decided in code.
 
 ### 14.5 Maintaining this manual
 
-- Update this file in the same PR as the change, and add a line to the changelog.
+- Update this file in the same PR as the change, and add a line to the changelog. The full rule, with what to update for each kind of change, is section 15.
 - When a section cites a file or function, re-check it with a search before editing the claim. Mark anything you cannot check `TODO: verify`.
 - Keep the file under 3000 lines (it is about 1,000 today). If it grows past that, move sections 12 and 13 to `SYSTEM_MANUAL_APPENDIX.md`.
 - Never add a secret, a database URL or a key. Names, defaults and purposes only.
 - Update "Last-Verified Commit" in section 0 only after re-verifying the sections that changed.
 
 Sources for section 14: `git log origin/main` (hashes, dates, PR numbers), `render.yaml`, `backend/.env.example`, the 2026-12-16 audit notes carried over from the previous `PROJECT_CONTEXT.md`, Doctrine Appendix A and the Doctrine Review.
+
+## 15. Documentation Governance (MANDATORY)
+
+### 15.1 The rule
+
+- A change and its documentation ship in the SAME pull request. Not a follow-up.
+- Two files are kept in step with the code: this manual (how the system works now) and `docs/BACKLOG.md` (what to build next).
+- Why it matters in this repository: agents read this file at run time. The CMO's brand-rule lookup (`agents/exec_tools.py::BRAND_RULE_FILES`) and the hotfix sandbox copy list (`agents/hotfix_io.py::COPY_FILES`) both name `SYSTEM_MANUAL.md`. A stale manual changes what they do.
+- Precedence is unchanged (section 0): code, then this manual, then the Doctrine. A manual that disagrees with the code is a bug in the manual.
+
+### 15.2 What to update
+
+| If the PR does this | Update |
+|---|---|
+| Adds, renames or removes an agent, tool or endpoint | Section 3, section 13 (file map), and the section for the area |
+| Changes memory, immune system or orchestration logic | Sections 5, 6 or 7 |
+| Adds or changes an environment variable or flag | Section 9, plus `render.yaml` (both services) and `backend/.env.example` |
+| Changes cost logic, prices or budgets | Section 10 |
+| Changes approvals, authorization or a kill switch | Section 8 and section 11.5 |
+| Changes CI, deploy or branch rules | Section 11 |
+| Adds, moves or deletes a file under `backend/app/` | Section 13 |
+| Finishes, adds or re-ranks a task | `docs/BACKLOG.md` (tick the item with the PR number, or add a new id, or change the priority) and section 14 |
+| Any of the above | A changelog line in the file you changed (the manual's table, the backlog's list) |
+
+### 15.3 The checklist
+
+- The checklist is `.github/PULL_REQUEST_TEMPLATE.md`. GitHub pre-fills it into the body of every new pull request.
+- Three boxes apply to a code change: the manual updated, the backlog updated, no drift.
+- A documentation-only PR checks one box: the manual or the backlog was the only file changed.
+- A bug fix with no architectural change checks one box and says in the PR description why no update is needed.
+- Failure to update documentation when required is a blocking issue. A reviewer does not approve until it is fixed.
+
+### 15.4 Checking for drift
+
+Run these before ticking "no documentation drift". Each cited item must still exist.
+
+| Check | How |
+|---|---|
+| A cited file path exists | `git ls-files <path>` prints it |
+| A cited function or class exists | `git grep -n "def <name>" -- backend/app` (or `class <name>`) |
+| A cited environment variable is still read | `git grep -n "<NAME>" -- backend/app render.yaml backend/.env.example` |
+| A count in the manual (files, tests, migrations) is still right | Recount it, or change the sentence so it carries no number |
+| A claim you cannot check from the repository | Mark it `TODO: verify`. Do not guess |
+
+- Update "Last-Verified Commit" in section 0 only after re-verifying every section the PR changed (section 14.5).
+- No secret, database URL or key goes into either file. Names, defaults and purposes only.
+
+### 15.5 Limits of this rule today
+
+- The template is a checklist, not a gate. Nothing in CI fails a code PR that leaves the manual unchanged (`.github/workflows/pr-check.yml` runs only the frontend lint and build, section 11.2). Tracked as B-068 in `docs/BACKLOG.md`.
+- Whether branch protection requires a review before merge is owner-only (`TODO: verify`, section 11.1). The "blocking issue" rule depends on the reviewer until it is.
+- `.github/` is on the agents' protected-path list (`agents/execution_plan.py::PROTECTED_PREFIXES`). An in-app agent cannot edit the template. A person changes it.
+- The template does not apply to a direct push. A direct push to `main` is rejected (section 11.1).
+
+Sources for section 15: `.github/PULL_REQUEST_TEMPLATE.md`, `agents/exec_tools.py`, `agents/hotfix_io.py`, `agents/execution_plan.py`, `.github/workflows/pr-check.yml`, sections 0.3, 11 and 14.5 of this manual.
 
 ---
 
@@ -1274,6 +1330,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.1 | `d205e2a` | Added section 15, Documentation Governance (MANDATORY): the rule, what to update for each kind of change, the drift checks, and its limits. Added `.github/PULL_REQUEST_TEMPLATE.md` with the mandatory documentation checklist. Updated 11.3, 13, 14.3 and 14.5 to match. No code changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Dead references to `PROJECT_CONTEXT.md` updated in 20 files (code, tests, `render.yaml`, `backend/.env.example`, `frontend/src/proxy.ts`). Live lookups now name `SYSTEM_MANUAL.md` (the CMO's `read_brand_file` allow-list and brand-rules check in `agents/exec_tools.py`, the CMO prompt text, the hotfix sandbox copy list). Comments that cited a section of the OLD file now say so and point at git history (`4de48cb`). No logic changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code that named `PROJECT_CONTEXT.md` was fixed in the next commit (the second row below) |
 
