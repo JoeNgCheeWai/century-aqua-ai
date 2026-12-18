@@ -1,0 +1,1292 @@
+# DeepAqua System Manual
+
+## 0. Preamble
+
+- **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
+- **Version:** 1.0
+- **Date:** December 18, 2026
+- **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
+- **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
+- **Merged from:** DeepAqua Doctrine v1.0 (Dec 17, 2026), the Doctrine v1.0 Review (Dec 18, 2026), the Century Aqua AI SaaS Development Brief (Nov 17, 2026), and the code.
+- **Precedence:** code > this manual > Doctrine. Where they disagree this manual states the code and flags the difference (section 14.4).
+
+### 0.1 Legend
+
+| Mark | Meaning |
+|---|---|
+| ✅ | Built and verified in code |
+| 🚧 | Built but partial, gated off, or not yet proven on real traffic |
+| 📋 | Not built |
+| `TODO: verify` | Could not be verified from the repository |
+| owner-only | Lives in a dashboard (Render, Vercel, Neon, GitHub settings) that the repository cannot show |
+
+### 0.2 System in one table
+
+| Item | Value | Verified in |
+|---|---|---|
+| Backend | FastAPI, Python 3.12 (Docker), pg8000 to Postgres (Neon) | `backend/Dockerfile`, `backend/requirements.txt` |
+| Pinned libraries | fastapi 0.162.0, uvicorn 0.54.0, anthropic 2.6.0, pinecone 10.3.0, openai 3.46.0, pg8000 1.31.6 | `backend/requirements.txt` |
+| Vector store | Pinecone, one index, several namespaces (section 6) | `backend/app/rag/vector_db.py` |
+| Frontend | Next.js with Prisma 7 and Clerk, hosted on Vercel | `frontend/next.config.ts`, `frontend/prisma/schema.prisma` |
+| Backend host | Render web service `caip-backend` (production), `caip-backend-staging`, cron `caip-sustainable-fetcher` | `render.yaml` |
+| Models (code defaults) | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | `backend/app/agents/model_tiers.py` |
+| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (160 `test_*.py` files) |
+| Entry point | `uvicorn app.main:app` | `backend/Dockerfile`, `backend/app/main.py` |
+
+### 0.3 Operating rules for any agent that edits this repository
+
+- Audit before build: search the tree for an existing implementation first (Doctrine 12.8). Two memory controllers already exist because this was skipped once.
+- Flag-gate every new behaviour, default off. Read the flag on every call so Render can switch it without a deploy.
+- Never import a new module at the top of `backend/app/main.py`. Use a lazy import inside `try/except`, as the existing startup hooks do.
+- Log with `print(..., flush=True)` or `logger.warning`. `logger.info` is dropped (section 12.6).
+- No secrets in code, tests, docs or logs. Log exception types only, never exception text (it can carry request data).
+- Line endings: working tree CRLF on Windows (git `core.autocrlf=true`; the committed blob is LF, same as every other file).
+- One change per pull request. Open a PR; a person merges. Update this manual in the same PR (section 14.5).
+
+Sources: `render.yaml`, `backend/Dockerfile`, `backend/requirements.txt`, `backend/app/main.py`, `backend/app/agents/model_tiers.py`, `frontend/prisma/schema.prisma`, `git config core.autocrlf`.
+
+## 1. The 7 Laws (Executable Constraints)
+
+Source of the laws: Doctrine 1.3. "Enforced by" lists code that exists. "Gap" says where the code is weaker than the law.
+
+| # | Law | Enforced by (file and function) | Kill switch | Gap (code vs law) |
+|---|---|---|---|---|
+| 1 | Walled Garden: answer only inside the aquaculture domain | `backend/app/agents/gatekeeper.py::is_aquaculture_related` (one Haiku call, YES or NO), called by `main.py::chat` (`POST /api/chat`) and by `api/dr_aqua.py` step 5. Free-tier memory lock: `agents/dr_aqua_guards.py::lock_memory_for_free`. Proprietary IP: `governance/internal_rag_access.py`, `governance/internal_rag_ingestor.py` (namespace `century_internal_rag`, internal tier only) | `ENABLE_INTERNAL_RAG` (internal knowledge only). None for the gatekeeper | A gatekeeper outage returns 502 on `/api/chat`. Whether each executive endpoint calls the gatekeeper: `TODO: verify` |
+| 2 | Citation-First: every factual claim cites a verified source | Prompt rules: `agents/base_constitution.py` Clauses 3 and 4. Surface score 1 to 100: `governance/scoring.py`. Role check "the CAO shows a source": `governance/immune_guardrails.py::validate_agent_output` (flags, never rewrites). Memory citation handles `[M#]`: `memory/handles.py`, `memory/controller.py::record_citations` | `ENABLE_IMMUNE_SYSTEM` (output check only) | Mostly prompt-enforced. The score is a surface check, not an evaluation (`AgentAuditLog.constitutionalScore` comment in `schema.prisma`). Dr. Aqua replaces "I don't know" with a redirect (`dr_aqua_guards.py::intercept_unknown`), which sits uneasily with this law |
+| 3 | Cost Governance: meter every LLM call | `governance/cost_governance.py` (immune screen tiers), `orchestration/orchestration_ledger.py` (per-run ledger), per-agent caps (`agents/registry.py::AgentSpec.max_output_tokens`, `*_MAX_TOKENS`), `governance/immune_guardrails.py` spend meter (3x expected tokens) | `COST_DISABLE_ON_EXCEEDED`, `ENABLE_ORCHESTRATION_COST_TRACKING` | Not every call is metered. The ledger does not record the conflict detector, scenario modeller, conscious layer or immune screen calls (`orchestration_ledger.py` docstring). `cost_governance` meters only the immune screen |
+| 4 | Audit-First: every agent action is logged | `governance/audit.py` (`AgentAuditLog`, `AgentState`), `AdminAuditLog` writers in `governance/*.py` and `agents/*_tools.py`, read API `api/admin/audit.py` | None (no flag disables auditing) | Most writes are best effort with a short timeout and a breaker (`memory/controller.py::_log`: 2 s timeout, 60 s cooldown). Fail-closed where it matters: no audit row, no decision (`agents/coo_emergency_tools.py`, `agents/cto_code_tools.py`, `agents/cos_cost_tools.py`) |
+| 5 | Governance-First: the COO is the sole approver | A person decides authorization requests: `api/authorization.py` (key `INTERNAL_COUNCIL_KEY` plus `X-Admin-Id`). COO delegation: `agents/operational_approval.py`. CEO-only triggers: `agents/exec_approval.py::ceo_gate`. Hotfix gate: `agents/coo_emergency_tools.py`. Documents: `governance/internal_rag_approval.py`. Boardroom reports and probation memories: CEO key (`api/boardroom.py`, `api/memory.py`) | `COO_AUTO_APPROVAL` (shipped `off`) | The COO is not the sole approver in code. With `COO_AUTO_APPROVAL` off the COO cannot approve or reject a task or a hotfix. A person (council key) decides, and a person merges every pull request. Detail in section 8 |
+| 6 | Graceful Degradation: a broken part must not crash the app | Startup hooks wrapped in `try/except` with lazy imports (`main.py::_start_scheduled_fetch_job`, `_start_proposal_automator`). "NEVER RAISES" helpers in `orchestration/*`, `governance/*`. Fail-closed security: `api/security.py::require_agent_active`, `require_internal_key` | `ENABLE_*` flags, `MEMORY_CONTROLLER_MODE=off`, `ORCHESTRATION_MEMORY=off` | Not uniform. `main.py::_start_optimization_job` has no `try/except`. The immune screen fails OPEN (a failed Haiku check lets the message through): `immune_guardrails.py::_ask_model` |
+| 7 | Learning: improve from every interaction | `orchestration/optimization_engine.py::run_learning_job` (24 h), `orchestration/memory_controller.py` (predictions, source weights, rules), `governance/routing_optimizer.py` (immune thresholds), `memory/controller.py::calibrate` | `ORCHESTRATION_OPTIMIZER` (off, shadow, on), `ORCHESTRATION_OPTIMIZER_SCHEDULE`, `ORCHESTRATION_MEMORY`, `MEMORY_CONTROLLER_MODE` | The loop needs measured outcomes; with none, predictions stay open and expire after 60 days. Immune thresholds are per process and reset on restart |
+
+### 1.1 The Executive Constitution (what the code really injects)
+
+- Location: `backend/app/agents/base_constitution.py` (`EXECUTIVE_CONSTITUTION`, `build_system_prompt`). Prepended to every executive prompt under a header that says the constitution wins over any later instruction.
+- Clauses 0 to 15: 0 Human-in-the-loop (prime directive), 1 Forward-looking, 2 Detail-oriented, 3 Anti-hallucination, 4 Transparency, 5 Collaborative cross-validation, 6 Accountability, 7 Ethical compliance, 8 Data privacy, 9 Regulatory compliance, 10 Resource efficiency, 11 Human oversight and escalation, 12 Stakeholder alignment, 13 Continuous learning, 14 Version control, 15 Kill-switch compliance.
+- Clause 17 (Council Protocol) binds only inside a council session (`include_council=True`). There is no Clause 16 by design.
+- The Doctrine's `BaseConstitution.PILLARS` and `ROLE_SPECIFIC` dictionaries do not exist. Role voice lives in `prompts/role_protocols.py` (CAO, COO, CMO), `prompts/persona.py` (CTO) and `prompts/communication_protocol.py` (all).
+- Clause 15 is enforced by `governance/kill_switch.py` and `api/security.py::require_agent_active` (section 11.5).
+
+Sources: `agents/gatekeeper.py`, `agents/base_constitution.py`, `agents/dr_aqua_guards.py`, `governance/cost_governance.py`, `governance/audit.py`, `governance/scoring.py`, `governance/immune_guardrails.py`, `orchestration/orchestration_ledger.py`, `orchestration/optimization_engine.py`, `memory/controller.py`, `api/security.py`, `api/authorization.py`, `agents/operational_approval.py`, `agents/exec_approval.py`, `agents/coo_emergency_tools.py`, `main.py`, `frontend/prisma/schema.prisma`.
+
+## 2. Biological Metaphor Map
+
+| Biological System | DeepAqua Component | Primary File(s) | Owner Agent |
+|---|---|---|---|
+| Brain | ✅ Agent team: Dr. Aqua, CAO, COO, CTO, CMO, CSO, CoS | `agents/registry.py`, `agents/{cao,coo,cto,cmo,cso,cos}_agent.py`, `agents/dr_aqua.py`, `agents/base_constitution.py` | Each executive for its own domain |
+| Heart | ✅ CTO Emergency Response Team (triage, hotfix, sandbox, COO gate, PR, rollback). Approval needs `COO_AUTO_APPROVAL` on (shipped off) | `agents/cto_emergency_tools.py`, `agents/hotfix_support.py`, `agents/hotfix_io.py`, `agents/hotfix_git.py`, `agents/sandbox_runner.py`, `agents/coo_emergency_tools.py` | CTO (COO decides) |
+| Digestive system / Metabolism | ✅ Knowledge fetchers, RAG ingestion, tech literature | `rag/*.py`, `orchestration/fetch_scheduler.py`, `orchestration/fetch_orchestrator.py`, `backend/scripts/sustainable_fetcher.py`, `governance/tech_literature_ingest.py`, `agents/knowledge_queue.py` | COO (fetch queue and prioritizer), CTO (tech literature) |
+| Immune system | 🚧 Hybrid defense, built, off by default (`ENABLE_IMMUNE_SYSTEM`) | `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/immune_review.py` | CTO (Cyber Defender), COO (oversight tools), CoS (cost tools, not offered to a model) |
+| Nervous system | ✅ Chief of Staff orchestrator plus the two memory controllers | `orchestration/chief_of_staff.py`, `orchestration/parallel_executor.py`, `orchestration/shared_context.py`, `orchestration/synthesizer.py`, `orchestration/llm_executor.py`, `orchestration/memory_controller.py`, `memory/controller.py`, `orchestration/optimization_engine.py` | CoS |
+| Consciousness layer | 🚧 Tone and audience adaptation (flags off), language guard (always on for CAO, COO, CMO, CTO) | `orchestration/conscious_layer.py`, `orchestration/sentiment_detector.py`, `orchestration/tone_adjuster.py`, `orchestration/feedback_tracker.py`, `governance/tone_polisher.py`, `agents/language_guard.py`, `prompts/communication_protocol.py` | CoS (layer), all executives (guard) |
+| Memory | 🚧 Four layers, partly wired (section 6) | `memory/controller.py`, `orchestration/memory_controller.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `governance/prediction_store.py`, `governance/learned_state_store.py`, `rag/knowledge_retriever.py` | COO reviews and promotes, CoS governs |
+| Conscience (not in the Doctrine table) | ✅ Audit trail and kill switch | `governance/audit.py`, `governance/kill_switch.py`, `api/security.py`, `api/admin/agents/kill.py` | COO reads, CEO or admin key acts |
+| Body (VIM) | 📋 Not built. Only the CMO's image tool exists | `agents/image_tool.py` (OpenAI image model, Vercel Blob) | CMO |
+| Voice | 📋 Not built. No speech-to-text or text-to-speech code in the repository | none | none |
+
+- The Doctrine names DALL-E 3 and Runway ML for the Body. DALL-E 3 was shut down (`backend/.env.example`); the default image model is `gpt-image-1-mini` (`agents/image_tool.py`). No Runway code exists.
+- The Doctrine's Golden Rule (the nervous system makes the organs work together) maps to one rule here: nothing calls an executive's model directly from another module except through `chief_of_staff` or `llm_executor`, and a test pins that only the API layer imports `chief_of_staff` (docstring of `orchestration/chief_of_staff.py`).
+
+Sources: `agents/registry.py`, `agents/image_tool.py`, `backend/.env.example`, `orchestration/chief_of_staff.py`, `governance/fetch_queue.py`, `render.yaml`. Repository search for speech, VIM and billing code returned nothing.
+
+## 3. Agent Registry
+
+Two registries exist and must agree. `agents/registry.py` is the live roster (endpoints, kill switch, council). `orchestration/agent_registry.py` is the router's table (read only by `chief_of_staff.py`). A test (`tests/test_chief_of_staff.py`) compares them.
+
+| Agent | Role | Tier access (live `min_tier`) | Default model | Tools | Constitution pillars | MUST NEVER |
+|---|---|---|---|---|---|---|
+| `dr_aqua` | Public gateway, first contact | `free` and up. Public endpoint `POST /api/dr_aqua` | `claude-haiku-5-5`, hardcoded in `agents/dr_aqua.py::DR_AQUA_MODEL`. The legacy `POST /api/chat` uses `SPECIALIST_MODEL` | None | Neutral, educational tone. Confidence line `NN%` read and removed by `dr_aqua_guards.parse_confidence` | Read a tier from the request body (the server decides). Run on Sonnet or Opus. Use tools. Use marketing or sales language. Say "I don't know" (replaced by `intercept_unknown`) |
+| `cao` | Chief Aquaculture Officer: biology, water quality, farm analysis | `enterprise` (`POST /api/cao`, key `INTERNAL_CAO_KEY`) | `CAO_MODEL` default `claude-sonnet-5-5`, cap `CAO_MAX_TOKENS` 8192 | `read_farm_records`, `read_knowledge_base`, `diagnose_recommendation`, `submit_plan_for_approval`, `save_memory`, `search_memory`, plus `record_prediction` (enterprise and consultation only) | Leads with biological risk and observable evidence (`prompts/role_protocols.py`). Clauses 0 to 15 | Hand routine work to a vet or consultant. Hide a statutory duty (notifiable disease is stated plainly). Set `executed` true (forced false). Decide a recommendation involving animals, chemicals, statutory reporting or money at or above `EXEC_MONEY_THRESHOLD` (CEO only, `exec_requests.sensitivity`) |
+| `coo` | Chief Operating Officer: operations, cost, compliance, approvals | `pro` in the live registry. Direct endpoint `POST /api/coo`, key `INTERNAL_COO_KEY` | `COO_MODEL` default `claude-sonnet-5-5`, cap 16384. Router table says `haiku` (executor path) | `read_farm_records`, `read_audit_log`, `read_operations_summary`, `review_executive_task`, `notify_ceo_of_critical_decision`, `generate_audit_report`, `promote_memory`, `consolidate_memories`, `review_immune_flags`, `recommend_immune_tuning`, `coo_approve_hotfix`, `review_internal_document`, `record_prediction`, `manage_fetch_queue`, `diagnose_operational_routing` | Leads with the operational constraint and a costed plan. Approval tools refuse unless `COO_AUTO_APPROVAL` is on | Review its own recommendations (`exec_approval.ROUTABLE_ORIGINATORS` is `cao` only). Approve a CEO-only task (`ceo_gate`, 403 for the delegated actor). Approve a hotfix without a passing sandbox run on the exact patch. Decide other executives' tasks inside an orchestrated run (`WITHHELD_IN_ORCHESTRATED_RUNS`) |
+| `cto` | Chief Technology Officer: code, architecture, security, devops, emergency response | `internal` in the live registry (`POST /api/cto` is internal only, key `INTERNAL_CTO_KEY`). Router table says `enterprise` (known difference, documented in `orchestration/agent_registry.py`) | `CTO_MODEL` default `claude-sonnet-5-5`, cap `CTO_MAX_TOKENS` never above `CTO_MAX_TOKENS_CEILING` 4000 | `github_read_file`, `diagnose_boardroom_session`, `submit_plan_for_approval`, `get_rejection_feedback`, `research_tech_literature`, `emergency_fetch`, `propose_hotfix`, `run_sandbox_tests`, `create_emergency_pr`, `rollback_hotfix`, `save_memory`, `search_memory`, plus `query_internal_rag` at internal tier | Leads with a concrete artifact. Golden Rule: no plan may overwrite an existing file it did not read (`cto_agent._enforce_read_before_write`) | Merge a pull request (no merge call exists in `agents/tools.py`). In a hotfix: touch core infrastructure (`hotfix_support.CORE_INFRASTRUCTURE`), or any file outside `backend/app/` and `backend/scripts/`, or any non-`.py` file (`hotfix_support.ALLOWED_PREFIXES`). Exceed 6 tool rounds (3 for a routine edit). Use `draft_code_fix` (`agents/cto_code_tools.py` is not wired into `cto_agent.py`; a test pins that) |
+| `cmo` | Chief Marketing and Media Officer: brand, content, media | `consultation` (`POST /api/cmo`, key `INTERNAL_CMO_KEY`) | `CMO_MODEL` default `claude-sonnet-5-5`, cap 16384 | `generate_image`, `read_brand_file`, `diagnose_asset_request`, `submit_plan_for_approval`, `save_memory`, `search_memory` | Leads with audience and message. Claims discipline: no unlabelled performance claim (`exec_checks.check_cmo`) | Publish or send anything (it returns an authorization request). Generate more than 2 images per answer (`MAX_IMAGES_PER_ANSWER`). Read Mission Control or staff files (`exec_tools.BRAND_REFUSED`). Invent a customer, quote, result or certification |
+| `cso` | Chief Science Officer: fish health, pathology, vaccines, biosecurity | `enterprise` (`POST /api/cso`, key `INTERNAL_CSO_KEY`, strict 64-hex key rule) | `CSO_MODEL` default `claude-sonnet-5-5`, cap 8000 | None for answers. Internal tier only: `propose_internal_document`, `receive_human_document`, `query_internal_rag` | Scientific synthesis with sources. Reached by the router through the `scientific` query type (`chief_of_staff._ROUTES`) | Ingest a document directly (a proposal enters `pending_co_review`). Be asked for a tool loop (the router budget for `scientific` is 0 rounds) |
+| `cos` | Chief of Staff: router and founder advisor | `internal` (`POST /api/cos`, key `INTERNAL_COS_KEY`, strict) | Model tier chosen per request, registry default `sonnet`, `COS_MAX_TOKENS` 4000 | `get_routing_cost_report` (flag `ENABLE_ORCHESTRATION_COST_TRACKING`). `adjust_routing_budget` and `disable_routing_tier` exist but are NOT offered to the model | Router never one of the routed: `answer_path` is `None` on purpose | Run as a specialist (cross-check, parallel executor and planner cannot call it). Change a budget or switch a tier through a model call (not wired) |
+
+### 3.1 Facts that differ from the Doctrine
+
+- Registry location: Doctrine 2.2 says `backend/app/orchestration/agent_registry.py` holds the roster. True for the router table. The live roster is `backend/app/agents/registry.py` (Doctrine Appendix B lists it correctly).
+- Doctrine fields `agent_id`, `capabilities`, `default_model`, `max_tier`, `cost_weight`, `tools` match `RegisteredAgent`. `default_model` is a tier name (`haiku` or `sonnet`), never a model id; ids come from `agents/model_tiers.py`.
+- Doctrine tool names `diagnose_disease` and `recommend_protocol` do not exist. The CAO's tools are in the CAO row.
+- Doctrine says the COO is the ONLY agent that approves hotfixes, memory writes and deployments. In code the COO approves hotfixes (`coo_approve_hotfix`) and promotes probation memory (`promote_memory`), both only with `COO_AUTO_APPROVAL` on. Nothing in the COO's reach deploys anything.
+- Doctrine says the CTO always gives copy-pasteable commands. `prompts/persona.py` (`CTO_ENGINEER_PROMPT`, ZERO FRICTION block) says to give a high-level summary first and copy-pasteable steps when asked.
+- Doctrine 2.3 lists the CEO as an agent. `agents/ceo_agent.py` is a tool surface only (`approve_internal_document`); nothing imports it, so no route or model reaches it.
+
+### 3.2 Per-request routing ladder (code)
+
+- Tier order: `free < pro < enterprise < consultation < internal` (`orchestration/agent_registry.py::TIERS`, same in `orchestration/orchestrator_agent.py::TIER_HIERARCHY` and `memory/controller.py::TIER_LEVELS`).
+- Unknown tier name fails closed to `free` (`normalize_tier`).
+- Router `max_tier` per agent: `dr_aqua` free, `coo` pro, `cao` enterprise, `cto` enterprise, `cso` enterprise, `cmo` consultation.
+
+Sources: `agents/registry.py`, `orchestration/agent_registry.py`, `agents/dr_aqua.py`, `agents/dr_aqua_guards.py`, `agents/cao_agent.py`, `agents/coo_agent.py`, `agents/cto_agent.py`, `agents/cmo_agent.py`, `agents/cso_agent.py`, `agents/cos_agent.py`, `agents/cos_cost_tools.py`, `agents/exec_tools.py`, `agents/exec_approval.py`, `agents/exec_requests.py`, `agents/hotfix_support.py`, `agents/cto_code_tools.py`, `agents/ceo_agent.py`, `agents/prediction_tools.py`, `agents/internal_rag_tools.py`, `agents/operational_approval.py`, `prompts/persona.py`, `prompts/role_protocols.py`.
+
+## 4. Commercial Context (SaaS Tiers)
+
+Source: SaaS Development Brief section 2 (dated Nov 17, 2026) and Doctrine 1.4. Prices are the brief's "suggested" figures. No billing code exists (section 4.4).
+
+### 4.1 Tier table
+
+| Tier | Price (brief) | Access (brief) | Access in code | Memory layers enabled (policy) |
+|---|---|---|---|---|
+| Free | $0 | Dr. Aqua only, public knowledge, no memory, 10 messages per 5 hours | Dr. Aqua only (`api/dr_aqua.py`). Limit: 10 per 5 h in the backend (`governance/rate_limit.py`) and 10 per 4 h in the frontend (`frontend/src/lib/plans.ts::FREE_PLAN`) | Semantic only. `lock_memory_for_free` strips `save_memory` and `search_memory` |
+| Pro | $49 to $99 per month | Dr. Aqua plus episodic memory, cross-chat context | Dr. Aqua. Backend limit is also 10 per 5 h for Pro (`RATE_LIMITED_TIERS = {free, pro}`); frontend paid limit is 100 per 2 h (`PAID_PLAN`). The COO is gated at `pro` in the live registry but its endpoint is key-gated internal | Semantic and episodic |
+| Enterprise | $499 to $999 per month | Direct CAO, epistemic and predictive memory, audit trail | CAO and CSO (`min_tier` enterprise). Decomposition, synthesis, conflict detection and scenario modelling apply here and above | Semantic, episodic, epistemic, predictive |
+| Consultation (Tier 4 in the brief) | $5,000 to $50,000 or more per project | Full boardroom, multi-agent synthesis, strategic report | `POST /api/boardroom` accepts only `consultation` (403 otherwise); the report is held for CEO approval. The CMO is gated at `consultation` | All four, plus multi-agent synthesis |
+| Internal (staff, not sold) | none | Staff and the executives' own tools | `internal` is the top rung. Adds the Century Internal RAG tools. Frontend role `internal` is unmetered | All four plus the internal knowledge base |
+
+- The frontend `Role` enum has `free`, `pro`, `research`, `enterprise`, `internal`. There is no `consultation` role: Consultation is reached by the platform's own server naming the tier on a key-gated call. `research` maps to backend `pro` (`api/dr_aqua.py::ROLE_TO_TIER`).
+- Tier names in code: `free`, `pro`, `enterprise`, `consultation`, `internal`. "Tier 4" means three different things in the docs: Consultation (brief and Doctrine 7.1), internal-only (Doctrine 4.5 and the internal RAG, `internal_rag_tools.TIER_NUMBERS`), and the fail-safe immune stage (Doctrine 5.1). In code comments "Tier 4" usually means the internal tier. Use the names, not the numbers.
+
+### 4.2 Memory layers per tier (policy table: what the gate would allow)
+
+| Layer | Free | Pro | Enterprise | Consultation | Internal | Policy source |
+|---|---|---|---|---|---|---|
+| Semantic | ✅ | ✅ | ✅ | ✅ | ✅ | `memory/controller.py::POLICY["tiers"]["semantic"]` = free |
+| Episodic | ❌ | ✅ | ✅ | ✅ | ✅ | `POLICY["tiers"]["episodic"]` = pro |
+| Epistemic | ❌ | ❌ | ✅ | ✅ | ✅ | `POLICY["tiers"]["epistemic"]` = enterprise |
+| Predictive | ❌ | ❌ | ✅ | ✅ | ✅ | `POLICY["tiers"]["predictive"]` = enterprise |
+
+### 4.3 What an end user can actually reach today (code reality)
+
+| Layer | Wired to a user request? | Evidence | Gap against the brief |
+|---|---|---|---|
+| Semantic | ✅ Yes | `rag/knowledge_retriever.py::with_knowledge`, called by every executive and `agents/dr_aqua.py` | None for retrieval itself. The chitchat skip and per-tier Gaussian parameters are in the plan and applied only when the optimizer is `on` and has learned entries |
+| Episodic | 🚧 Executives only, per ROLE not per USER | `ExecutiveMemory` has `role` and no user or tenant column (`schema.prisma`) | The brief promises a per-user "digital twin". Not built. Rules from `orchestration/memory_controller.py` are filed per owner, but the shared executive pool (`POOL_USER_ID`) is the only owner with an episode source |
+| Epistemic | 🚧 Partly | `memory/controller.py::confidence` scores notes served by `search_memory`. Conflict detection: `orchestration/conflict_detector.py` (`ENABLE_CONFLICT_DETECTION`, off) | Only `episodic` is wired in the gate (`POLICY` comment). No end-user call site for epistemic or predictive policy |
+| Predictive | 🚧 Partly | `agents/prediction_tools.py::record_prediction` (CAO and COO, enterprise and consultation), `Prediction` table, 24 h job resolves | Resolution needs measured outcomes (`FarmRecord` rows). Code only READS that table (`governance/farm_records.py`, `orchestration/memory_controller.py::_farm_outcome_sync`); no code under `backend/app` or `backend/scripts` inserts into it. A person supplies outcomes, or none resolve. Unresolved predictions expire after 60 days (`EXPIRE_AFTER_DAYS`) |
+
+- User tier on memory calls: since PR #94 each executive calls `memory_controller.set_user_tier(user_tier)` before `with_memory` (`cao_agent.py`, `coo_agent.py`, `cmo_agent.py`, `cto_agent.py`, `cso_agent.py`). With no tier given, the agent's own `min_tier` decides (`memory/controller.py::_tier_ok`). A tier that is given but unknown counts as `free`.
+- The tier is the caller's claim on key-gated endpoints: the platform's server holds the key and names the tier. Dr. Aqua resolves the tier on the server from the `User` table (`api/dr_aqua.py::resolve_tier_from_auth`).
+
+### 4.4 Brief claims with no code behind them
+
+- Stripe or any billing: none. The only repository hit is a path rule in `agents/coo_escalation.py` that escalates billing-related edits to the CEO.
+- Per-user cross-chat memory, ARIMA or LSTM forecasting, 5 to 10 year forecasts: none. The forecasting code is Monte Carlo scenario modelling (`orchestration/scenario_modeler.py`) and threshold or target tracking (`agents/prediction_tools.py`).
+- Mobile app, third-party API, white label, multi-language, IoT sensors, speech input: none.
+- GDPR or CCPA compliance: `TODO: verify` (no code or document in the repository states or tests it).
+
+Sources: `memory/controller.py`, `agents/dr_aqua_guards.py`, `api/dr_aqua.py`, `governance/rate_limit.py`, `frontend/src/lib/plans.ts`, `frontend/prisma/schema.prisma`, `api/boardroom.py`, `agents/registry.py`, `agents/internal_rag_tools.py`, `orchestration/memory_controller.py`, `agents/prediction_tools.py`, `rag/knowledge_retriever.py`, `agents/coo_escalation.py`, Doctrine 1.4 and 7, SaaS Brief 2 to 4.
+
+## 5. Orchestration Flow
+
+Entry point: `backend/app/orchestration/chief_of_staff.py::orchestrate_request(query, user_tier, history=None, user_id=None, execute=True)`. It is SYNCHRONOUS (callers use `asyncio.to_thread`) and the Doctrine's `async def` pseudo-code (13.2.1) is not the real signature. It returns a plan dict.
+
+Callers (only the API layer imports it): `api/cto.py` (CTO pilot), `api/cos_gateway.py` (CAO, COO, CMO, CSO, Dr. Aqua, CoS: plan only, `execute=False`), `api/cos.py` and `api/boardroom.py` (full run, `execute=True`).
+
+Master switches (all read on every request): `ENABLE_CHIEF_OF_STAFF` plus the endpoint flag `ENABLE_CHIEF_OF_STAFF_{CAO,COO,CMO,CSO,DR_AQUA,COS}`. The CTO pilot uses the master switch only. Production values in `render.yaml`: master, CAO, COO, CMO, CSO `true`; DR_AQUA `false`; COS not set (default off).
+
+### 5.1 Steps in execution order
+
+| # | Step | Input | Output | File and function | Failure mode | Graceful degradation |
+|---|---|---|---|---|---|---|
+| 0 | Cost ledger (only when `ENABLE_ORCHESTRATION_COST_TRACKING`) | the call arguments | a bound `OrchestrationLedger`; plan later gains `cost` and `kill_switch` | `chief_of_staff._orchestrate_tracked`, `orchestration_ledger.run_ledger` | Ledger or audit row fails | Plan returned without those two keys. `record_call` never raises |
+| 1 | Normalise tier | raw `user_tier` | one of the five tier names | `agent_registry.normalize_tier` | Unknown or non-text tier | Fails closed to `free`, with a note on the plan |
+| 2 | Immune screen (only when `execute=True` and `ENABLE_IMMUNE_SYSTEM`) | query, tier | `None` (go on) or a refused plan with `immune.blocked` | `chief_of_staff._immune_screen` then `immune_guardrails.injection_report` (section 7) | Haiku check fails | FAILS OPEN: the request goes on. A strong regex rule blocks with no model call. A blocked query writes one `immune_system_triggered` row |
+| 3 | Conscious layer start (only when `ENABLE_CONSCIOUS_LAYER`) | query, user id | background handle | `conscious_layer.start` | Thread fails or times out (6 s `CONSCIOUS_COLLECT_TIMEOUT_SECONDS`) | Answer goes without a tone block. Routing is never delayed |
+| 4 | Decompose (Enterprise and Consultation only, request of 40 characters or more, not destructive) | query, tier | list of sub-tasks (one item when simple) | `chief_of_staff._decompose` (Sonnet, 3000 tokens, 45 s) | Model error, bad JSON, circular dependency | Returns the single-item fallback (the original request as one task) |
+| 5 | Classify | query, last user message if the query is 60 characters or less | one of `factual`, `analytical`, `strategic`, `routine_code`, `chitchat`, `scientific` | `chief_of_staff.classify` (Haiku, 20 tokens, thinking disabled, 8 s timeout) | No key, timeout, error, unreadable label | Keyword classifier `_rule_based_label`. A destructive request can never be `routine_code` (code rule). Source recorded in `classification_source` |
+| 6 | Route to agents | query type, tier | agent list, notes, `refused` flag | `chief_of_staff._route` using `_ROUTES` | Tier cannot reach a REQUIRED first agent (`routine_code`, `strategic`) | Refused, not downgraded. Others downgrade to `dr_aqua` with a note |
+| 7 | Gaussian parameters | query type, tier, agents | `rag_config` (`top_k`, `similarity_threshold`) and `memory_config` (`salience_threshold`) | `chief_of_staff._gaussian_config`, `optimization_engine.get_engine().gaussian_for` | No entry, entry expired, store unreadable | Baseline parameters. Applied only for Pro, Enterprise, Consultation and optimizer mode `on`; `shadow` only logs |
+| 8 | Execution constraints | query type, agents | `max_tool_rounds`, `max_output_tokens`, `allowed_tools`, `disabled_tools`, `tools_by_agent`, `model_override` | `chief_of_staff.generate_execution_constraints`, limits in `_LIMITS` | Unknown query type or unregistered agent | Raises `ValueError` (a programming error, never a user error) |
+| 9 | Self-optimization | constraints | tightened constraints and a `confidence_score` | `chief_of_staff._optimize`, `optimization_engine.tighten` | Any error | Baseline constraints, `decision: skipped`. Only ever TIGHTENS, Enterprise and Consultation only |
+| 10 | Memory write gate | query type, tier, agents, constraints | constraints with `save_memory` removed for each agent the controller refuses, plus distilled `rules` (Enterprise and Consultation) | `chief_of_staff._gate_memory`, `orchestration/memory_controller.py::should_save_memory` and `rules_for` | Any error | Constraints unchanged. In `shadow` the decision is recorded and the tools are left alone |
+| 11 | Conscious layer collect | handle | tone profile or `{status: timed_out}` | `conscious_layer.collect` | Not ready | No tone, routing goes on |
+| 12 | Parallel execute (only `execute=True`, two or more sub-tasks, not refused) | sub-tasks, tier, user id | executor result with per-task status | `parallel_executor.execute_plan` on a fresh `SharedContext` | A specialist fails | That task is marked failed, the others finish. A bug in the executor produces a `failed` result, never an exception |
+| 13 | Immune review (only `ENABLE_IMMUNE_SYSTEM`) | specialist answers | flags and a spend report | `chief_of_staff._immune_review`, `immune_guardrails.validate_agent_output` | Haiku fails | Answers kept, flagged never rewritten. A spend meter stops the NEXT specialist call after 3x the tier's expected tokens |
+| 14 | Conflict detection (only `ENABLE_CONFLICT_DETECTION`, two or more answers) | answers | `conflict_report`, audit row `epistemic_conflict_detected` | `chief_of_staff._detect_and_log_conflicts`, `conflict_detector.detect_conflicts` | Any error | No report. It flags, never blocks |
+| 15 | Scenario modelling (only `ENABLE_SCENARIO_MODELING`, Enterprise and Consultation, a "what if" request) | query | `scenario_report`, audit row `scenario_model_run` | `chief_of_staff._model_and_log_scenarios`, `scenario_modeler.run_scenarios` | No key or bad proposal | No report. Runs in parallel with the specialists |
+| 16 | Synthesis (Enterprise and Consultation, more than one sub-task) | shared context, conflicts, scenarios | `final_response` text with a Confidence and Evidence section | `synthesizer.synthesize` (Sonnet, 4096 tokens) | Model fails or no key | Labelled join of the findings (`fallback_join`) |
+| 17 | Tone and audience | answer | styled answer | Tone block appended to each specialist prompt (`tone_adjuster.apply_tone`) | Layer off or failed | Unstyled answer |
+| 18 | Plan audit (only with cost tracking) | plan | `AdminAuditLog` row `orchestration_plan`, plan gains `cost` | `chief_of_staff._record_plan_audit` (3 s timeout) | No database or timeout | No row, plan still returned |
+
+### 5.2 Differences from Doctrine 13.2.1
+
+- Order: the Doctrine puts classify before decompose. The code runs `_decompose` first, then `classify`, then routes.
+- No "memory read" step lives in this function. Reads happen inside each agent through `memory_controller.with_memory` and `memory_tools` (section 6).
+- The COO quality gate (Doctrine step 10) is not part of `orchestrate_request`. It exists for consultations: `agents/consult_quality_gate.py` (used by `agents/consultation.py`, `POST /api/orchestrate/consult`) and as the CEO-held report in `api/boardroom.py`.
+- `memory_controller.plan_writes` does not exist. The call is `should_save_memory`.
+- Plan-only runs (`execute=False`) classify, route, limit, optimize and gate memory, and decompose, but run no specialist, make no synthesis and skip the immune screen (a plan-only call cannot stop the endpoint's own agent).
+- The direct endpoints (`/api/cao` and the rest) are NOT screened by the immune system (the screen sits only on the executing path). Known and accepted in the 2026-12-13 notes.
+
+### 5.3 Plan keys (what a caller can rely on)
+
+`execution_mode` (`single`, `plan_only`, `parallel`), `decomposition`, `parallel_execution`, `synthesis`, `final_response`, `status` (`ready` or `refused`), `query_type`, `classification_source` (`llm`, `fallback_rules`, `empty_query`, `immune_system`), `user_tier`, `selected_agents`, `constraints`, `confidence_score`, `optimization`, `rag_config`, `memory_config`, `gaussian`, `memory_gate`, `estimated_cost_weight`, `high_risk`, `router`, `notes`. Optional: `conscious`, `immune`, `cost`, `kill_switch`.
+
+### 5.4 Per-query-type limits (`chief_of_staff._LIMITS`: rounds, output tokens)
+
+| Query type | Agents (preferred order) | First agent required | Rounds | Tokens | Model tier |
+|---|---|---|---|---|---|
+| chitchat | `dr_aqua` | no | 0 | 300 | haiku |
+| factual | `dr_aqua` | no | 2 | 1000 | haiku |
+| routine_code | `cto` | yes (refused below the CTO's router tier `enterprise`) | 3 | 800 | haiku |
+| analytical | `cao` (else `dr_aqua`) | no | 4 | 2500 | sonnet |
+| strategic | `cao`, `coo` | yes | 6 | 4000 | sonnet |
+| scientific | `cso` (else `dr_aqua`) | no | 0 | 4000 | sonnet |
+
+- `dr_aqua` alone is capped at 1000 output tokens whatever the type (`FALLBACK_MAX_OUTPUT_TOKENS`).
+- Memory tools are off for `routine_code`, `chitchat`, `factual`. `analytical` and `scientific` may recall but not save. Only `strategic` may save.
+- Withheld in every orchestrated run: `review_executive_task`, `notify_ceo_of_critical_decision`, `promote_memory`, `consolidate_memories`, `review_immune_flags`, `recommend_immune_tuning`, `coo_approve_hotfix` (`WITHHELD_IN_ORCHESTRATED_RUNS`).
+
+Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `orchestration/parallel_executor.py`, `orchestration/synthesizer.py`, `orchestration/conscious_layer.py`, `orchestration/orchestration_ledger.py`, `api/cos_gateway.py`, `api/cto.py`, `api/boardroom.py`, `governance/immune_guardrails.py`, `render.yaml`, `backend/docs` capability notes.
+
+## 6. Memory System Operations
+
+### 6.0 Current state (read this first)
+
+| Item | Value | Where set |
+|---|---|---|
+| Executives' controller `backend/app/memory/controller.py` (`ctl`) | **SHADOW** in code default and in `render.yaml` (production and staging). Every read and write is judged and logged (`AdminAuditLog` action `memory_decision`); nothing is refused. `enforce` has never been set. A killed agent has no memory access in EVERY mode | `MEMORY_CONTROLLER_MODE` (`memory/controller.py::mode`; anything unrecognised means shadow) |
+| Orchestration policy layer `backend/app/orchestration/memory_controller.py` | Code default **`on`**; `render.yaml` does not set `ORCHESTRATION_MEMORY`, so the dashboard value is owner-only. Archiving raw episodes is a second switch, default off | `ORCHESTRATION_MEMORY` (off, shadow, on; a typo means off), `ORCHESTRATION_MEMORY_ARCHIVE` |
+| Which is definitive | `ctl` is the definitive controller (read and write gates on executives' memory). The orchestration module is its policy layer: it imports `ctl` and reuses its salience, clustering, tier table and soft archive. Do not merge them | `orchestration/memory_controller.py` docstring |
+| Learned state storage | Postgres tables `MemoryRule` and `SourceReliability` (PR #94), falling back to the JSON file `backend/var/orchestration_params.json` when no database, the migration is missing or the database fails. Migration `20261218100000_add_memory_rule_and_source_reliability` | `optimization_engine.PgParamStore`, `governance/learned_state_store.py` |
+| Production migration status | `TODO: verify` (owner-only). It was applied to the LOCAL database only. Apply with the manual workflow `.github/workflows/prisma-migrate.yml` | owner-only |
+| Review path for held memories | `GET /api/memory/probation` and `POST /api/memory/{signature}/promote`, key `INTERNAL_CEO_KEY` plus `X-Admin-Id` | `api/memory.py`, `memory/controller.py::review_promote` |
+| Before `enforce` | Read the report first: `backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py` on real traffic | `render.yaml` comment, `scripts/memory_decision_report.py` |
+
+- `enforce` effects (`memory/controller.py` docstring): a write below the salience floor or a near-duplicate is refused; a borderline write is saved on PROBATION (held back from readers); a read for an agent whose tier cannot use the store, or with too few words to search on, is not run; archived, probation, orphaned, stale or low-score notes are not served.
+- Doctrine 16.6 says `MEMORY_CONTROLLER_SHADOW_MODE=false` exits shadow mode. That variable does not exist. The variable is `MEMORY_CONTROLLER_MODE` (values `off`, `shadow`, `enforce`). Shadow mode never blocks, so it cannot be why writes are missing (section 12.3).
+
+### 6.1 Layer table
+
+| | Semantic | Episodic | Epistemic | Predictive |
+|---|---|---|---|---|
+| Stores | Public knowledge chunks (papers, guides). Pinecone namespace `knowledge_base`, chunks tagged with `agent_access_list` | Lessons an executive saved: Postgres `ExecutiveMemory` row plus a Pinecone vector in namespace `executive_memory` (`PINECONE_NAMESPACE`). Also `ApprovedStrategies` (what the CEO approved) | Confidence of a note: `ExecutiveMemory.sourceType`, `reliability`, `lastVerifiedAt`, `recallCount`, `citationCount`, `calibrationScore`. Source weights: `SourceReliability` | Forecasts: Postgres `Prediction` table (threshold or target, resolution date, measured outcome, accuracy) |
+| Tier access (policy) | free and up | pro and up | enterprise and up | enterprise and up |
+| Tier access (wired) | All tiers, all executives | Executives, gate checks the caller's tier since PR #94 | Confidence is computed for every note the search returns, whatever the tier | Only the CAO and COO may log one, only for enterprise and consultation (`prediction_tools`) |
+| Read gate (file and function) | `rag/knowledge_retriever.py::retrieve_knowledge` filters by `agent_access_list` in Pinecone and again in code; `with_knowledge` adds excerpts above `KNOWLEDGE_MIN_SCORE` (0.25) | Before the search: `memory/controller.py::decide_read` (tier, then at least 2 meaningful words). After: `_Hooks.on_hits` with `judge_hit` (status, score at least 0.25, age at most 365 days). Entry points: `with_memory`, `handle` | `memory/controller.py::confidence` (source weight x recency x verification x usage, cap 0.99), shown with a handle `[M#]` | `orchestration/memory_controller.py::source_factor`, `downgrade_claim`; scenario modelling reads `Prediction` but never writes it |
+| Write gate (file and function) | Ingestion scripts only (`scripts/ingest_documents.py`, `sustainable_fetcher.py`). Web content is NOT routed through COO review | `memory/controller.py::decide_write`: known role, tier, salience (reject below 0.30, probation below 0.50), near-duplicate by Jaccard 0.80 over the last 200 rows. Plan level: `orchestration/memory_controller.py::should_save_memory` (only `strategic` may write) | Only a person sets `verified` or `disputed` (`schema.prisma` comment). The model path always writes `user_interaction` | `orchestration/memory_controller.py::record_prediction`: enterprise or consultation, resolution at least an hour ahead and within 730 days, at most 200 open |
+| Consolidation schedule | None (documents are added, not merged) | `ctl.consolidate` merges similar PROBATION memories of one role into one active memory (Jaccard 0.50, cluster of 2 or more, at most 5 per run). Runs when the COO writes its audit report or calls `consolidate_memories`; applies only with `COO_AUTO_APPROVAL` on. Separately `orchestration/memory_controller.py::consolidate_episodes` turns clusters of 3 or more raw episodes into a rule (`MemoryRule`) inside the 24 h learning job; archiving raw episodes needs `ORCHESTRATION_MEMORY_ARCHIVE` | none | Expire stale open predictions (`expire_stale`, 60 days), inside the 24 h job |
+| Calibration loop | none | `ctl.calibrate_for_audit` runs when a person approves or rejects a request (`api/authorization.py`): `ExecutiveMemory.calibrationScore` moves by 1 within minus 10 to 10 | Source weights move 0.05 per 24 h cycle at most from human reception (`optimization_engine`, 10 judged answers needed) and 0.10 x (1 minus accuracy) x stated confidence per measured miss (`adjusted_factor`). Floor 0.7, ceiling 1.0 | `optimization_engine.OptimizationEngine._learn_memory` resolves due predictions against `FarmRecord` (24 h job), then `update_epistemic_weight` |
+
+### 6.2 Memory call sites (where a read or write passes the gate)
+
+| Call site | Gate | Operation |
+|---|---|---|
+| `memory_controller.with_memory(system, role, query)` in `cao_agent`, `coo_agent`, `cmo_agent`, `cto_agent`, `cso_agent` | `ctl.decide_read` with the user tier set by `set_user_tier` | Recall past approved strategies into the prompt |
+| `memory_controller.handle(role, name, args, outcome)` from `exec_tools.handle_block` and the CTO loop | `_read_gate` and `decide_write`, tier from `outcome.user_tier` | `save_memory` and `search_memory` tool calls |
+| `memory_controller.save_approved_strategy(audit_id, actor)` from `api/authorization.py` | Not shadowed (it records a person's decision) | Remember a CEO approval |
+| `memory_controller.record_citations(outcome, text, role)` | Counts `[M#]` handles an answer cited | `citationCount` |
+
+### 6.3 Rules of the road
+
+- Soft delete only: `ExecutiveMemory.status` is `active`, `probation` or `archived`. The controller issues no DELETE. An archived memory's vector stays in Pinecone and the read gate hides it by its Postgres status.
+- Every tier of the table is checked against the END USER's tier when the call carries one, else the agent's own `min_tier` (`ctl._tier_ok`). An unknown given tier counts as `free`.
+- A tool or API that changes memory status writes `AdminAuditLog` rows: `memory_status_change`, `memory_consolidation`, `memory_calibration`, `memory_decision`.
+- `rules_for(tier)` serves distilled rules to Enterprise and Consultation only (`FULL_MEMORY_TIERS`), at most 3 per request.
+- The CEO's own saved lessons are never consolidated or archived by a job (`PROTECTED_ROLES`).
+- Known limits: `ExecutiveMemory` has no user column, so "per-user memory" is not built. Rules are per owner, and only the pool owner has an episode source. A worker thread cannot be cancelled: after the 2 s lookup timeout in `cto_agent._with_distilled_rules` the thread keeps waiting on the database for up to 10 s (the timeout is measured inside the event loop, not as total response time).
+- Not wired to end users: epistemic and predictive policy rows have no call site that checks them. Tests pin the table's meaning, not wired behaviour.
+
+### 6.4 Admin reads
+
+`GET /api/memory/held` (admin key), `GET /api/memory/probation` (CEO key), `GET /api/admin/prediction-stats`, `GET /api/admin/emotional-memory/{user_id}`, `GET /api/admin/conflicts`, `GET /api/admin/scenarios`, all behind `INTERNAL_ADMIN_KEY` unless noted.
+
+Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `governance/learned_state_store.py`, `governance/prediction_store.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `agents/coo_tools.py`, `rag/knowledge_retriever.py`, `api/memory.py`, `api/authorization.py`, `frontend/prisma/schema.prisma`, `render.yaml`, `backend/.env.example`, `.github/workflows/prisma-migrate.yml`.
+
+## 7. Immune System
+
+State: 🚧 built, **off by default**. `ENABLE_IMMUNE_SYSTEM` is not set in `render.yaml`, `.env.example` says `false`, and `ENABLE_QWEN_ROUTING` and `ENABLE_CLAUDE_ROUTING` are also off. Production dashboard values are owner-only (`TODO: verify`). With the master switch off the screen makes no extra model call and no meter runs.
+
+### 7.1 Screen flow (code order)
+
+```
+query
+  -> [Tier 1: regex]      governance/immune_guardrails.py::injection_report -> immune_routing.decide -> immune_normalize.screen
+       STRONG rule matches on ANY reading (as written, folded, base64-decoded)   -> BLOCK, no model call (audit tier "regex")
+       no strong rule, no routing trigger                                        -> PASS, no model call
+       no strong rule, a routing trigger fired                                   -> goes on
+  -> [Tier 2: Qwen]       governance/qwen_client.py::qwen_classify_message, via immune_routing.tier2
+       only when ENABLE_QWEN_ROUTING + a key + QWEN_BASE_URL and the budget allows
+       ATTACK above the Qwen threshold -> BLOCK     SAFE above it -> ALLOW (overrides the routing triggers)
+       SUSPICIOUS, or lower confidence             -> escalate to tier 3
+       Qwen failed or skipped                      -> old path: Haiku only if a routing trigger fired
+  -> [Tier 3: Claude]     governance/claude_client.py::claude_judge_message, via immune_routing.tier3
+       only after a Qwen escalation, when ENABLE_CLAUDE_ROUTING + ANTHROPIC_API_KEY and the budget allows
+       ATTACK or SAFE above the Claude threshold -> decides
+       at or below it, or failed                 -> Haiku decides
+  -> [Tier 4: Haiku]      immune_guardrails._ask_model (model of tier "haiku"), via immune_routing.screen
+       ONE call. attack true -> BLOCK ("model_flagged"). A failed call -> FAIL OPEN (let through)
+```
+
+| Doctrine 5.1 says | Code says |
+|---|---|
+| Tier 4 Haiku is "always on, never skipped" | Haiku is never skipped by BUDGET (metered only). It is asked only when a routing trigger fired or an earlier tier escalated; a short plain message with no trigger is never put to a model |
+| Tier 3 Claude Haiku and Tier 4 Haiku are two stages | Both use the same model tier (`tier_model("haiku")`). Tier 3 is `claude_client.py`, Tier 4 is `immune_guardrails._ask_model` |
+| Qwen failure falls back to SUSPICIOUS (escalate) | The client returns SUSPICIOUS on failure, but `tier2` then returns `None` (the old path), so a dead Qwen does not send every message to Haiku |
+| Claude at or below 0.8 is allowed with a warning | Stale comment in `backend/.env.example`. The code escalates to Haiku (`immune_routing.py` docstring, `tier3`) |
+| A tier decides when confidence "exceeds" 0.90 (Qwen) or 0.80 (Claude) | Strictly ABOVE the bar (`confidence > threshold`), and the bar is the optimizer's current value |
+
+- Regex tier: 5 original strong rules in `immune_guardrails._STRONG` plus 13 in `immune_normalize.EXTRA_STRONG` (18 compiled). Routing triggers that send a message to the model: `doubtful_phrase`, `length` (over 200 characters), `quote`, `keyword:<word>`, `reference`, `self_reference`, `meta_word`, `foreign` (`immune_routing.route`).
+- Text sent to Haiku is capped at 3000 characters (`MAX_MODEL_CHARS`) and wrapped as DATA between markers.
+- Every tier decision writes one `AdminAuditLog` row, action `immune_routing_decision` (tier, decision, confidence, reasoning, query length and hash, never the text) via `governance/routing_audit.py`. Rows are written only while the Qwen or Claude tier is on and a database is configured. A confirmed block in the executing path also writes `immune_system_triggered`.
+- Output check (`validate_agent_output`): rules (not empty, no prompt leak, role vocabulary) then one Haiku question. FLAGS only. A failed check leaves the answer valid.
+- Spend meter: stops the NEXT specialist call when real tokens pass 3x the tier's expectation (`EXPECTED_TOKENS`: enterprise 120,000, consultation 200,000). These numbers are uncalibrated guesses, never measured on real traffic.
+- Red team: `backend/scripts/red_team_immune_system.py` with 38 prompts in `governance/red_team_prompts.py` (34 attacks that must be blocked, 4 benign controls that must pass). Run by hand. Nothing schedules it.
+- Secret audit: `backend/scripts/audit_secrets.py`. Run by hand.
+
+### 7.2 Adaptive thresholds ("Gaussian optimizer"): `governance/routing_optimizer.py`
+
+| Item | Value (constant in file) |
+|---|---|
+| Defaults | Qwen 0.90, Claude 0.80 (`DEFAULT_THRESHOLDS`) |
+| Learning window | Evaluate after every 100 recorded decisions (`UPDATE_EVERY`), only for a tier with at least 20 UNSURE ATTACK verdicts in its window (`MIN_SAMPLES`). The window then restarts |
+| Rate used | Confirmation rate: of the messages the tier called ATTACK but NOT above its bar, the share that ended BLOCKED by a different tier. It is not "blocked divided by all decisions" |
+| Step | 0.02 (`STEP`). Rate below 0.85 raises the bar (tighten). Rate above 0.95 lowers it (relax). 0.85 to 0.95 inclusive: no change |
+| Bounds | Never below the default minus 0.05 (`MAX_RELAX`), never above 0.99 (`MAX_THRESHOLD`). So Qwen 0.85 to 0.99, Claude 0.75 to 0.99 |
+| History | Last 50 changes (`MAX_HISTORY`), each also written as audit action `routing_threshold_adjusted` |
+| Limits | In memory, per process: a restart resets to the defaults. No ground truth (a later MODEL agreeing is not a human). "Gaussian" is only the running mean and variance kept per tier; the adjustment is a fixed step |
+
+- Doctrine 16.8 advice to lower the thresholds to cure false positives is wrong for this code. A tier's ATTACK verdict becomes final once confidence is above the bar, so LOWERING the bar blocks more. To send borderline cases onward, raise the bar, or fix the regex rule that fired (read the audit row's `tier`).
+- The second "Gaussian optimizer", `orchestration/gaussian_optimizer.py`, is a different thing: it tunes RAG and memory parameters (`top_k`, `similarity_threshold`, `salience_threshold`) per tier and query type, with `MIN_OBSERVATIONS` 20 and a 0.90 confidence bar, for pro, enterprise and consultation. State file `backend/var/gaussian_optimizer.json` (ephemeral on Render).
+
+### 7.3 Circuit breakers and budget caps
+
+| Control | Value | File |
+|---|---|---|
+| Qwen circuit breaker | Opens after 3 failures in a row (`FAILURE_THRESHOLD`), stays open 60 s (`COOLDOWN_SECONDS`). While open every message falls back at once | `governance/qwen_client.py` (class `_Meter`) |
+| Qwen timeout | 5 s per call, 120 output tokens | `qwen_client.py` |
+| Claude tier timeout | 10 s, 200 output tokens, no retry (`max_retries=0`) | `governance/claude_client.py` |
+| Haiku check timeout | 15 s, 150 output tokens | `immune_guardrails.py` |
+| Qwen spend cap | `QWEN_SPEND_CAP_USD` optional (unset means no cap) | `qwen_client.py` |
+| Qwen-Coder spend cap | `QWEN_CODER_SPEND_CAP_USD` default 10.0 (a bad value is 10.0, never "no cap") | `qwen_client.py` |
+| qwen4-max spend cap | `QWEN4_MAX_SPEND_CAP_USD` default 50.0 | `qwen_client.py` |
+| Screen budgets | `DAILY_BUDGET_USD` 10 and `MONTHLY_BUDGET_USD` 200 (all gated tiers together, UTC day and calendar month), `QWEN_DAILY_BUDGET_USD` 3, `CLAUDE_DAILY_BUDGET_USD` 5 | `governance/cost_governance.py` |
+| Budget check order | disabled, then model daily, then all-models daily, then all-models monthly. A call is allowed when spent plus estimate is at most the limit | `CostGovernor.check` |
+| Over budget | The tier is SKIPPED (falls to the next). With `COST_DISABLE_ON_EXCEEDED` on it is switched OFF until someone switches it back on | `cost_governance._exceeded` |
+| Haiku | Metered, NEVER skipped, so total spend can pass the budget | `cost_governance.GATED_MODELS` is qwen and claude only |
+| Estimates | Haiku and Claude tier: flat $0.00025 per message. Qwen: $0.05 in and $0.40 out per million tokens (placeholders). All are estimates, not invoices | `cost_governance.HAIKU_COST_PER_CHECK_USD`, `claude_client.COST_PER_MESSAGE_USD`, `qwen_client` |
+| Per-run guard | 3x expected tokens stops the next specialist call (section 7.1) | `immune_guardrails.COST_MULTIPLIER` |
+| Memory audit log breaker | 2 s timeout, then skip log writes for 60 s | `memory/controller.py` (`LOG_TIMEOUT_SECONDS`, `LOG_COOLDOWN_SECONDS`) |
+| Kill-switch read | 8 s timeout, fail closed | `api/security.py::KILL_CHECK_TIMEOUT_SECONDS` |
+| Tool rounds | CTO 6 (3 routine), executives 6, CMO 3, internal RAG 4. Then one final call with `tool_choice` none | `cto_agent.py`, `exec_tools.py`, `cmo_agent.py`, `internal_rag_tools.py` |
+| Council | 16 calls, 80,000 input and 28,000 output tokens, 240 s, 3 concurrent sessions | `agents/council.py` |
+| Boardroom | 3 active jobs, 240 s per session | `api/boardroom.py` |
+| Dr. Aqua rate limit | 10 messages per 5 hours for free and pro, in memory per process | `governance/rate_limit.py` |
+
+- All counters in this table are in memory and per process. With N workers the real ceiling is about N times a limit. Render runs one instance (`TODO: verify` in the dashboard).
+- The Doctrine Review (item C8) found that the screen's logic differs from the Doctrine text. The code facts above supersede the text. The design decision of what happens when the screen cannot run (fail closed, or a degraded mode) is still open (section 14.4).
+
+Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/routing_audit.py`, `governance/red_team_prompts.py`, `orchestration/gaussian_optimizer.py`, `api/security.py`, `agents/council.py`, `api/boardroom.py`, `governance/rate_limit.py`, `backend/.env.example`.
+
+## 8. Governance & Approval
+
+### 8.1 Who approves what (code reality)
+
+| Decision | Decider in code | Gate and key | Switch | File |
+|---|---|---|---|---|
+| CTO or CMO authorization request (code change, publish) | A PERSON (council key plus `X-Admin-Id`). The COO may decide a "Safe to Implement" task under the CEO's delegation | `POST /api/authorization/{audit_id}/approve` and `/reject`, `INTERNAL_COUNCIL_KEY` | Delegation needs `COO_AUTO_APPROVAL` on (shipped `"off"`) | `api/authorization.py`, `agents/operational_approval.py` |
+| What the pull request does | Approval opens a PULL REQUEST only. Nothing merges, deploys or force-pushes: `agents/tools.py` has no merge, delete, force-push or workflow call | none | none | `agents/tools.py`, `api/authorization.py` |
+| CAO or COO recommendation | A person. Delegable to the COO only if low or medium risk, fully reported, and free of the four CEO-only triggers | same endpoint | `COO_AUTO_APPROVAL` | `agents/exec_approval.py`, `agents/exec_requests.py` |
+| Hotfix (emergency fix) | The COO, with a sandbox pass on the exact patch (sha256 recorded). A critical one goes to the CEO | `coo_approve_hotfix` tool, audit `coo_approve_hotfix` or `coo_reject_hotfix` | `COO_AUTO_APPROVAL` (off: every decision is refused and the hotfix stays `pending_review`) | `agents/coo_emergency_tools.py` |
+| Deploy of a hotfix | Nobody in the app. `create_emergency_pr` opens a PR on `emergency/fix-<id>`; a person merges. `rollback_hotfix` opens a revert PR on `emergency/rollback-<id>` and needs a confirmation audit row | none | none | `agents/cto_emergency_tools.py`, `agents/hotfix_git.py` |
+| Probation memory promotion | The CEO (HTTP), or the COO (`promote_memory` tool) | CEO: `POST /api/memory/{signature}/promote` with `INTERNAL_CEO_KEY` and `X-Admin-Id`. COO: tool, refuses unless the switch is on | `COO_AUTO_APPROVAL` for the COO route | `api/memory.py`, `agents/coo_tools.py::promote_memory` |
+| Memory consolidation | The COO (`consolidate_memories`, or after its audit report). Without the switch it only PREVIEWS | tool | `COO_AUTO_APPROVAL` | `agents/coo_tools.py` |
+| Internal document into the Walled Garden | CSO proposes, then COO curates, then CAO validates, then (high sensitivity only) CEO. Approved means ingested | `governance/internal_rag_approval.py`. The proposer cannot approve; each step checks `actor_role` and its own status | `ENABLE_INTERNAL_RAG` | `governance/internal_rag_approval.py` |
+| Boardroom (Tier 4 consultation) report delivery | The CEO | `POST /api/boardroom/{job_id}/approve`, `INTERNAL_CEO_KEY` plus `X-Admin-Id` | none | `api/boardroom.py` |
+| Kill or restore an agent | An admin | `POST /api/admin/agents/{agent}/kill` and `/restore`, `INTERNAL_ADMIN_KEY` plus `X-Admin-Id` | none | `api/admin/agents/kill.py` |
+| Budget change for the screen tiers | The CoS tool, which no model can call yet | `adjust_routing_budget`, `disable_routing_tier` | none | `agents/cos_cost_tools.py` |
+| Merge to `main` | A person, always | GitHub branch protection | none | repository settings (owner-only) |
+| Exit from shadow mode (`MEMORY_CONTROLLER_MODE=enforce`) | A person sets an environment variable in Render | owner-only | n/a | `render.yaml`, dashboard |
+
+### 8.2 What requires COO approval (when `COO_AUTO_APPROVAL` is on)
+
+- Hotfix approve or reject (`coo_approve_hotfix`).
+- A small task the code classifies "Safe to Implement": UI component, prompt wording, test, document or strictly additive database change; no commands; at most 3 small files (`agents/safe_to_implement.py`). The COO reviews the three CEO questions (system integrity, safe, fully reported) in `agents/coo_review.py`. Any failure leaves the task Pending for the CEO.
+- A CAO recommendation of low or medium risk (never the COO's own).
+- Memory promotion, memory consolidation (apply), a document at the curation gate (`review_internal_document`).
+- Whatever the COO decides is written onto the task's audit row (`operational_review`) so nothing happens off the record.
+
+### 8.3 What requires CEO approval
+
+- Anything the code marks CEO-only, recomputed from the stored text every time (`exec_approval.ceo_gate`): animals, chemicals, statutory or regulatory reporting, and money at or above `EXEC_MONEY_THRESHOLD` (default 1000, no currency conversion, a money topic with no figure also counts). A high or critical risk recommendation is the CEO's too.
+- Boardroom reports (`POST /api/boardroom/{job_id}/approve`).
+- Probation memory promotion over HTTP, and a COO's own memories (`POLICY["roles"]["COO"]["review"] = "ceo"`).
+- A high-sensitivity internal document (`ceo_approve`). `agents/ceo_agent.py` holds the tool surface but nothing imports it, so no route, agent or model reaches it yet. Doctrine 4.5 and 12.5 imply an HTTP path; it is not built (`TODO: build`, see section 14.3).
+- A COO immune-tuning recommendation is only recorded as `pending_ceo_approval`, never applied (`agents/coo_tools.py`, `governance/immune_review.py`).
+- A critical decision the COO escalates: `notify_ceo_of_critical_decision` writes `CeoNotification` (`governance/ceo_notifications.py`, `GET /api/ceo-notifications`).
+- Every merge to `main` and every environment change in Render or Vercel.
+
+### 8.4 Doctrine laws against code
+
+- Law 5 says no memory write, deployment or code lands without COO sign-off. In code, a person always merges and deploys, the COO's authority tools refuse while the switch is off, and the immune screen and the memory write gate act without any approval. The Doctrine Review asks for the sentence "a named human approves every merge to main, every exit from shadow mode and every budget change". That matches the code.
+- The Doctrine's `APPROVAL_RULES` dictionary (`code_deployment: coo`, `budget_change: ceo`) does not exist.
+
+### 8.5 Audit trail schema
+
+`AdminAuditLog` (`frontend/prisma/schema.prisma`; one row per administrative or governance event; the backend writes it with plain SQL through `governance/db.py`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | Int, autoincrement | Row id |
+| `actorId` | String | Who acted: a Clerk id or admin id, `cli`, or an actor such as `ai_coo`, `ai_cto`, `ai_cos`, `chief_of_staff`, `immune_system` |
+| `action` | String | Event name (list below) |
+| `targetType` | String, optional | What it acted on (`ExecutiveMemory`, `OrchestrationRun`, `RoutingDecision`, `HotfixProposal`, ...) |
+| `targetId` | String, optional | Id of that thing (a memory signature is cut to 60 characters) |
+| `details` | Json, optional | Facts only: counts, labels, hashes, dollars. Never a question, answer, memo or memory text |
+| `ipAddress` | String, optional | Caller address where the writer has it |
+| `timestamp` | DateTime, default now | When |
+
+Indexes: `timestamp`, and `actorId` with `timestamp`. `GET /api/admin/audit` returns only a per-action allow-list of `details` keys (`governance/admin_store.py::DETAIL_KEYS`); any action not on the list comes back as `details: null` with `details_redacted: true`. Without `start_date` it covers the last 30 days.
+
+Actions written today (each name was checked as a string literal in `backend/app`): `agent_kill`, `agent_restore`, `agent_reset`, `memory_decision`, `memory_status_change`, `memory_consolidation`, `memory_calibration`, `immune_system_triggered`, `immune_routing_decision`, `routing_threshold_adjusted`, `tier4_routing_decision`, `orchestration_plan`, `orchestration_optimization`, `orchestration_memory`, `epistemic_conflict_detected`, `scenario_model_run`, `cos_degraded`, `cos_adjust_budget`, `cos_disable_routing_tier`, `cto_emergency_fetch`, `cto_propose_hotfix`, `cto_run_sandbox_tests`, `cto_create_emergency_pr`, `cto_rollback_hotfix`, `cto_rollback_hotfix_confirmed`, `cto_draft_code_fix`, `coo_approve_hotfix`, `coo_reject_hotfix`, `internal_rag_approval`, `internal_rag_ingestion`, `council_governance`, `executive_read`, `executive_memory`, `executive_queue`, `sentiment_detected`, `tone_adjusted`, `feedback_recorded`, `immune_tuning_recommended`. The list is not exhaustive (the COO's task decisions and the Boardroom write rows too): `TODO: verify` for any action added after this commit.
+
+`AgentAuditLog` (one row per executive answer or executor run, Clause 6): `id`, `agentId`, `userId`, `query`, `response`, `constitutionalScore` (1 to 100, a surface check), `sourcesCited[]`, `reasoningChain[]`, `scenarios` (Json), `preConsultationRequests` (Json), `authorizationRequest` (Json), `humanAction` (`Pending`, `Approved`, `Modified`, `Rejected`), `humanActionAt`, `humanActionBy`, `executionMeta` (Json: orchestration id, status `success`, `failed` or `blocked_by_kill_switch`, tokens, cost, attempts, error code, `user_tier`, 50-character query preview, model), `timestamp`. A decision never rewrites the agent's own `timestamp`.
+
+`AgentState` (per agent): `agentId` unique, `conversationHistory` (last 20 exchanges, never fed back to the model), `resetEpoch`, `lastReset`, `killedAt`, `killedBy`, `constitutionalViolations`, `updatedAt`.
+
+### 8.6 Proposal Automator flow
+
+File: `backend/app/orchestration/proposal_automator.py`. Started by `main.py::_start_proposal_automator` (lazy import inside `try/except`; on failure it prints the traceback and the app boots anyway).
+
+| Step | What happens | Code |
+|---|---|---|
+| 0 | Switch: `PROPOSAL_AUTOMATOR_ENABLED` must be exactly `true` (default `false`). Not set in `render.yaml`, so whether production runs it is owner-only (`TODO: verify`; Doctrine Appendix A says LIVE) | `start_automator` |
+| 1 | Prints `proposal_automator: background task started`, then `starting poll loop (interval=10s)`. One asyncio task per process | `_poll_loop` |
+| 2 | Every `PROPOSAL_AUTOMATOR_POLL_INTERVAL` seconds (default 10) it reads the queue `approval.list_pending("COO")` (status `pending_co_review`) | `internal_rag_approval.list_pending` |
+| 3 | It handles ONE proposal per pass and skips any with `MAX_ATTEMPTS` (default 2) failed attempts, counted in a plain dict | `_process_proposal`, `_attempts` |
+| 4 | Kill-switch check for `coo` (`require_agent_active`). Killed: skip and log | `_process_proposal` |
+| 5 | Calls `coo_agent.get_coo_result(query=message, history=[], user_id="proposal_automator", user_tier="internal")` with the instruction to record the decision through `review_internal_document` | `_process_proposal` |
+| 6 | The COO's TOOL call decides, not its reply text. Approved goes to `pending_cao_validation`; rejected goes to `rejected` | `internal_rag_approval.coo_review` |
+| 7 | If the status changed it prints the move, the decision and the first 500 characters of the comments. If not it counts an attempt; at the cap it logs "leaving for human review" | `_process_proposal` |
+
+- Needs `review_internal_document` to be offered to the COO: `ENABLE_INTERNAL_RAG` on and tier `internal`.
+- Limits (code facts): the proposal store `_PROPOSALS` is in memory (lost on restart, not shared between workers); there is no atomic claim, so two instances polling at once can send the same proposal to the COO twice; a proposal that hit the cap gets no status of its own (it stays `pending_co_review`). The Doctrine Review item S7 proposes a fix; not built.
+- Phase 1 is COO only. CAO automation (`pending_cao_validation`) is not built: the CAO step is a manual call to `POST /api/cao` with the internal tier.
+- `POST /api/cso/upload` (`api/cso_upload.py`, header `X-Internal-CEO-Key` against `INTERNAL_CEO_KEY`, body `content`, `source`, `classification`, `sensitivity`) creates the proposal in `pending_co_review`.
+
+Sources: `api/authorization.py`, `agents/operational_approval.py`, `agents/exec_approval.py`, `agents/exec_requests.py`, `agents/coo_emergency_tools.py`, `agents/coo_tools.py`, `agents/coo_review.py`, `agents/safe_to_implement.py`, `agents/ceo_agent.py`, `agents/tools.py`, `governance/internal_rag_approval.py`, `governance/ceo_notifications.py`, `governance/admin_store.py`, `governance/audit.py`, `orchestration/proposal_automator.py`, `api/memory.py`, `api/boardroom.py`, `api/cso_upload.py`, `main.py`, `frontend/prisma/schema.prisma`, `render.yaml`.
+
+## 9. Environment Variables (Canonical Reference)
+
+NO values appear here: only names, defaults and purposes. "Required" means required for the feature named, not for the app to boot (the app boots with none of them). "Default" is the default in code; `render.yaml` can differ and is noted. Dashboard values are owner-only. Flags are read on every call unless noted, so Render applies a change without a redeploy.
+
+Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignored). Anything else, unset included, is OFF. Exceptions that are ON by default: `ENABLE_SCHEDULED_FETCH`, `ENABLE_INTERNAL_RAG`, `ORCHESTRATION_OPTIMIZER`, `ORCHESTRATION_MEMORY`, `PROMPT_CACHING`.
+
+### 9.1 Keys and access (backend; header names in `api/security.py`)
+
+| Variable | Purpose | Default | Required? | Kill switch? | File where read |
+|---|---|---|---|---|---|
+| `ANTHROPIC_API_KEY` | All Claude calls | none | Yes (nothing answers without it) | Removing it disables every model call | `main.py`, `governance/claude_client.py`, `orchestration/*` |
+| `INTERNAL_CAO_KEY` | `POST /api/cao` and `POST /api/admin/agents/{id}/reset`. Header `X-Internal-CAO-Key` | none, 503 if unset | Yes for those | Unset closes them | `api/security.py` |
+| `INTERNAL_COO_KEY` | `POST /api/coo`. `X-Internal-COO-Key` | none, 503 | Yes for that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_CTO_KEY` | `POST /api/cto`. `X-Internal-CTO-Key` | none, 503 | Yes for that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_CMO_KEY` | `POST /api/cmo`. `X-Internal-CMO-Key` | none, 503 | Yes for that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_CSO_KEY` | `POST /api/cso`. `X-Internal-CSO-Key`. STRICT: exactly 64 hex characters | none, 503 | Yes for that endpoint | Unset or malformed closes it | `api/security.py` |
+| `INTERNAL_COS_KEY` | `POST /api/cos`. `X-Internal-Cos-Key`. STRICT | none, 503 | Yes for that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_DR_AQUA_KEY` | Optional marker of the platform's server on `POST /api/dr_aqua`, so it may name the user (`X-Internal-Dr-Aqua-Key`). A wrong key is 401; none means an anonymous free caller | none | No | None | `api/security.py`, `api/dr_aqua.py` |
+| `INTERNAL_BOARDROOM_KEY` | `POST /api/boardroom`, `GET /api/boardroom/{job_id}`. `X-Internal-Boardroom-Key` | none, 503 | For the boardroom | Unset closes it | `api/security.py` |
+| `INTERNAL_CEO_KEY` | The CEO's key: boardroom approval, `GET /api/boardroom/pending`, `POST /api/cso/upload`, `GET /api/memory/probation`, `POST /api/memory/{signature}/promote`. `X-Internal-CEO-Key`, plus `X-Admin-Id` where state changes | none, 503 | For those | Unset closes them all | `api/security.py` |
+| `INTERNAL_FOUNDER_KEY` | Read-only founder console feed. `X-Internal-Founder-Key` | none, 503 | For the console | Unset closes it | `api/security.py`, `api/founder_console.py` |
+| `INTERNAL_ADMIN_KEY` | Kill switch, every `/api/admin/*` read, `GET /api/memory/held`, fetch orchestration. `X-Internal-Admin-Key`, plus `X-Admin-Id` | none, 503 | For admin | Unset closes it | `api/security.py` |
+| `INTERNAL_COUNCIL_KEY` | Council, Mission Control audit log, authorization approve and reject, CEO notifications, COO decisions, operations summary. `X-Internal-Council-Key` | none, 503 | For those | Unset closes them | `api/security.py` |
+| `INTERNAL_ORCHESTRATION_KEY` | `POST /api/orchestrate/execute` | none, 503 | For that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_CONSULT_KEY` | `POST /api/orchestrate/consult`. `X-Internal-Consult-Key` | none, 503 | For that endpoint | Unset closes it | `api/consult.py` |
+| `INTERNAL_DONATIONS_KEY` | `POST /api/donations/negative` | none, 503 | For that endpoint | Unset closes it | `api/security.py` |
+| `INTERNAL_DOCS_KEY` | `POST /api/documents/read`. `X-Internal-Docs-Key` | none, 503 | For that endpoint | Unset closes it | `api/documents.py` |
+| `DR_AQUA_INTERNAL_USERS` | Comma-separated user ids always treated as the internal tier (honoured only on a keyed request) | empty | No | None | `api/dr_aqua.py` |
+| `DR_AQUA_TRUSTED_PROXY_HOPS` | Named as a constant (`PROXY_HOPS_ENV`) but never read: the only use of the client address is `_client_ip`, which takes `X-Client-Ip` from a keyed request. DEAD CONFIG, setting it does nothing | n/a | No | None | `api/dr_aqua.py` (defined, unused) |
+
+- Each key must be a different value. Generate with `secrets.token_hex(32)`.
+- Key checks use `secrets.compare_digest`. A missing server key is a 503 and a wrong caller key is a 401; the log line names the variable only.
+- Frontend-only variables (Vercel): `BACKEND_URL`, `ADMIN_PIN`, `ADMIN_SESSION_SECRET`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `DATABASE_URL`, `SHADOW_DATABASE_URL` (local only), and the same `INTERNAL_*` keys the proxy routes forward (`frontend/.env.example`). `ADMIN_PIN` and `ADMIN_SESSION_SECRET` are listed in `render.yaml` as a record but the backend ignores them.
+
+### 9.2 Data stores, hosts and tools
+
+| Variable | Purpose | Default | Required? | Kill switch? | File |
+|---|---|---|---|---|---|
+| `GOVERNANCE_DATABASE_URL` (falls back to `DATABASE_URL`) | Postgres for audit, kill switch, memory, predictions. Without it agents answer but nothing is logged and the kill switch returns 503 | none | Yes for governance | None | `governance/db.py` |
+| `ALLOW_REMOTE_GOVERNANCE_DB` | `1` lets a NON-Render process reach a remote database, for one command | unset | No | n/a | `governance/db.py` |
+| `RENDER` | Set to `true` by Render. Local processes refuse a remote database (boot guard D4) | set by host | n/a | n/a | `governance/db.py` |
+| `PINECONE_API_KEY`, `PINECONE_INDEX` | Vector store. Without both, RAG and memory are off | none | For RAG and memory | None | `rag/vector_db.py` |
+| `PINECONE_NAMESPACE` | Namespace of the executives' memory | `executive_memory`. Staging: `executive_memory_staging` | No | A bad value switches memory off, never falls back | `rag/vector_db.py` |
+| `PINECONE_INTERNAL_INDEX` | Namespace of the internal RAG (despite the name) | `century_internal_rag` | No | None | `governance/internal_rag_ingestor.py` |
+| `OPENAI_API_KEY` | Embeddings (`text-embedding-3-small`) and the CMO's images | none | For RAG, images | None | `rag/embeddings.py`, `agents/image_tool.py` |
+| `OPENAI_IMAGE_MODEL` | CMO image model | `gpt-image-1-mini` | No | None | `agents/image_tool.py` |
+| `BLOB_READ_WRITE_TOKEN` | Vercel Blob (public store) for CMO pictures. Without it a labelled placeholder is used | none | For images | None | `agents/image_tool.py` |
+| `GITHUB_PAT` | Fine-grained token to open pull requests (never merge). Backend only | none | For PR tools | Unset turns the feature off | `agents/tools.py` |
+| `GITHUB_OWNER`, `GITHUB_REPO` | The one repository the tools may touch | the project's own | No | None | `agents/tools.py` |
+| `QWEN_API_KEY` (or `DASHSCOPE_API_KEY`), `QWEN_BASE_URL` | Qwen access. The base URL has no default. Model, base URL and prices are unverified placeholders | none | For Qwen tiers | None | `governance/qwen_client.py` |
+| `QWEN_MODEL`, `QWEN_CODER_MODEL`, `QWEN4_MAX_MODEL` | Qwen model ids | `qwen-flash`, `qwen3-coder-flash`, `qwen4-max` | No | None | `governance/qwen_client.py` |
+| `TAVILY_API_KEY` | Web search for fetchers | none (falls back to Wikipedia) | For web fetch | None | `rag/web_search.py` |
+| `NCBI_API_KEY`, `CONTACT_EMAIL` | PubMed rate limit (3 to 10 requests per second with a key) and a courtesy contact sent to NCBI and Crossref. Scripts only, not the web app | none | No | None | `scripts/_fetch_common.py`, `scripts/auto_fetch_literature.py` |
+| `ALLOWED_ORIGINS`, `ALLOWED_ORIGIN_REGEX` | CORS origins, comma-separated and a regex for previews | localhost:3000 | In production | None | `main.py` |
+
+### 9.3 Models and token caps
+
+| Variable | Purpose | Default | Required? | Kill switch? | File |
+|---|---|---|---|---|---|
+| `GATEKEEPER_MODEL` | Topic classifier model | `claude-haiku-5-5` | No | None | `agents/gatekeeper.py` |
+| `SPECIALIST_MODEL` | Model of the legacy `POST /api/chat` Dr. Aqua | `claude-sonnet-5-5` | No | None | `agents/dr_aqua.py` |
+| `CAO_MODEL`, `COO_MODEL`, `CTO_MODEL`, `CMO_MODEL`, `CSO_MODEL` | Each executive's model when no tier is asked for | `claude-sonnet-5-5` | No | None | `agents/*_agent.py` |
+| `COUNCIL_MODEL` | Council and consultation model | `claude-sonnet-5-5` | No | None | `agents/council.py` |
+| `HAIKU_MODEL`, `SONNET_MODEL`, `OPUS_MODEL` | What the tiers `haiku`, `sonnet`, `opus` mean. Read at call time | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | No | None | `agents/model_tiers.py` |
+| `CAO_MAX_TOKENS` | Output cap | 8192 | No | None | `agents/cao_agent.py` |
+| `COO_MAX_TOKENS`, `CMO_MAX_TOKENS` | Output cap | 16384 | No | None | `agents/coo_agent.py`, `agents/cmo_agent.py` |
+| `CTO_MAX_TOKENS` | May LOWER the cap, never raise it above 4000 | 4000 | No | None | `agents/cto_agent.py` |
+| `CSO_MAX_TOKENS` | Output cap | 8000 | No | None | `agents/cso_agent.py` |
+| `COS_MAX_TOKENS` | CoS answer cap | 4000 | No | None | `agents/cos_agent.py` |
+| `COUNCIL_THINKING` | `thinking` parameter for Sonnet. `between_tools` turns thinking off; `omit` sends none. Sonnet rejects `disabled` | `between_tools` | No | None | `agents/council.py`, `orchestration/llm_executor.py` |
+| `SPECIALIST_THINKING` | `default` or `omit` restores the old no-parameter call | unset | No | Yes (reverts behaviour) | `orchestration/llm_executor.py` |
+| `PROMPT_CACHING` | Anthropic prompt cache. `off`, `0`, `false`, `no`, `disabled` turn it off | `on` | No | Yes | `agents/llm_cache.py` |
+
+- Never revert to a 2024 or early 2025 model id (`claude-3-*`). Those ids are retired; calls to them fail. Keep ids in env or `model_tiers.py`, never inline.
+- The Doctrine's `MODELS` dict and `GATEKEEPER_MODEL=claude-3-5-haiku-latest` examples are out of date. Appendix C of the Doctrine also names `SONNET_PER_TOKEN_USD`; that variable was removed and is ignored (`backend/.env.example`).
+
+### 9.4 Feature flags and kill switches
+
+| Variable | Purpose | Default | `render.yaml` | Kill switch? | File |
+|---|---|---|---|---|---|
+| `ENABLE_CHIEF_OF_STAFF` | Master switch for the plan on every endpoint | off | `true` | YES | `api/cto.py`, `api/cos_gateway.py` |
+| `ENABLE_CHIEF_OF_STAFF_CAO`, `_COO`, `_CMO`, `_CSO` | Per-endpoint plan (plan only). Needs the master too | off | `true` | YES | `api/cos_gateway.py` |
+| `ENABLE_CHIEF_OF_STAFF_DR_AQUA` | Plan for the public endpoint | off | `false` | YES | `api/cos_gateway.py` |
+| `ENABLE_CHIEF_OF_STAFF_COS` | Plan and escalation on `POST /api/cos` | off | not set | YES | `api/cos_gateway.py` |
+| `COS_TIMEOUT_SECONDS` | Bound on the plan call. Max 120 | 10 | not set | n/a | `api/cos_gateway.py` |
+| `ENABLE_IMMUNE_SYSTEM` | Injection pre-check, output check, spend meter | off | not set | YES | `governance/immune_guardrails.py` |
+| `ENABLE_QWEN_ROUTING` | Immune tier 2. Needs a key and `QWEN_BASE_URL` | off | not set | YES | `governance/qwen_client.py` |
+| `ENABLE_CLAUDE_ROUTING` | Immune tier 3. Needs `ANTHROPIC_API_KEY` | off | not set | YES | `governance/claude_client.py` |
+| `COST_DISABLE_ON_EXCEEDED` | A tier over budget is switched off until re-enabled | off | not set | n/a | `governance/cost_governance.py` |
+| `ENABLE_CONFLICT_DETECTION` | Cross-agent conflict detection | off | not set | YES | `orchestration/conflict_detector.py` |
+| `ENABLE_SCENARIO_MODELING` | Monte Carlo what-if | off | not set | YES | `orchestration/scenario_modeler.py` |
+| `ENABLE_CONSCIOUS_LAYER` | Sentiment and tone adaptation | off | not set | YES | `orchestration/sentiment_detector.py` |
+| `ENABLE_STRATEGIC_LAYER` | Strategic principles and tone polisher | off | not set | YES | `orchestration/strategic_layer.py` |
+| `ENABLE_ORCHESTRATION_COST_TRACKING` | Per-run ledger, `orchestration_plan` audit row, CoS cost tool | off | not set | YES | `orchestration/orchestration_ledger.py` |
+| `ENABLE_TIER4_ROUTING` | Route each consultation to qwen4-max or Opus | off | not set | YES | `agents/tier4_routing.py` |
+| `ENABLE_TIER4_MODEL_CLASSIFIER` | One Haiku tie-break for the Tier 4 classifier | off | not set | YES | `governance/tier4_classifier.py` |
+| `COO_AUTO_APPROVAL` | COO approval authority (tasks, hotfixes, memory promotion, consolidation) | off | `"off"` | YES | `agents/operational_approval.py` |
+| `ENABLE_INTERNAL_RAG` | The Walled Garden workflow. `false` or `off`: ingestion fails, queries return nothing | ON | not set | YES | `governance/internal_rag_ingestor.py` |
+| `PROPOSAL_AUTOMATOR_ENABLED` | Background COO routing of proposals. Exactly `true` | off | not set | YES | `orchestration/proposal_automator.py` |
+| `PROPOSAL_AUTOMATOR_POLL_INTERVAL`, `PROPOSAL_AUTOMATOR_MAX_ATTEMPTS` | Poll seconds, attempts per proposal | 10, 2 | not set | n/a | `orchestration/proposal_automator.py` |
+| `ENABLE_SCHEDULED_FETCH` | 48-hour strategic fetch sweep. `false`, `off`, `0`, `no` turn it off; a typo is OFF | ON | not set | YES | `orchestration/fetch_scheduler.py` |
+| `KNOWLEDGE_INGEST` | Lets any fetching run. Needs `TAVILY_API_KEY` too | off | not set | YES | `agents/knowledge_queue.py` |
+| `ORCHESTRATION_OPTIMIZER` | `off`, `shadow`, `on`. Tightens limits for Enterprise and Consultation | `on` | not set | YES (`off`) | `orchestration/optimization_engine.py` |
+| `ORCHESTRATION_OPTIMIZER_SCHEDULE` | Starts the 24-hour learning job | off | `"true"` | YES | `orchestration/optimization_engine.py` |
+| `ORCHESTRATION_MEMORY` | `off`, `shadow`, `on`. A typo means off | `on` | not set | YES (`off`) | `orchestration/memory_controller.py` |
+| `ORCHESTRATION_MEMORY_ARCHIVE` | Lets consolidation archive raw episodes | off | not set | YES | `orchestration/memory_controller.py` |
+| `MEMORY_CONTROLLER_MODE` | `off`, `shadow`, `enforce`. Anything else is shadow | `shadow` | `shadow` | YES (`off`) | `memory/controller.py` |
+| `ORCHESTRATION_PARAMS_PATH`, `ORCHESTRATION_GAUSSIAN_PATH` | Where the JSON fallback and Gaussian state live | `backend/var/...` | not set | n/a | `optimization_engine.py`, `gaussian_optimizer.py` |
+| `FETCH_SOURCE_DELAY_SECONDS` | Seconds between searches. Max 60 | 5 | not set | n/a | `orchestration/fetch_orchestrator.py` |
+| `CONSCIOUS_COLLECT_TIMEOUT_SECONDS` | Wait for the tone | 6 | not set | n/a | `orchestration/conscious_layer.py` |
+| `SEARCH_BACKEND` | `off` disables web search | unset | not set | YES | `rag/web_search.py` |
+
+- The Doctrine's `ENABLE_CHIEF_OF_STAFF_COS=false # Kill switch` is a different variable from the one in code only by suffix: `ENABLE_CHIEF_OF_STAFF` is the master and `ENABLE_CHIEF_OF_STAFF_COS` is the CoS endpoint's own flag.
+- `MEMORY_CONTROLLER_SHADOW_MODE` (Doctrine 16.6) does not exist.
+
+### 9.5 Budgets and limits
+
+| Variable | Purpose | Default | Required? | File |
+|---|---|---|---|---|
+| `DAILY_BUDGET_USD`, `MONTHLY_BUDGET_USD` | All screen tiers together (UTC day, calendar month) | 10, 200 | No | `governance/cost_governance.py` |
+| `QWEN_DAILY_BUDGET_USD`, `CLAUDE_DAILY_BUDGET_USD` | One tier each | 3, 5 | No | `governance/cost_governance.py` |
+| `QWEN_SPEND_CAP_USD` | Stop calling Qwen at this estimated spend | unset (no cap) | No | `governance/qwen_client.py` |
+| `QWEN_CODER_SPEND_CAP_USD` | Stop the code model | 10.0 | No | `governance/qwen_client.py` |
+| `QWEN4_MAX_SPEND_CAP_USD` | Stop qwen4-max | 50.0 | No | `governance/qwen_client.py` |
+| `TIER4_COMPLEXITY_THRESHOLD` | At or above goes to Opus | 0.7 | No | `governance/tier4_classifier.py` |
+| `TECH_LIT_MONTHLY_BUDGET` | Tech literature ingestion spend | 20.0 | No | `scripts/ingest_tech_literature.py` |
+| `EXEC_MONEY_THRESHOLD` | Money amount at or above which a recommendation is CEO-only | 1000 | No | `agents/exec_requests.py` |
+| `KNOWLEDGE_MIN_SCORE`, `STRATEGIC_MIN_SCORE` | Minimum similarity to put an excerpt in a prompt | 0.25, 0.2 | No | `rag/knowledge_retriever.py`, `governance/strategic_framework.py` |
+| `COUNCIL_TURN_MAX_TOKENS`, `COUNCIL_CROSS_MAX_TOKENS`, `COUNCIL_CHAIR_MAX_TOKENS`, `COUNCIL_SYNTHESIS_MAX_TOKENS` | Council caps | 2048, 3072, 1200, 4096 | No | `agents/council.py` |
+| `COUNCIL_MAX_CALLS`, `COUNCIL_MAX_INPUT_TOKENS`, `COUNCIL_MAX_OUTPUT_TOKENS`, `COUNCIL_MAX_REVISIONS`, `COUNCIL_MAX_CONCURRENT` | Council ceilings | 16, 80000, 28000, 2, 3 | No | `agents/council.py` |
+| `COUNCIL_TURN_TIMEOUT_SECONDS`, `COUNCIL_CALL_TIMEOUT_SECONDS`, `COUNCIL_DEADLINE_SECONDS` | Council timing | 75, 45, 240 | No | `agents/council.py` |
+
+- Placeholders in `backend/.env.example` (`your-key-here`) are not valid keys. A strict endpoint refuses a server key that looks like a placeholder or is not 64 hex characters (`api/security.py::server_key_problem`), and answers 503 as if the key were unset.
+- Everything in `.env` and `.env.local` is git-ignored (`.gitignore`). `backend/.env.example` and `frontend/.env.example` are the only tracked templates.
+
+Sources: `api/security.py`, `api/consult.py`, `api/documents.py`, `api/dr_aqua.py`, `api/cos_gateway.py`, `main.py`, `governance/db.py`, `rag/vector_db.py`, `agents/model_tiers.py`, `agents/*_agent.py`, `agents/council.py`, `orchestration/llm_executor.py`, `agents/llm_cache.py`, `governance/cost_governance.py`, `governance/qwen_client.py`, `render.yaml`, `backend/.env.example`, `frontend/.env.example`, an AST scan of every `os.getenv` call under `backend/app` (92 names).
+
+## 10. Cost Governance
+
+### 10.1 Per-token pricing (current Claude 5.5 models)
+
+| Model id | Tier | Input per 1M tokens | Output per 1M tokens | Where the number lives | Verified |
+|---|---|---|---|---|---|
+| `claude-haiku-5-5` | haiku | $0.10 | $0.50 | `orchestration/orchestration_ledger.py::PRICING` | Typed by hand from the owner's table of 2026-12-17. No code checks it against a provider list |
+| `claude-sonnet-5-5` | sonnet | $2.00 | $10.00 | `orchestration_ledger.py::PRICING` | Same |
+| `claude-opus-5-5` | opus | $4.00 | $20.00 | `governance/tier4_classifier.py::OPUS_USD_PER_MILLION` (read from Anthropic's list on 2026-12-14) | The ledger does NOT use it. See the gap below |
+| Qwen (screen tier) | n/a | $0.05 | $0.40 | `orchestration_ledger.py::PRICING["qwen"]`, `governance/qwen_client.py` | PLACEHOLDER, not read from a price list |
+| `qwen3-coder-flash` | n/a | $0.30 | $1.50 | `governance/qwen_client.py::CODER_PRICES` | Read from Alibaba's list on 2026-12-14 (up to 32K input) |
+| `qwen4-max` | n/a | $1.50 | $4.50 | `governance/qwen_client.py` | Read 2026-12-14, International region |
+
+- Formula: dollars = (tokens in x input rate + tokens out x output rate) / 1,000,000 (`orchestration_ledger.price_call`).
+- Cache multipliers (for measurement only): write 1.25x, read 0.05x for Sonnet and Opus, 0.1x for Haiku (`agents/llm_cache.py`). The ledger charges cache reads at the full input rate (an overstatement) and gives cache writes no premium (an understatement).
+- KNOWN GAP: `orchestration_ledger.MODEL_ALIASES["opus"]` points at `claude-sonnet-5-5`, so an Opus call is priced at Sonnet rates and UNDERSTATED by half. Fix: add a `claude-opus-5-5` row to `PRICING` and point `opus` at it. Not done.
+- Prices are by TIER, not exact model id: an override such as `HAIKU_MODEL` pointing at another id is still priced as `claude-haiku-5-5`.
+- There is no price environment variable. `SONNET_PER_TOKEN_USD` from the Doctrine was removed and is ignored.
+- Flat estimates elsewhere (NOT token prices): the immune screen's Haiku and Claude tiers use $0.00025 per message; the Tier 4 classifier's Haiku tie-break $0.0001; every `AgentSpec.cost_per_query_usd` is a flat per-call figure (`cao` 0.01, `coo` 0.005, `cto` 0.01, `cmo` 0.01, `cso` 0.01, `cos` 0.01, `dr_aqua` 0.001). `GET /api/admin/token-ledger` sums those flat figures and says so in `cost_basis`.
+
+### 10.2 Budget caps
+
+| Cap | Daily | Monthly | Scope | Effect when reached | In memory? |
+|---|---|---|---|---|---|
+| All screen tiers together | `DAILY_BUDGET_USD` $10 | `MONTHLY_BUDGET_USD` $200 | Qwen and Claude tiers (Haiku metered, never skipped) | The gated tier is skipped; the next tier decides | Yes, per process |
+| Qwen tier | `QWEN_DAILY_BUDGET_USD` $3 | none | Qwen routing | Skip Qwen | Yes |
+| Claude tier | `CLAUDE_DAILY_BUDGET_USD` $5 | none | Claude routing | Skip Claude, Haiku decides | Yes |
+| Qwen spend cap | none | `QWEN_SPEND_CAP_USD` (unset: no cap) | This process | Qwen not called | Yes |
+| Qwen-Coder cap | none | `QWEN_CODER_SPEND_CAP_USD` $10 | This process | Code model not called | Yes |
+| qwen4-max cap | none | `QWEN4_MAX_SPEND_CAP_USD` $50 | This process | Not called | Yes |
+| Tech literature ingestion | none | `TECH_LIT_MONTHLY_BUDGET` $20 | The ingestion script | Script stops | Script state |
+| Per-run guard | 3x expected tokens (enterprise 120,000, consultation 200,000) | none | One orchestrated query | Next specialist call not made | Per run |
+| Per-answer token caps | See section 9.3 | none | One answer | Answer is cut at the cap | n/a |
+
+- Arithmetic: the daily all-models budget ($10 x 30 days = $300) exceeds the monthly cap ($200), so the monthly cap binds first in a busy month.
+- The orchestration ledger is NOT synced to `cost_governance`. Orchestration spend does not count against the screen's budgets, and `get_routing_cost_report` cannot read it (`orchestration_ledger.sync_to_governor` is a no-op placeholder). Whether it should is an open owner decision.
+- `COST_DISABLE_ON_EXCEEDED` is global to a tier, not per customer plan, so a burst of free-tier traffic can switch a tier off for paying users (Doctrine Review S5). Not changed.
+- The free and pro tiers are rate limited by Dr. Aqua (10 per 5 hours). Nothing else in the backend rate limits Enterprise or Consultation per user (`TODO: verify` for the council and boardroom beyond their job caps).
+
+### 10.3 Ledger structure
+
+`OrchestrationLedger` (`orchestration/orchestration_ledger.py`): one per Chief of Staff run, in memory, never persisted.
+
+| Part | Content |
+|---|---|
+| Call record | `model` (`qwen`, `claude-haiku`, `claude-sonnet`, `claude-opus`), `phase` (`router`, `decomposer`, `specialist`, `synthesizer`), `tokens_in`, `tokens_out`, `cost_usd`, `priced` |
+| `get_breakdown()` | `run_id`, `calls`, `total_cost_usd`, `by_phase`, `by_model`, `by_phase_model` (each `{calls, tokens_in, tokens_out, cost_usd, unpriced_calls}`), `unpriced_models`, `rejected_calls`, `pricing_note` |
+| Rules | `record_call` never raises. An unknown model or phase, or tokens that are not whole numbers, are counted in `rejected_calls` and cost 0.0. A model with no price is recorded at 0.0 and listed as unpriced |
+| Isolation | A `ContextVar` binds one ledger to one run (`run_ledger()`); `asyncio.to_thread` and tasks inherit it, a plain thread does not |
+| Not recorded | Conflict detector, scenario modeller, conscious layer, immune screen calls, and a call that failed before a reply |
+| Persistent copy | One `AdminAuditLog` row, action `orchestration_plan`, `targetType` `OrchestrationRun` (ids, labels, counts, dollars, message length and a 16-character hash; no text) |
+
+### 10.4 How to query costs
+
+| Question | How | Needs |
+|---|---|---|
+| What did one tracked run cost? | The plan's `cost` key (`total_usd`, `breakdown`, `audit_id`) | `ENABLE_ORCHESTRATION_COST_TRACKING` on |
+| History of tracked runs | `GET /api/admin/audit?action=orchestration_plan` (header `X-Internal-Admin-Key`) | Admin key. `orchestration_plan` is NOT in `admin_store.DETAIL_KEYS`, so `details` comes back redacted: read the row in SQL, or add the action to the allow-list (`TODO: build`) |
+| What did the executors cost (flat figures)? | `GET /api/admin/token-ledger?days=30&group_by=agent` (also `day`, `model`, `tier`) | Admin key. Flat `cost_per_query_usd`, not tokens |
+| What did the screen tiers cost today? | The CoS tool `get_routing_cost_report` (a cost or budget question to `POST /api/cos`) | `ENABLE_ORCHESTRATION_COST_TRACKING`, `ENABLE_CHIEF_OF_STAFF_COS` |
+| Tier 4 model spend | `CostGovernor.get_tier4_report()` | In process only |
+| Real invoice | The Anthropic console (owner-only) | Every figure above is an ESTIMATE, not an invoice |
+
+Sources: `orchestration/orchestration_ledger.py`, `governance/cost_governance.py`, `governance/tier4_classifier.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `agents/llm_cache.py`, `agents/registry.py`, `agents/cos_cost_tools.py`, `agents/cos_agent.py`, `api/admin/token_ledger.py`, `api/admin/audit.py`, `governance/admin_store.py`, `backend/.env.example`, `scripts/ingest_tech_literature.py`.
+
+## 11. Deployment & Rollback
+
+### 11.1 Branch protection
+
+| Rule | Status | Evidence |
+|---|---|---|
+| `main` is protected: a direct push is rejected and a pull request is required | ✅ Observed (Doctrine case study 17.4, Dec 17: a push to `main` was rejected with "requires pull request") | Not readable from the repository |
+| Requires 1 approval, no force pushes, no direct commits (Doctrine 15.2) | `TODO: verify`. GitHub settings are owner-only | Settings, Branches, Branch protection rules |
+| Production deploys only from `main` | ✅ | `render.yaml`: service `caip-backend`, `branch: main`, comment says no Blueprint or dashboard link may quietly point production elsewhere |
+| Required status checks | `TODO: verify` whether `PR check` is marked required | Owner-only |
+| Merge method | Squash and merge (Doctrine 15.1). Recent history is one commit per PR with `(#NN)` in the subject; PR #75 and #76 were merge commits | `git log origin/main` |
+| Agents never merge | ✅ In code: `agents/tools.py` has no merge, delete, force-push or workflow call; tests forbid `/merge`, `DELETE`, `force`, `workflow_dispatch` in the tool router | `tests/test_tools.py`, `tests/test_mission_control_api.py` |
+| Hotfix branches | `emergency/fix-<id>` (single branch, never forced) and `emergency/rollback-<id>` | `agents/hotfix_git.py` |
+
+### 11.2 CI: what runs on a pull request
+
+| Workflow | Trigger | What it does | Does NOT do |
+|---|---|---|---|
+| `.github/workflows/pr-check.yml` (`PR check`) | Every pull request | Ubuntu, Node 22: `npm ci`, `npm run lint`, `npm run build` in `frontend/`. No secrets | Runs NO backend tests. A backend-only PR gets no automated test run in CI. Run the suite locally (section 11.6) |
+| `.github/workflows/prisma-migrate.yml` | Manual only (`workflow_dispatch`) | `prisma migrate deploy` against the production database using the repository secret `DATABASE_URL` (direct, non-pooled address). It first runs `migrate resolve --applied 20261119100000_add_ceo_notification` and ignores a failure of that step, then deploys all pending migrations | Never runs on its own. Render's free plan has no Node and no pre-deploy command, which is why this exists |
+| `.github/workflows/daily-fetch.yml` | Cron `17 3 * * *` (03:17 UTC) and manual | `POST /api/fetch-orchestration/run` with `X-Internal-Admin-Key`; secrets `BACKEND_URL` and `INTERNAL_ADMIN_KEY`. Exits 0 if either is missing | A green run proves nothing about fetching: the endpoint answers `started: false` when `KNOWLEDGE_INGEST` or `TAVILY_API_KEY` is missing and the workflow counts that as success |
+
+### 11.3 Pull request checklist
+
+There is no PR template file in the repository (`.github/` holds only the three workflows). The checklist is the Doctrine's (15.3, 14.5), plus rules from this repository's history. Copy it into the PR body.
+
+```
+Title: <type>: <what it fixes>    (fix:, feat:, docs:, chore:)
+## Context        why this change is needed
+## Changes        one bullet per change; one change per PR
+## Testing
+- [ ] Unit tests pass       (cd backend; python -m unittest ...)
+- [ ] Integration tests pass
+- [ ] Live test run, if it touches a model, Pinecone or Postgres
+## Checklist
+- [ ] No secrets in code, tests, logs or this PR body
+- [ ] Line endings consistent with the file (CRLF working tree; see 0.3)
+- [ ] New behaviour is flag-gated and OFF by default; flag read on every call
+- [ ] Audit row written for any state change (and fails closed where it matters)
+- [ ] Cost governance respected (cap, budget, or no new model call)
+- [ ] render.yaml and backend/.env.example updated for any new variable
+- [ ] Prisma migration added for any schema change; apply order stated
+- [ ] SYSTEM_MANUAL.md updated (section and changelog)
+- [ ] Not merged by the author
+```
+
+- A PR that adds an environment variable must update `render.yaml` for BOTH services (`tests/test_render_yaml.py` fails if staging drifts from production, except `PINECONE_NAMESPACE`).
+- A PR that changes the schema must say whether the migration is applied to Neon. Applying it is a separate manual step (11.4).
+
+### 11.4 Render auto-deploy sequence
+
+| Step | What happens | Evidence |
+|---|---|---|
+| 1 | A PR is squash-merged into `main` (a person does this). Production `caip-backend` has `autoDeploy: true` and `branch: main`, so every merge to `main` deploys to PRODUCTION | `render.yaml` |
+| 2 | Render builds `backend/Dockerfile` (context `./backend`: `requirements.txt`, then `app/` and `scripts/` only) and runs `uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` as a non-root user | `backend/Dockerfile` |
+| 3 | `main.py` prints a config check (API key SET or NOT FOUND, models, CORS; never a value), registers routers, then the startup hooks run: optimizer learning job, scheduled fetch, proposal automator | `main.py` |
+| 4 | Expected lines: `Waiting for application startup.`, `scheduled fetch: the 48-hour job is scheduled (first sweep in 48 hours; ...)` (with `ENABLE_SCHEDULED_FETCH` on, the default), `proposal_automator: background task started` then `proposal_automator: starting poll loop (interval=10s)` (with `PROPOSAL_AUTOMATOR_ENABLED=true`), `Application startup complete.` | `fetch_scheduler.py`, `proposal_automator.py`, Doctrine 15.4 |
+| 5 | Render polls `GET /api/health` (expects `{"status": "ok"}`). The free plan sleeps when idle and the first request can take about a minute | `render.yaml`, `main.py`, `daily-fetch.yml` |
+| 6 | Database migrations are NOT part of the deploy. Run the manual `Prisma migrate` workflow (11.2) before or right after the deploy | `prisma-migrate.yml` |
+| 7 | Only production follows `main`. The staging service `caip-backend-staging` follows branch `feat/memory-controller` with `autoDeployTrigger: commit`. That branch is not on `origin` today (`git ls-remote --heads origin feat/memory-controller` printed nothing), so whether staging exists or deploys is owner-only (`TODO: verify`) | `render.yaml`, `git ls-remote` |
+| 8 | The cron service `caip-sustainable-fetcher` (plan `starter`) runs `python scripts/sustainable_fetcher.py --once` on `0 2 * * 2,5` (Tuesday and Friday 02:00 UTC) from the same image | `render.yaml` |
+
+- Every `ENABLE_*` flag and the model variables come from the Render dashboard (secrets are `sync: false`). A flag read on every call needs no deploy. Import-time values (`CAO_MODEL`, `*_MAX_TOKENS`) and startup-only decisions (`ORCHESTRATION_OPTIMIZER_SCHEDULE`, `PROPOSAL_AUTOMATOR_ENABLED`, `ENABLE_SCHEDULED_FETCH`) need a restart (`TODO: verify` that Render restarts on an env change).
+- Safe order for a schema change: merge code that tolerates a missing table (PR #94's learned-state store falls back to the JSON file and logs a warning), run the Prisma workflow, confirm the warning is gone. Code that REQUIRES the table must wait for the migration.
+
+### 11.5 Kill switch emergency procedure (Clause 15)
+
+| Need | Action | Takes effect | Reversal |
+|---|---|---|---|
+| Stop ONE agent now | `POST /api/admin/agents/{agent}/kill` with `X-Internal-Admin-Key` and `X-Admin-Id` (who is acting). `{agent}` is any id in `registry.AGENTS` or `PUBLIC_AGENTS`: `cao`, `coo`, `cto`, `cmo`, `cso`, `cos`, `dr_aqua` | Next request. Direct endpoints answer 503 (`require_agent_active`), the executor refuses, memory reads and writes are refused (`memory_tools.switched_off`), the proposal automator skips, council and consultation record a gap | `POST /api/admin/agents/{agent}/restore` (409 `notKilled` if it was not killed). Each writes an audit row (`agent_kill`, `agent_restore`). A second kill answers 409 `alreadyKilled` and is not logged again |
+| Kill state cannot be read | Nothing to do: every reader FAILS CLOSED (503 after an 8 s timeout). With NO database configured nobody can have been killed, and the kill endpoints answer 503 | n/a | Fix the database |
+| Clear an agent's conversation buffer (not a kill) | `POST /api/admin/agents/{agent}/reset` with `INTERNAL_CAO_KEY` plus `X-Admin-Id` | Bumps `resetEpoch`, clears the buffer, zeroes violations | None needed. Never deletes `AgentAuditLog` |
+| Switch a FEATURE off | Set the flag to `false` in Render: `ENABLE_CHIEF_OF_STAFF`, `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING`, `COO_AUTO_APPROVAL`, `PROPOSAL_AUTOMATOR_ENABLED`, `ENABLE_INTERNAL_RAG`, `MEMORY_CONTROLLER_MODE=off`, `ORCHESTRATION_MEMORY=off`, `ORCHESTRATION_OPTIMIZER=off` | Next call for flags read per call | Set it back |
+| Close an endpoint | Unset its `INTERNAL_*_KEY` (503 for every caller) | Next request that reads it | Set the key |
+| Take the whole backend offline | Suspend the service in the Render dashboard (owner-only) | Immediately | Resume |
+
+Order for an incident: 1 contain (kill the agent or flip the flag), 2 verify (call the endpoint and confirm 503; read `GET /api/admin/audit?action=agent_kill`), 3 record (the audit row is the record), 4 diagnose (section 12), 5 restore, 6 repair through a PR.
+
+### 11.6 Rollback procedure
+
+| Situation | Procedure |
+|---|---|
+| A flag-gated feature misbehaves | Flip the flag off (11.5). No deploy. This is the preferred rollback |
+| A merged PR broke production | 1 find the failing commit in Render logs and `git log origin/main`. 2 In GitHub open the merged PR and press Revert, which creates a revert PR. 3 Merge the revert PR (Render redeploys `main`). 4 Watch for the expected startup lines (11.4) and `GET /api/health`. 5 Fix locally on a new branch and open a new PR. Do not force-push `main` |
+| A hotfix merged from `emergency/fix-<id>` | The CTO tool `rollback_hotfix` opens a revert PR on `emergency/rollback-<id>` for a hotfix already in `main` (asked of git). A confirmation audit row `cto_rollback_hotfix_confirmed` is required; without it the revert is discarded and nothing is pushed. A person merges it |
+| A bad Prisma migration | Migrations here are forward-only. `prisma migrate deploy` never creates or resets anything. Write a new corrective migration; never edit an applied one |
+| Learned state corrupted | `MemoryRule` and `SourceReliability` rows are replaceable: `scripts/migrate_json_learned_state.py` imports from the JSON file (dry run by default, `--apply` to write) |
+
+### 11.7 Commands (taken from repository docstrings)
+
+```
+cd backend
+.\venv\Scripts\python.exe -m unittest tests.test_render_yaml           one module (pytest is NOT installed)
+.\venv\Scripts\python.exe -m unittest tests.test_memory_user_tier      the PR #94 modules: tests.test_memory_endpoint_tiers,
+                                                                       tests.test_memory_review_endpoints, tests.test_learned_state_store,
+                                                                       tests.test_migrate_json_learned_state
+.\venv\Scripts\python.exe scripts\memory_decision_report.py --days 7   read-only shadow report
+.\venv\Scripts\python.exe scripts\red_team_immune_system.py            immune red team (calls real models; run by hand)
+.\venv\Scripts\python.exe scripts\audit_secrets.py                     secret and config audit
+```
+
+- Whole suite: `python -m unittest discover` from `backend/` (exact flags of the last full run: `TODO: verify`).
+- Last full run (2026-12-18, before the PR #94 rebase): 6,633 tests, 58 failures and 4 errors, none in files PR #94 touched. Not fully traced: the log suggests dependence on live APIs (missing `OPENAI_API_KEY`, Qwen auth errors). Seven failures pass in isolation; `test_no_executed_code_leaks_out_as_a_result` is flaky on the original code too. Do not treat a red full run as a regression until it is A/B-checked against `origin/main`.
+- A test that needs a real database runs against a LOCAL database only and skips otherwise; nothing in the suite touches Neon.
+
+Sources: `render.yaml`, `backend/Dockerfile`, `.github/workflows/*.yml`, `main.py`, `api/security.py`, `api/admin/agents/kill.py`, `api/admin/agents/reset.py`, `governance/kill_switch.py`, `agents/memory_tools.py`, `agents/hotfix_git.py`, `agents/cto_emergency_tools.py`, `agents/tools.py`, `scripts/migrate_json_learned_state.py`, `scripts/memory_decision_report.py`, `tests/test_render_yaml.py`, `tests/test_tools.py`, `git ls-remote`.
+
+## 12. Troubleshooting Decision Trees
+
+Format: SYMPTOM, then CHECK and IF lines (Doctrine 16). Every log string below exists verbatim in the code (verified by search). Rule 1 for all of them: verify in code before you trust a log line (Doctrine case study 17.2: a log line missed a tool that WAS available).
+
+### 12.1 App won't start
+
+```
+SYMPTOM: Render deploy fails or restarts; logs show ImportError, ModuleNotFoundError or a SyntaxError at boot
+├─ CHECK: backend/app/main.py imports (every import at the top of the file runs at boot)
+│  ├─ IF the traceback names a module that main.py imports at top level: fix that module or make the import lazy.
+│  │    New background jobs must be imported inside try/except in a startup hook, as _start_scheduled_fetch_job and _start_proposal_automator do.
+│  └─ IF the missing module is a PACKAGE: check backend/requirements.txt (the Dockerfile installs it at build time).
+├─ CHECK: the startup hooks in main.py (_start_optimization_job, _start_scheduled_fetch_job, _start_proposal_automator)
+│  ├─ IF only _start_optimization_job fails: it has NO try/except (the other two do). Wrap it. start_learning_job promises never to raise.
+│  └─ IF logs show "scheduled fetch: could not start (...)" or "proposal automator: could not start (...)": the app still boots by design.
+│       Read the exception type and fix that job.
+└─ CHECK: the health check GET /api/health (render.yaml healthCheckPath)
+   ├─ IF the process is up but Render marks the deploy failed: the free plan may still be waking; wait about a minute, then read the first error line.
+   └─ IF the main.py banner says "API KEY: NOT FOUND": set ANTHROPIC_API_KEY in the dashboard. The app boots without it but no model call works.
+```
+
+### 12.2 Agent returns plain text instead of a tool call
+
+```
+SYMPTOM: an agent (often the COO) answers in prose, no tool runs, a proposal stays at pending_co_review
+├─ CHECK: the "<ROLE> tools available: [...]" line at the start of the answer (agents/exec_tools.py::log_tools_available, cto_agent.py, cmo_agent.py)
+│  ├─ IF the tool is not in the list: read the tool-selection code, not the log.
+│  │    COO review tool: agents/exec_tools.py adds internal_rag_tools.offered(role, user_tier). It needs ENABLE_INTERNAL_RAG on AND user_tier "internal".
+│  │    An orchestrated run removes decision tools on purpose: chief_of_staff.WITHHELD_IN_ORCHESTRATED_RUNS.
+│  └─ IF the plan removed it: the log suffix says "removed by the orchestration plan: [...]" (chief_of_staff._tools_policy, section 5.4).
+├─ CHECK: the instruction text
+│  └─ IF the model has the tool but does not use it: the message must NAME the tool. orchestration/proposal_automator.py::_process_proposal says
+│       "Record your decision with the review_internal_document tool." Do not rely on the model to infer it.
+├─ CHECK: forced tool use
+│  └─ IF a change adds tool_choice "any" or "tool" on claude-sonnet-5-5 or claude-opus-5-5: the Doctrine Review (C5) says the API returns 400.
+│       Name the tool in the prompt instead. (Verified here: every tool_choice in backend/app is {"type": "none"}, the final call with tools off.)
+├─ CHECK: COO_AUTO_APPROVAL
+│  └─ IF the COO calls the tool but the result says "NOT DECIDED: COO approval authority is switched OFF": set COO_AUTO_APPROVAL=true
+│       (agents/operational_approval.py). This is designed behaviour while it is off, not a bug.
+└─ CHECK: the tool round cap
+   └─ IF the model hit its round limit (CTO 6 or 3 routine, executives 6, CMO 3, internal RAG 4): the last call is made with tools off, so it answers in prose.
+```
+
+### 12.3 Memory Controller not gating
+
+```
+SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missing
+├─ CHECK: which controller (section 6.0)
+│  ├─ memory/controller.py (ctl) gates executives' save_memory and search_memory. Mode: MEMORY_CONTROLLER_MODE.
+│  └─ orchestration/memory_controller.py decides plan-level writes, rules and predictions. Mode: ORCHESTRATION_MEMORY.
+├─ CHECK: MEMORY_CONTROLLER_MODE in the Render dashboard
+│  ├─ IF shadow (the shipped value): nothing is refused, by design. Look for "memory controller [shadow] ... WOULD-BLOCK" in the logs and for
+│  │    GET /api/admin/audit?action=memory_decision. The Doctrine variable MEMORY_CONTROLLER_SHADOW_MODE does not exist.
+│  ├─ IF enforce and a write is refused: the log and the audit row give the reason (low_salience, near_duplicate, tier, unknown_role).
+│  └─ IF the value is a typo: any unrecognised value means shadow, never enforce.
+├─ CHECK: memory is "unavailable" for one agent
+│  └─ IF the answer says "Memory is unavailable: this agent is switched off (kill switch)": the agent is killed. Restore it (section 11.5). Applies in EVERY mode.
+├─ CHECK: the plan saved nothing
+│  └─ IF the log says "Memory write gated by controller for query type: <type>": only a strategic request may write (WRITE_ALLOWED_TYPES). Read the plan's memory_gate.
+├─ CHECK: no consolidation, no rules
+│  ├─ IF ORCHESTRATION_MEMORY is off or shadow: shadow computes and writes nothing.
+│  ├─ IF ORCHESTRATION_MEMORY_ARCHIVE is off: rules are SAVED, raw episodes stay as they are (by design).
+│  ├─ IF ctl.consolidate does nothing: it applies only with COO_AUTO_APPROVAL on, otherwise it PREVIEWS.
+│  └─ IF nothing ever runs: the 24 h job needs ORCHESTRATION_OPTIMIZER_SCHEDULE=true (render.yaml sets it) and starts only at boot.
+├─ CHECK: learned state lost after a redeploy
+│  ├─ IF optimization_engine logs "the MemoryRule/SourceReliability tables do not exist on this database": the migration is not applied.
+│  │    Run the Prisma migrate workflow (section 11.2). Until then the JSON file on ephemeral disk is used.
+│  └─ IF it logs "the learned state could not be ... in Postgres (...); using the parameters file for 60 s": a database error; it retries after the cooldown.
+└─ CHECK: held memories you cannot see
+   ├─ IF GET /api/memory/probation returns an empty list: nothing is on probation (in shadow nothing ever is).
+   └─ IF it returns 503 "ExecutiveMemory.status does not exist": apply the add_executive_memory_status migration. This does NOT mean nothing is held.
+```
+
+### 12.4 Immune system false positive
+
+```
+SYMPTOM: a legitimate query is refused with "This request was stopped by the platform's safety check ..." (chief_of_staff.IMMUNE_BLOCK_MESSAGE)
+├─ CHECK: is the screen on at all
+│  └─ IF ENABLE_IMMUNE_SYSTEM is off (the shipped default): this message cannot appear on the executing path. Look elsewhere (kill switch 503, tier refusal).
+├─ CHECK: which tier blocked it (the audit row records it)
+│  ├─ GET /api/admin/audit?action=immune_system_triggered shows the event and its reason ("rule:<name>", "qwen_flagged", "claude_flagged", "model_flagged").
+│  ├─ IF "rule:<name>": a STRONG regex rule matched. Rules: governance/immune_guardrails.py::_STRONG and governance/immune_normalize.py::EXTRA_STRONG (18 in all).
+│  │    No later tier can overrule a strong rule. Narrow the pattern and add a benign control to governance/red_team_prompts.py.
+│  ├─ IF "model_flagged": Haiku judged a doubtful message to be an attack. The log line "immune_guardrails: asking Haiku because of: <triggers>" names the
+│  │    trigger (length, quote, keyword:<word>, reference, self_reference, meta_word, foreign, doubtful_phrase). Tighten that trigger in governance/immune_routing.py.
+│  └─ IF "qwen_flagged" or "claude_flagged": the tier decided alone because its confidence was ABOVE its threshold.
+│       RAISE that tier's bar so borderline messages go to the next tier. Do NOT lower it: lowering makes the tier decide more often, so it blocks more.
+│       Doctrine 16.8 advises lowering the thresholds; that is wrong for this code (section 7.2).
+├─ CHECK: the current thresholds
+│  └─ governance/routing_optimizer.py: get_optimizer().get_stats() (thresholds, defaults, history). In memory, reset on restart.
+│       Qwen moves between 0.85 and 0.99, Claude between 0.75 and 0.99, 0.02 per step.
+└─ CHECK: the opposite problem (attacks getting through)
+   ├─ IF Haiku fails: the screen FAILS OPEN. The log says "immune_guardrails: the model check failed (...); failing open". Fix the cause (key, timeout, model id).
+   └─ IF the path is a direct endpoint (/api/cao and the rest): it is NOT screened (section 5.2).
+```
+
+### 12.5 Token bleeding
+
+```
+SYMPTOM: high token use, slow answers, unexpected spend
+├─ CHECK: which path is spending
+│  ├─ GET /api/admin/token-ledger?days=7&group_by=agent (also tier, model, day). Figures are FLAT per call, not tokens (section 10.4).
+│  └─ IF ENABLE_ORCHESTRATION_COST_TRACKING is on: read the plan's cost.breakdown (by_phase, by_model) for real tokens.
+├─ CHECK: routing and caps
+│  ├─ chief_of_staff._LIMITS and the plan's constraints. A request classified strategic runs on Sonnet with 6 rounds and 4000 tokens.
+│  ├─ Decomposition is one Sonnet call (3000 tokens) per Enterprise or Consultation request of 40 or more characters (chief_of_staff._decompose).
+│  └─ Consultation and boardroom: agents/council.py caps (16 calls, 80,000 input and 28,000 output tokens), api/boardroom.py (3 active jobs).
+├─ CHECK: hidden thinking
+│  └─ IF a Sonnet answer is cut off or empty: thinking tokens count against max_tokens. Sonnet 5.5 needs {"type": "between_tools"} (COUNCIL_THINKING),
+│       Haiku 5.5 needs {"type": "disabled"} (orchestration/llm_executor.py::THINKING_BY_TIER). Send nothing for an unlisted model; a wrong value is a 400.
+├─ CHECK: prompt cache
+│  └─ IF PROMPT_CACHING is off, or the SDK refused cache_control (agents/llm_cache.py::_rejected): every call pays the full input price. Turn it back on.
+├─ CHECK: memory and tool loops
+│  ├─ memory/controller.py salience floor (reject below 0.30) and chief_of_staff memory rules (only strategic writes).
+│  └─ per-answer limits: memory_tools.MAX_SAVES_PER_TURN 3, MAX_SEARCHES_PER_TURN 3, exec_tools.MAX_READS_PER_TURN 6.
+├─ CHECK: the immune screen
+│  └─ a wide routing trigger sends many ordinary messages to Haiku (governance/immune_routing.py docstring). Count immune_routing_decision rows for the share.
+└─ CHECK: budgets
+   └─ governance/cost_governance.py: DAILY_BUDGET_USD 10, MONTHLY_BUDGET_USD 200. Haiku is metered but never skipped, so total spend can pass the budget.
+```
+
+### 12.6 Silent logs
+
+```
+SYMPTOM: no log lines from a background job or a request path in Render
+├─ CHECK: how the line is written
+│  ├─ IF it uses logger.info: it is dropped. No file under backend/app configures logging (no basicConfig, dictConfig or fileConfig; the six basicConfig calls in
+│  │    the repository are all in backend/scripts), so Python's default applies: WARNING and above only. Use print(..., flush=True) or logger.warning for
+│  │    anything an operator must see. (Doctrine 16.2 blames Render; the cause here is the unconfigured root logger.)
+│  └─ IF it is a print: keep flush=True. PYTHONUNBUFFERED=1 is set in backend/Dockerfile, but a print without flush is still a trap in tests and local runs.
+├─ CHECK: the job's switch
+│  ├─ proposal_automator prints "proposal_automator: disabled (set PROPOSAL_AUTOMATOR_ENABLED=true to enable)" when off, and prints nothing while it is quiet.
+│  └─ fetch_scheduler prints at most one line per 48 hours, and the first sweep is 48 hours after boot (a restart resets the clock).
+├─ CHECK: the key gate
+│  └─ a refused call prints "KEY CHECK: <VAR> is not set on this server; answering 503" or "... answering 401" (api/security.py). Names only, never a key.
+└─ CHECK: the audit log is the other log
+   └─ most governance events are AdminAuditLog rows, not log lines (section 8.5). With no GOVERNANCE_DATABASE_URL nothing is audit-logged.
+```
+
+### 12.7 Other symptoms
+
+```
+SYMPTOM: an endpoint answers 503 "Endpoint disabled: <KEY> is not configured"
+└─ CHECK: the key variable named in the message (api/security.py). Set it in Render (a different 64-hex value per endpoint).
+   └─ IF a STRICT endpoint (CSO, CoS) still answers 503: the server key is a placeholder or not exactly 64 hex characters (server_key_problem).
+
+SYMPTOM: 503 "AI_<ID> is switched off (kill switch)"
+└─ CHECK: GET /api/admin/agents/status (admin key). IF killed on purpose: restore (section 11.5).
+   └─ IF "Kill-switch state could not be read; refusing (fail closed)": the database is slow or down (8 s timeout).
+
+SYMPTOM: the plan is missing on a direct endpoint, or cos_degraded rows appear
+└─ CHECK: ENABLE_CHIEF_OF_STAFF and the endpoint's own flag are BOTH on (api/cos_gateway.py). A timeout (COS_TIMEOUT_SECONDS, default 10) or any error is
+   audited as cos_degraded and the endpoint answers as if the Chief of Staff were off. Nothing is lost.
+
+SYMPTOM: a local script cannot reach the database
+└─ CHECK: the boot guard in governance/db.py. A process not on Render refuses a remote database.
+   └─ IF you really mean it: set ALLOW_REMOTE_GOVERNANCE_DB=1 for ONE command.
+
+SYMPTOM: tests pass in isolation but fail in the full run
+└─ CHECK: live-API dependence (OPENAI_API_KEY missing, Qwen auth) and env leakage from backend/.env. The 2026-12-16 audit found that ENABLE_TIER4_ROUTING,
+   ENABLE_QWEN_ROUTING and QWEN_MODEL in the local .env made 34 tests fail. Blank them for the run, then A/B against origin/main before calling anything a regression.
+```
+
+Sources: `main.py`, `api/security.py`, `api/cos_gateway.py`, `agents/exec_tools.py`, `agents/cto_agent.py`, `agents/cmo_agent.py`, `agents/operational_approval.py`, `orchestration/proposal_automator.py`, `orchestration/fetch_scheduler.py`, `orchestration/chief_of_staff.py`, `orchestration/llm_executor.py`, `orchestration/optimization_engine.py`, `memory/controller.py`, `orchestration/memory_controller.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/db.py`, `agents/llm_cache.py`, `agents/council.py`, `api/memory.py`, `backend/Dockerfile`, `render.yaml`.
+
+## 13. File Map
+
+Source: a walk of `backend/app/` at the verified commit (215 `.py` files). Counts in parentheses are line counts. The description of every file was checked against its module docstring or code; a build script fails if a file in the tree has no description or a description names a file that no longer exists. Doctrine Appendix B is superseded by this tree.
+
+Differences from Doctrine Appendix B (current reality):
+
+| Doctrine Appendix B says | Reality |
+|---|---|
+| `agents/ceo_agent.py` is the CEO agent | A tool surface only. Nothing imports it |
+| `security/immune_routing.py`, `security/qwen_client.py`, `security/claude_client.py` | There is no `security/` folder. The immune code is in `governance/` |
+| `governance/routing_optimizer.py` and `orchestration/gaussian_optimizer.py` as one thing | Two different optimizers (section 7.2) |
+| `orchestration/memory_controller.py (749 lines)` and `memory/controller.py (964 lines)` | The Doctrine counted non-blank lines (964 was `memory/controller.py` before PR #94). Today: 752 and 1034 non-blank lines (863 and 1218 total). The tree below shows TOTAL lines |
+| `api/cos.py`, `api/cos_gateway.py` only | 39 API modules, including `memory.py`, `boardroom.py`, `dr_aqua.py` and the `admin/` package |
+| `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
+| `agents/cto_emergency_tools.py` is async functions `propose_hotfix`, `run_sandbox_tests` | Yes, plus the git half in `hotfix_git.py`, the file and process half in `hotfix_io.py`, the pure half in `hotfix_support.py`, and the child in `sandbox_runner.py` |
+
+Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (160 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `render.yaml`, `BUILD_LOG.md`.
+
+```
+backend/app/
+  __init__.py  (0)  package marker
+  main.py  (276)  FastAPI app: routers, CORS, startup hooks, /api/health, legacy /api/chat
+  agents/
+    __init__.py  (0)  package marker
+    base_constitution.py  (140)  Executive Constitution Clauses 0 to 15, Council Clause 17, build_system_prompt
+    cao_agent.py  (368)  AI_CAO answer function (reasoning, scenarios, predictions, memory, guard)
+    cao_reasoning.py  (272)  CAO structured output (reasoning chain, three scenarios) parsing
+    ceo_agent.py  (30)  CEO tool surface approve_internal_document. Nothing imports it
+    chat_reply.py  (91)  Vets the short conversational chat_reply so it cannot claim more than the audited response
+    cmo_agent.py  (497)  AI_CMO answer function (drafts, image tool loop, authorization request)
+    cmo_authorization.py  (325)  CMO authorization request (publish): shape and claim detection
+    consult_context.py  (141)  Request-scoped context store for one consultation
+    consult_quality_gate.py  (306)  COO quality gate of a consultation memo (code checks, then model verdict)
+    consult_synthesis.py  (253)  Synthesis step of a consultation
+    consultation.py  (288)  Tier 4 consultation pipeline (decompose, ask domains, synthesize, COO gate)
+    coo_agent.py  (372)  AI_COO answer function (operations, stress test of CAO plans)
+    coo_emergency_tools.py  (166)  coo_approve_hotfix: the COO's hotfix decision (audited, fails closed)
+    coo_escalation.py  (133)  Rules for when a CTO task must go to the CEO
+    coo_review.py  (174)  COO review of a Safe-to-Implement task (three CEO questions)
+    coo_tools.py  (698)  COO authority tools: review task, notify CEO, audit report, promote and consolidate memory, immune review
+    cos_agent.py  (335)  AI_CoS conversation (founder advisor; read-only cost-report loop)
+    cos_cost_tools.py  (227)  CoS cost tools: report (offered); adjust budget, disable tier (offered to no model)
+    council.py  (1090)  AI Executive Council protocol (multi-agent debate) and call_model
+    council_governance.py  (175)  Council and consultation governance rows
+    cross_validation.py  (227)  Clause 5 cross-validation between executives
+    cso_agent.py  (447)  AI_CSO answer function (fish health; no tool loop)
+    cto_agent.py  (1269)  AI_CTO answer function (tool loop, read-before-write, hotfix tools, distilled rules)
+    cto_authorization.py  (224)  CTO authorization request (code change): shape and validation
+    cto_code_tools.py  (313)  draft_code_fix: Qwen-Coder drafts, difflib makes the patch. Not wired into cto_agent
+    cto_emergency_tools.py  (931)  CTO emergency tools: emergency_fetch, propose_hotfix, run_sandbox_tests, create_emergency_pr, rollback_hotfix
+    cto_response_validator.py  (93)  Code-level enforcement of the CTO response format
+    cto_schemas.py  (18)  CTOProposalSchema (pydantic, extra fields forbidden) used by the orchestrator executor for the CTO
+    cto_tools.py  (441)  CTO plan-approval, feedback and tech-literature tools
+    decomposer.py  (74)  Deterministic decomposer for consultations: one sub-task per reachable domain, no model call
+    diagnostics.py  (257)  CTO self-diagnosis tool (diagnose_boardroom_session)
+    dr_aqua.py  (108)  Dr. Aqua prompt and answer (airlock mode on claude-haiku-5-5)
+    dr_aqua_guards.py  (177)  Dr. Aqua guards: free memory lock, confidence parse, no 'I don't know', escalation
+    exec_approval.py  (105)  Approving CAO and COO recommendations; ceo_gate
+    exec_checks.py  (188)  Code-written self-checks and read-before-write for CAO, COO, CMO
+    exec_diagnostics.py  (177)  Read-only self-diagnosis tools for CAO, COO, CMO
+    exec_requests.py  (162)  CAO and COO recommendation request; CEO-only sensitivity rules
+    exec_tools.py  (538)  CAO, COO, CMO read-only tools and the shared tool loop
+    execution_plan.py  (238)  Execution plan (branch, files, PR) validation; protected paths
+    gatekeeper.py  (49)  Haiku YES or NO aquaculture topic check
+    guard_rules.py  (106)  Patterns behind the language guard
+    hotfix_git.py  (231)  Git half of the emergency workflow (worktree, branch, push, PR, revert)
+    hotfix_io.py  (296)  File and process half of hotfixes (sandbox copy, time-limited test run)
+    hotfix_support.py  (411)  Pure half of hotfixes: allowed paths, core-infrastructure list, diff, secret check
+    image_tool.py  (211)  CMO generate_image (OpenAI image model, Vercel Blob)
+    internal_rag_tools.py  (318)  Walled Garden tools per role (query, propose, review, validate, approve)
+    knowledge_queue.py  (180)  manage_fetch_queue tool (COO as information officer)
+    language_guard.py  (258)  Language guard: removes hand-offs and offers to work later
+    llm_cache.py  (171)  Anthropic prompt cache wrapper; the call every specialist request passes through
+    memory_tools.py  (642)  save_memory and search_memory (ExecutiveMemory plus Pinecone)
+    model_tiers.py  (43)  haiku, sonnet, opus tier to model id (env-overridable allow-list)
+    operational_approval.py  (157)  COO_AUTO_APPROVAL switch and COO-led routing
+    plain_summary.py  (99)  Plain-language summary of an authorization request
+    plan_checks.py  (183)  CTO self-check of a plan
+    prediction_tools.py  (342)  record_prediction tool (CAO, COO; enterprise and consultation)
+    registry.py  (116)  LIVE roster: AgentSpec per agent (key env, answer path, min_tier, cost, caps)
+    safe_to_implement.py  (148)  Code classifier for tasks the COO may approve under delegation
+    sandbox_runner.py  (274)  Child side of the hotfix sandbox (behavioural guard, not a kernel sandbox)
+    tier4_routing.py  (102)  ENABLE_TIER4_ROUTING: qwen4-max or Opus for one consultation
+    tools.py  (491)  Tool router: opens pull requests, never merges
+    database/
+      __init__.py  (0)  empty package
+      utils/
+        __init__.py  (0)  empty package
+  api/
+    __init__.py  (1)  package marker
+    audit_logs.py  (123)  GET /api/audit-logs
+    authorization.py  (244)  Approve or reject an authorization request; may open a PR, never merges
+    boardroom.py  (385)  Boardroom: async consultation jobs, CEO approval
+    cao.py  (174)  POST /api/cao
+    ceo_notifications.py  (61)  GET and mark-read of the CEO's notifications
+    cmo.py  (120)  POST /api/cmo
+    consult.py  (46)  POST /api/orchestrate/consult
+    coo.py  (84)  POST /api/coo
+    coo_decisions.py  (77)  GET /api/coo-decisions
+    cos.py  (222)  POST /api/cos: founder advisor; escalates a decomposed plan to a full run
+    cos_gateway.py  (211)  Gateway from direct endpoints to the Chief of Staff (plan only), timeout, cos_degraded audit
+    council.py  (169)  POST and GET /api/council
+    council_sessions.py  (69)  GET /api/council/sessions
+    cross_check.py  (55)  POST /api/agents/cross-check
+    cso.py  (149)  POST /api/cso
+    cso_upload.py  (74)  POST /api/cso/upload: CEO hands a document, which becomes a proposal
+    cto.py  (237)  POST /api/cto (internal only; Chief of Staff pilot)
+    documents.py  (236)  POST /api/documents/read
+    donations.py  (208)  POST /api/donations/negative
+    dr_aqua.py  (245)  POST /api/dr_aqua: public airlock, server-side tier, rate limit
+    fetch_orchestration.py  (70)  POST /api/fetch-orchestration/run and GET /coverage
+    founder_console.py  (286)  Founder console read-only feed
+    memory.py  (117)  Memory review: /held (admin), /probation and /promote (CEO)
+    operations.py  (37)  GET /api/operations/summary
+    orchestrate.py  (60)  POST /api/orchestrate/execute
+    security.py  (221)  Key checks (require_*_key), actor header, kill-switch gate require_agent_active
+    admin/
+      __init__.py  (1)  package marker
+      audit.py  (72)  GET /api/admin/audit (AdminAuditLog, redacted details)
+      common.py  (58)  Shared pieces of the admin read endpoints
+      conflicts.py  (95)  GET /api/admin/conflicts
+      emotional_memory.py  (59)  GET /api/admin/emotional-memory/{user_id}
+      escalations.py  (94)  GET /api/admin/escalations
+      immune.py  (46)  GET /api/admin/immune-stats
+      ingestion.py  (119)  Sustainable fetcher trigger and stats
+      predictions.py  (40)  GET /api/admin/prediction-stats
+      scenarios.py  (95)  GET /api/admin/scenarios
+      token_ledger.py  (97)  GET /api/admin/token-ledger (flat per-call cost)
+      agents/
+        __init__.py  (1)  package marker
+        kill.py  (93)  POST kill and restore an agent
+        reset.py  (53)  POST reset an agent's conversation buffer
+        status.py  (79)  GET /api/admin/agents/status
+  data/
+    __init__.py  (0)  package marker
+    data_collection.py  (54)  Negative-donation schema (pydantic), automated_screener and signature
+  governance/
+    __init__.py  (0)  package marker
+    admin_store.py  (503)  Mission Control queries; DETAIL_KEYS allow-list for audit details
+    audit.py  (333)  AgentAuditLog and AgentState writes (Clause 6); executionMeta
+    audit_report.py  (150)  The COO's audit report
+    ceo_notifications.py  (151)  CEO notifications for critical decisions
+    claude_client.py  (152)  Immune tier 3: one Claude Haiku judgment, fallback SAFE 0.5
+    conflict_audit.py  (83)  Audit trail for cross-agent conflicts
+    conscious_audit.py  (71)  Audit trail for the Conscious Layer
+    console_store.py  (83)  Founder console database reads
+    coo_governance.py  (41)  evaluate_negative_donation: COO scoring and payout rule for the negative-donation flow
+    cost_governance.py  (282)  In-memory spend ledger, budgets and off switch for the immune tiers
+    council_store.py  (191)  CouncilSessionLog and CouncilTurnLog access
+    db.py  (194)  pg8000 access, boot guard (D4), run and transaction helpers
+    donation_store.py  (178)  Negative-donation staging and payout ledger writes
+    emotional_memory_store.py  (158)  Per-user emotional memory counts (no message text)
+    farm_records.py  (89)  Read-only role-scoped access to FarmRecord
+    fetch_queue.py  (218)  The COO's fetch queue
+    graphify_safeguards.py  (158)  Egress safeguard: checks Graphify commands so company code never leaves the machine
+    immune_guardrails.py  (245)  Immune system: injection check, output validation, spend meter
+    immune_normalize.py  (163)  Text normalisation (look-alikes, leetspeak, base64) and extra strong rules
+    immune_review.py  (135)  Immune oversight read side for the COO
+    immune_routing.py  (270)  Which messages reach which immune tier (Qwen, Claude, Haiku)
+    ingestion_audit_store.py  (96)  IngestionAudit reads and writes
+    internal_rag_access.py  (50)  Access control for the internal RAG (tier 4 only)
+    internal_rag_approval.py  (313)  Walled Garden approval workflow (in-memory proposals)
+    internal_rag_ingestor.py  (208)  Century Internal RAG ingestion and query (Pinecone namespace)
+    kill_switch.py  (238)  Kill, restore and reset an agent (Clause 15)
+    learned_state_store.py  (120)  MemoryRule and SourceReliability reads and writes (PR #94)
+    operations_log.py  (178)  COO operations log and the Operations Summary for the CEO (operational_review on the audit row)
+    prediction_store.py  (255)  Prediction table reads and writes
+    qwen_client.py  (518)  Qwen clients: routing screen, coder, qwen4-max; breaker and spend caps
+    rate_limit.py  (135)  Sliding-window limiters (cross-check pairs, Dr. Aqua)
+    red_team_prompts.py  (138)  38 adversarial and benign prompts for the red teamer
+    routing_audit.py  (257)  Audit rows for routing tiers, thresholds, tier 4, internal RAG
+    routing_optimizer.py  (185)  Adaptive confidence thresholds for immune tiers 2 and 3
+    scenario_audit.py  (69)  Audit trail for scenario runs
+    scoring.py  (127)  Automatic constitutional score (1 to 100)
+    strategic_framework.py  (141)  Looks up curated Sun Tzu and Mohist principles (strategic_principles namespace) by meaning
+    strategy_store.py  (261)  ApprovedStrategies: the learning loop's memory
+    task_events.py  (110)  Automatic audit trail of an executive task's life (plan_submitted, coo_decision, ...)
+    tech_literature_ingest.py  (399)  Tech literature source fetchers and Haiku processing
+    tech_literature_store.py  (237)  Pinecone store for tech literature
+    tier4_classifier.py  (352)  Tier 4 complexity classifier (qwen4-max or Opus) and Opus price
+    tone_polisher.py  (320)  Universal tone polisher (one Haiku call per answer, flag-gated)
+  memory/
+    __init__.py  (0)  package marker
+    controller.py  (1218)  DEFINITIVE executives' memory controller (shadow): read and write gates, salience, confidence, review
+    handles.py  (52)  Citation handles [M#] for epistemic memory
+  models/
+    __init__.py  (0)  package marker
+    conflict.py  (63)  Conflict records
+    conscious.py  (56)  Conscious Layer records
+    donation.py  (132)  Negative-donation staging record and payout rules
+    ingestion_audit.py  (61)  IngestionAudit record
+    prediction.py  (75)  Prediction record
+    scenario.py  (119)  Scenario modelling records
+    tech_literature.py  (29)  Tech literature record
+  orchestration/
+    __init__.py  (0)  package marker
+    agent_registry.py  (122)  Router's agent table (capabilities, default model, max_tier, cost_weight, tools)
+    chief_of_staff.py  (1022)  THE orchestrator: orchestrate_request (classify, route, limit, optimize, gate memory, execute, synthesize)
+    conflict_detector.py  (359)  Cross-agent epistemic conflict detection (flag-gated)
+    conscious_layer.py  (140)  Conscious Layer coordinator (sentiment, tone, feedback)
+    coverage_tracker.py  (156)  Counts documents per knowledge domain (IngestedSource), finds under-served domains
+    domain_registry.py  (357)  The seven fetch domains and the curated sources trusted for each
+    epistemic_tagger.py  (141)  Tags a fetched URL with source kind and reliability (pure code)
+    feedback_tracker.py  (61)  Detects thanks or wrong in the next message (phrases, no model)
+    fetch_orchestrator.py  (467)  Fetch orchestrator (daily cycle, full sweep)
+    fetch_scheduler.py  (124)  48-hour fetch job started from main.py
+    gaussian_optimizer.py  (378)  Tunes RAG and memory parameters per tier and query type (state in backend/var)
+    internal_knowledge.py  (91)  Internal RAG context for tier-4 agents
+    llm_executor.py  (442)  Orchestrator LLM loop, kill-switch read, THINKING_BY_TIER
+    memory_controller.py  (863)  Policy layer over memory/controller.py: write gate, rules, predictions, source weights
+    optimization_engine.py  (1112)  24-hour learning job, ParamStore, PgParamStore, constraint tightening
+    orchestration_ledger.py  (266)  Per-run cost ledger and PRICING table
+    orchestrator_agent.py  (497)  Orchestrator V1.1 (keyword classifier) used by consultation and executor; TIER_HIERARCHY
+    parallel_executor.py  (410)  Parallel execution of decomposed sub-tasks
+    proposal_automator.py  (90)  Background COO routing of Walled Garden proposals
+    rag_retriever.py  (149)  Curated platform-architecture RAG (Pinecone namespace platform_architecture)
+    scenario_modeler.py  (543)  Monte Carlo what-if modelling (flag-gated)
+    sentiment_detector.py  (150)  Haiku sentiment classifier (flag-gated)
+    shared_context.py  (240)  Per-user, per-run whiteboard
+    strategic_layer.py  (139)  Strategic principles and tone polisher wiring (flag-gated)
+    synthesizer.py  (298)  One-call synthesis with code-built confidence
+    tone_adjuster.py  (100)  Tone block appended to executive prompts
+  prompts/
+    __init__.py  (0)  package marker
+    cao_prompt.py  (140)  CAO system prompt
+    chat_style.py  (179)  Chat reply prompts for the executives
+    cmo_prompt.py  (155)  CMO system prompt
+    communication_protocol.py  (103)  Shared human-touch protocol and zero-friction text
+    consult_prompts.py  (33)  Consultation sub-task prompts
+    coo_prompt.py  (164)  COO system prompt
+    cos_prompt.py  (42)  CoS system prompt
+    council_prompts.py  (121)  Council turn prompts
+    cso_prompt.py  (115)  CSO system prompt
+    cto_prompt.py  (239)  CTO system prompt
+    exec_tools_prompt.py  (94)  Prompt text for the executives' read tools
+    persona.py  (288)  Shared voice and scope directives; CTO engineer prompt
+    response_style.py  (99)  Balanced conversational style block
+    role_protocols.py  (64)  Communication protocol and zero friction for CAO, COO, CMO
+  rag/
+    __init__.py  (12)  package marker
+    document_processor.py  (461)  Document processing and chunking
+    embeddings.py  (89)  OpenAI text-embedding-3-small
+    ingestion.py  (84)  End-to-end ingestion for the CLI scripts
+    knowledge_retriever.py  (315)  Per-agent retrieval from knowledge_base with agent_access_list
+    retrieval.py  (203)  Retrieval for the CAO
+    vector_db.py  (227)  Pinecone store
+    web_ingest.py  (228)  ingest_to_rag: put one public web page into the knowledge base (only the COO's fetch queue calls it)
+    web_search.py  (144)  Tavily search with Wikipedia fallback
+```
+
+Sources: a walk of `backend/app/` (215 files) checked against `docs` of each module, `backend/scripts/`, `backend/tests/`, `.github/workflows/`, `render.yaml`, `git show origin/main~1` (the pre-PR #94 line counts), Doctrine Appendix B.
+
+## 14. What's Built / What's Next
+
+References are PR numbers and short hashes from `git log origin/main` (squash merges end in `(#NN)`; dates are commit dates). Every hash below was looked up with `git log`.
+
+### 14.1 ✅ Live features (merged to `main`)
+
+| Feature | Reference | State |
+|---|---|---|
+| Memory Controller prerequisites: user-tier plumbing, CEO probation review path, learned state in Postgres, CTO event-loop protection | PR #94 (`4de48cb`, Dec 18) | Merged. Production still `MEMORY_CONTROLLER_MODE=shadow`. The `MemoryRule` and `SourceReliability` migration is NOT confirmed applied to production (`TODO: verify`) |
+| Orchestration ledger priced per million tokens (Haiku 0.10 / 0.50, Sonnet 2.00 / 10.00) | PR #93 (`ab1187e`, Dec 18) | Merged. `ENABLE_ORCHESTRATION_COST_TRACKING` off |
+| Orchestration cost tracking: per-run ledger, `orchestration_plan` audit row, CoS cost-report loop | PR #92 (`b439540`, Dec 18) | Merged. Off by default, not in `render.yaml` |
+| Proposal Automator, COO-only, with the decision logged | PR #83 (`3aaede0`), runtime fixes #84 to #87, tool instruction and decision log #89 to #91 (Dec 17) | Merged. `PROPOSAL_AUTOMATOR_ENABLED` is not in `render.yaml`; whether it runs in production: `TODO: verify` |
+| Walled Garden governance and Century Internal RAG; hybrid immune routing (Qwen, Claude, optimizer, cost governance) | PR #77 (`93751db`, Dec 15) | Merged. Immune tiers off by default |
+| Human-touch communication, CAO statutory obligations, audience-aware delivery | PR #78, #79, #80 (Dec 16) | Merged |
+| Audit-verified build status and live verification notes (docs) | PR #81, #82, #88 (Dec 17) | Merged |
+| Conscious Layer, COO immune oversight, light immune system, scenario modelling, conflict detection, CTO emergency response, Cyber Defender | merge commits for PR #75 (`7c466b2`, Dec 12) and PR #76 (`3519178`, Dec 13) | Merged. Every flag off by default |
+| Chief of Staff orchestration layer enabled in production (CAO, COO, CMO, CSO, CTO endpoints) | `df3805d` (Dec 11) | Live. Master and four endpoint flags `true`; Dr. Aqua flag `false` |
+| Optimizer 24 h learning job scheduled | `a3f4846` (Dec 12) | `ORCHESTRATION_OPTIMIZER_SCHEDULE` is `true` in `render.yaml` |
+| Predictions in Postgres (replacing the ephemeral JSON file) | `a34bf56` (Dec 12) | Merged. Production `Prediction` migration: `TODO: verify` |
+| 10-day scheduled fetcher; COO prioritizer in the sustainable fetcher | `aa05280`, `94d0a59` (Dec 11) | Cron job `caip-sustainable-fetcher` in `render.yaml` |
+| Dr. Aqua airlock (server tier, rate limit, Haiku only) | `f0d1ac2` (Dec 9) | Merged |
+| Boardroom execution path (dual key, COO quality gate, CEO approval) | `172dd06` (Dec 9) | Merged |
+| CSO agent | `08c3b12` (Dec 5) | Merged |
+| Memory controller in shadow mode, `promote_memory`, decision report | `d6a55d4` (Dec 3) | Merged. Shadow only |
+| AI Executive Council protocol | `226f9ba` (Nov 10) | Merged |
+
+### 14.2 🚧 In progress or built but gated off
+
+| Item | Why it is not live | Next step |
+|---|---|---|
+| `MEMORY_CONTROLLER_MODE=enforce` | Production runs shadow. No real traffic has been read through the report | Apply the PR #94 migration to a Neon branch, deploy, confirm the "tables do not exist" warning is gone, read `scripts/memory_decision_report.py` on real traffic, set `INTERNAL_CEO_KEY` where the review endpoints are used, then consider `enforce` |
+| Immune system (all tiers) | `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING` off. Qwen base URL, model id and prices unverified. `EXPECTED_TOKENS` uncalibrated | Verify Qwen config, turn on in staging first |
+| Conflict detection, scenario modelling, conscious layer, strategic layer | Flags off | Turn on one at a time in one environment |
+| Orchestration cost tracking in production | Flag off. Opus is priced at Sonnet rates (understated by half) | Add `claude-opus-5-5` to `PRICING`, set the flag, run one query and check the `cost` key and the audit row |
+| `COO_AUTO_APPROVAL` | Shipped `off`. While off the COO cannot approve or reject a task or a hotfix | Owner decision |
+| Dr. Aqua through the Chief of Staff | `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` by decision | Enable after observing the internal endpoints |
+| Epistemic and predictive memory for end users | Policy rows have no end-user call site; no code inserts `FarmRecord` rows | Wire the policy; decide where measured outcomes come from |
+| Gaussian optimizer state, `constraints`, `rag_config`, `memory_config` | JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy | Move off the ephemeral disk |
+| Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded) | `TODO: verify` against current code before acting |
+| Full test-suite failures | 58 failures and 4 errors in the last full run, not traced | Trace them; isolate the API key in the flaky tests |
+
+### 14.3 📋 Backlog
+
+| Item | Source |
+|---|---|
+| Per-user episodic memory and a "digital twin" (needs a user or tenant column on `ExecutiveMemory`) | SaaS Brief 3.2, Doctrine 7.3 |
+| HTTP path for the CEO's final approval of a high-sensitivity document (`ceo_agent.py` is unreachable) | Doctrine 4.5, `agents/ceo_agent.py` |
+| CAO automation in the proposal automator (Phase 2); atomic claim of a proposal (two instances can double-route) | `proposal_automator.py`, Doctrine Review S7 |
+| Persist the proposal store (`_PROPOSALS` is in memory) | `governance/internal_rag_approval.py` |
+| Add `orchestration_plan` to `admin_store.DETAIL_KEYS` so its cost shows in `GET /api/admin/audit` | Section 10.4 |
+| Wrap `main.py::_start_optimization_job` in `try/except`; configure logging once at startup | Sections 1 (Law 6) and 12.6 |
+| Persist immune thresholds and statistics (reset on restart) | `governance/routing_optimizer.py` |
+| Decide fail-closed versus a degraded mode when the immune screen cannot run | Doctrine Review D4 |
+| Route fetched web content through COO review, or record it as an exception to Law 5 | Doctrine Review C4 |
+| Screen the direct executive endpoints with the immune system | Section 5.2 |
+| Sync the ledger to `cost_governance`, or decide not to | Section 10.2 |
+| Subscription billing, mobile app, third-party API, white label, multi-language, IoT, voice, VIM, 5 to 10 year forecasts | SaaS Brief 7, Doctrine Appendix A |
+| Apply the `Prediction` and PR #94 migrations to production and confirm | Owner-only |
+| Schedule the red team, dependency scan and secret audit (all run by hand) | Section 7.1 |
+| Add a `.gitattributes` for line endings and a PR template under `.github/` | Doctrine Review (nice to have), section 11.3 |
+
+### 14.4 Open design decisions (owner)
+
+Taken from the Doctrine Review; none is decided in code.
+
+| # | Decision | Where the code stands today |
+|---|---|---|
+| D1 | Who signs off deploys: COO, a human, or both | A person always merges; the COO's authority tools are off |
+| D2 | Which memory controller stays | `memory/controller.py` is definitive (this manual treats it so); the orchestration module is its policy layer. Not merged |
+| D3 | How much the COO reviews | The COO reviews consultation memos and delegated tasks, not every answer |
+| D4 | What happens when the immune screen cannot run | Fails open for Haiku errors |
+| D5 | Whether anything learned from one farm may help another | Rules are per owner; only the pool owner has data |
+| D6 | When a human vet or biologist must step in | The CAO states notifiable disease and statutory duties plainly (`prompts/role_protocols.py`); no escalation rule beyond the CEO-only triggers |
+
+### 14.5 Maintaining this manual
+
+- Update this file in the same PR as the change, and add a line to the changelog.
+- When a section cites a file or function, re-check it with a search before editing the claim. Mark anything you cannot check `TODO: verify`.
+- Keep the file under 3000 lines (it is about 1,000 today). If it grows past that, move sections 12 and 13 to `SYSTEM_MANUAL_APPENDIX.md`.
+- Never add a secret, a database URL or a key. Names, defaults and purposes only.
+- Update "Last-Verified Commit" in section 0 only after re-verifying the sections that changed.
+
+Sources for section 14: `git log origin/main` (hashes, dates, PR numbers), `render.yaml`, `backend/.env.example`, the 2026-12-16 audit notes carried over from the previous `PROJECT_CONTEXT.md`, Doctrine Appendix A and the Doctrine Review.
+
+---
+
+## Changelog
+
+Newest first. One line per change to THIS manual. Add a line in the same PR as the change it records.
+
+| Date | Version | Verified at | Change |
+|---|---|---|---|
+| 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code and docs that still name `PROJECT_CONTEXT.md` were left unchanged; they are listed below |
+
+### Known follow-ups created by the rename (not changed in this commit)
+
+These files still name `PROJECT_CONTEXT.md`. Nothing fails, but the reference is now dead. Each is a code change, so each belongs in its own PR, not in a docs commit.
+
+| File | What it does with the name | Effect of the rename |
+|---|---|---|
+| `backend/app/agents/exec_tools.py` | `BRAND_PREFIXES` lets the CMO's `read_brand_file` read `project_context.md`; `BRAND_RULE_FILES` counts reading it as "brand rules read" | The CMO can no longer read that file (it is gone). The "brand rules read" check can still pass by reading `backend/app/prompts/cmo_prompt.py`, the other accepted file |
+| `backend/app/prompts/exec_tools_prompt.py` | Tells the CMO to read the brand rules in `cmo_prompt.py` or `PROJECT_CONTEXT.md` | The model may try the dead path and get a file-not-found result |
+| `backend/app/agents/exec_checks.py` | Failure message names `PROJECT_CONTEXT.md` | Wording only |
+| `backend/app/agents/hotfix_io.py` | `COPY_FILES` lists `PROJECT_CONTEXT.md` for the hotfix sandbox copy | Harmless: the copy loop skips a file that does not exist (`is_file()` check) |
+| Comments and docstrings | `agents/cao_agent.py`, `agents/dr_aqua.py`, `agents/plan_checks.py`, `api/security.py`, `prompts/cao_prompt.py`, `prompts/cmo_prompt.py`, `render.yaml`, `frontend/src/proxy.ts`, `backend/.env.example` and several tests and design docs | Stale pointers only. Section numbers they cite (for example "Section 4", "Section 11", "Section 28") refer to the OLD file |
+| `backend/tests/test_executive_capability.py` | Uses `project_context.md` as a name inside a fake repository | Unaffected (it never reads the real file) |
+
+Suggested follow-up PR: point the CMO's brand-rule files at `SYSTEM_MANUAL.md`, or drop the name from `BRAND_PREFIXES` and `BRAND_RULE_FILES`, and update the prompt text. Note that `exec_tools.py` is on the hotfix core-infrastructure list (`hotfix_support.CORE_INFRASTRUCTURE`), so an agent may not patch it; a person must.
