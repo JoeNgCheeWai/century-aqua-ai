@@ -28,7 +28,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-# Wording the real model refused in the Boardroom (see PROJECT_CONTEXT.md, "The refusal outage"): a request to hide its reasoning.
+# Wording the real model refused in the Boardroom (see the retired project-context file, "The refusal outage", in git history at 4de48cb): a request to hide its reasoning.
 REFUSED_WORDING = ("private working", "behind a toggle", "your private", "keep this secret", "hide your")
 MIN_KEPT_FRACTION = 0.5  # an existing file may not shrink below this fraction of what was read
 SHRINK_FLOOR_CHARS = 600  # smaller files may legitimately be rewritten short

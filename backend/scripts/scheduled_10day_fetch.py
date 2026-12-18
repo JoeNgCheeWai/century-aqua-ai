@@ -23,7 +23,7 @@ raising an exception never stops the other two (see _fetch_common.run_fetch_doma
 
 LOGGING. Every run appends to backend/logs/10day_fetch.log (created if missing): a UTC timestamp on every
 line, a per-domain summary, and a final day summary with totals. The log is plain text, append-only, and safe
-to tail while a run is in progress (see the "Monitor" section in PROJECT_CONTEXT.md task notes / the README
+to tail while a run is in progress (see the "Monitor" section in the retired project-context file's task notes (git history at 4de48cb) / the README
 printed by --help).
 
 Exit codes: 0 the day (or the whole schedule) completed with no domain reporting a paper failure; 1 at least

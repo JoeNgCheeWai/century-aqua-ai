@@ -247,7 +247,7 @@ class CorpusStructureTests(unittest.TestCase):
 
     def test_the_ch6_cto_mapping_does_not_claim_daily_red_teaming(self):
         text = next(e for e in self.corpus if e["id"] == "sun_tzu_ch6_expert_defense")["business_mapping"]["CTO"].lower()
-        self.assertNotIn("daily", text)  # the red-team script is run by hand today (PROJECT_CONTEXT.md): the corpus must not say otherwise
+        self.assertNotIn("daily", text)  # the red-team script is run by hand today (SYSTEM_MANUAL.md, Section 7.1): the corpus must not say otherwise
 
 
 class IngestCase(unittest.TestCase):

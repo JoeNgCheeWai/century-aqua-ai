@@ -74,7 +74,7 @@ COO_TOOLS_PROMPT = ("YOUR READ-ONLY TOOLS (an exception to the 'no tools' rule a
                     + _RULES + "\n" + _REQUEST + "\n\n" + COO_QUEUE_PROMPT + "\n\n" + MEMORY_PROMPT)
 CMO_TOOLS_PROMPT = ("YOUR READ-ONLY FILE TOOLS (besides generate_image; they only READ)\n"
                     "- read_brand_file: brand documents, past copy, site components and public asset names. - diagnose_asset_request: why an asset was rejected and which brand rule failed.\n"
-                    "Read the brand rules (backend/app/prompts/cmo_prompt.py or PROJECT_CONTEXT.md) before you propose copy, and read an EXISTING file before you propose to change it. "
+                    "Read the brand rules (backend/app/prompts/cmo_prompt.py or SYSTEM_MANUAL.md) before you propose copy, and read an EXISTING file before you propose to change it. "
                     "A brand-new file needs no read. Never state a performance figure or comparison you cannot source.\n"
                     + _RULES.replace("never propose a change to, or rest a recommendation on, something you have not READ", "never change an existing file you have not READ")
                     + "\nYour authorization_request and execution_plan keep their existing shape; list the files you read in \"targets\"."

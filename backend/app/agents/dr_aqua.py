@@ -49,7 +49,7 @@ SYSTEM_PROMPT = persona_block("dr_aqua") + "\n\n" + _CORE_PROMPT + "\n\n" + styl
 # request, so the public agent can never be moved to Sonnet or Opus by a setting or a caller. The suffix only ADDS rules (no "I don't know", a closing confidence line) after the
 # unchanged prompt above; with airlock off (every existing caller, including POST /api/chat) the request is exactly what it always was.
 DR_AQUA_MODEL = "claude-haiku-5-5"
-DR_AQUA_MAX_TOKENS = 1500  # above the registry's 1000: a Haiku reply that spends some tokens on hidden reasoning was cut off at 1000 (PROJECT_CONTEXT.md). The 300-word rule still keeps answers short.
+DR_AQUA_MAX_TOKENS = 1500  # above the registry's 1000: a Haiku reply that spends some tokens on hidden reasoning was cut off at 1000 (SYSTEM_MANUAL.md, Section 12.5). The 300-word rule still keeps answers short.
 AIRLOCK_SUFFIX = """
 
 PUBLIC AIRLOCK RULES (these add to the rules above and change none of them)

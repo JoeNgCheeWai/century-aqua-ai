@@ -1274,19 +1274,18 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
-| 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code and docs that still name `PROJECT_CONTEXT.md` were left unchanged; they are listed below |
+| 2026-12-18 | 1.0 | `4de48cb` | Dead references to `PROJECT_CONTEXT.md` updated in 20 files (code, tests, `render.yaml`, `backend/.env.example`, `frontend/src/proxy.ts`). Live lookups now name `SYSTEM_MANUAL.md` (the CMO's `read_brand_file` allow-list and brand-rules check in `agents/exec_tools.py`, the CMO prompt text, the hotfix sandbox copy list). Comments that cited a section of the OLD file now say so and point at git history (`4de48cb`). No logic changed |
+| 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code that named `PROJECT_CONTEXT.md` was fixed in the next commit (the second row below) |
 
-### Known follow-ups created by the rename (not changed in this commit)
+### Old-name references that were deliberately left alone
 
-These files still name `PROJECT_CONTEXT.md`. Nothing fails, but the reference is now dead. Each is a code change, so each belongs in its own PR, not in a docs commit.
+These still say `PROJECT_CONTEXT.md` because they are records of what was true when they were written, or are not source code. Editing them would make them wrong.
 
-| File | What it does with the name | Effect of the rename |
-|---|---|---|
-| `backend/app/agents/exec_tools.py` | `BRAND_PREFIXES` lets the CMO's `read_brand_file` read `project_context.md`; `BRAND_RULE_FILES` counts reading it as "brand rules read" | The CMO can no longer read that file (it is gone). The "brand rules read" check can still pass by reading `backend/app/prompts/cmo_prompt.py`, the other accepted file |
-| `backend/app/prompts/exec_tools_prompt.py` | Tells the CMO to read the brand rules in `cmo_prompt.py` or `PROJECT_CONTEXT.md` | The model may try the dead path and get a file-not-found result |
-| `backend/app/agents/exec_checks.py` | Failure message names `PROJECT_CONTEXT.md` | Wording only |
-| `backend/app/agents/hotfix_io.py` | `COPY_FILES` lists `PROJECT_CONTEXT.md` for the hotfix sandbox copy | Harmless: the copy loop skips a file that does not exist (`is_file()` check) |
-| Comments and docstrings | `agents/cao_agent.py`, `agents/dr_aqua.py`, `agents/plan_checks.py`, `api/security.py`, `prompts/cao_prompt.py`, `prompts/cmo_prompt.py`, `render.yaml`, `frontend/src/proxy.ts`, `backend/.env.example` and several tests and design docs | Stale pointers only. Section numbers they cite (for example "Section 4", "Section 11", "Section 28") refer to the OLD file |
-| `backend/tests/test_executive_capability.py` | Uses `project_context.md` as a name inside a fake repository | Unaffected (it never reads the real file) |
+| File | Why it is left |
+|---|---|
+| `backend/docs/capability_audit.md` | A dated audit: it quotes what the old file said |
+| `backend/docs/mission_control_apis_design.md` | A design note: it asks for edits to the old file that were made there |
+| `backend/docs/prompt_caching_design.md` | Cites a figure the old file held (a system prompt near 7,500 tokens) |
+| `backend/docs/dr_aqua_airlock.diff` | A recorded patch. Changing its text would stop it describing the patch it records |
 
-Suggested follow-up PR: point the CMO's brand-rule files at `SYSTEM_MANUAL.md`, or drop the name from `BRAND_PREFIXES` and `BRAND_RULE_FILES`, and update the prompt text. Note that `exec_tools.py` is on the hotfix core-infrastructure list (`hotfix_support.CORE_INFRASTRUCTURE`), so an agent may not patch it; a person must.
+Check: `git grep -n -i project_context -- backend/app` returns nothing.

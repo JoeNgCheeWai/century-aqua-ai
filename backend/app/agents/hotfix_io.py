@@ -31,7 +31,7 @@ from app.agents import hotfix_support as hs
 # What the real tests read besides backend/app: found by running the CTO's own test files in a copy (the first live run failed on backend/docs/cto_rules.md). About 2 MB in all. The frontend folders are
 # included because some backend tests check them (Prisma schema, mission-control files). Secrets are never copied: _IGNORE drops every .env* file, and .env.example files are added by name below.
 COPY_DIRS = ("backend/app", "backend/tests", "backend/scripts", "backend/docs", "frontend/prisma", "frontend/src", ".github")
-COPY_FILES = ("backend/requirements.txt", "backend/.env.example", "frontend/.env.example", "backend/Dockerfile", "backend/.dockerignore", "render.yaml", "vercel.json", "PROJECT_CONTEXT.md")
+COPY_FILES = ("backend/requirements.txt", "backend/.env.example", "frontend/.env.example", "backend/Dockerfile", "backend/.dockerignore", "render.yaml", "vercel.json", "SYSTEM_MANUAL.md")
 AFFECTED_TIMEOUT_SECONDS = 300  # 5 minutes
 FULL_TIMEOUT_SECONDS = 1500  # the whole suite took about 13 minutes when this was written, so 5 minutes would make a full run always time out
 OUTPUT_TAIL_BYTES = 200_000

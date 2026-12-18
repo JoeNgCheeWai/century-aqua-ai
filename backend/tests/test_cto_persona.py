@@ -125,7 +125,7 @@ class TheOldNoToolsWordingWasCorrectedNotLeftContradictingTests(unittest.TestCas
     def test_the_prompt_keeps_at_least_400_tokens_of_headroom_for_epistemic_memory_and_future_features(self):
         # chore/trim-cto-prompt-v2 cut the prompt to about 15,200 estimated tokens (from 16,285 after the RESPONSE FORMAT block) to leave room for Tier 3 epistemic
         # memory. This guard stops it creeping back: a new instruction has to fit in the space left, or something redundant has to be cut first. Estimated at
-        # 4 characters a token (the real input is roughly twice that once history, memory notes and tool schemas are added: see PROJECT_CONTEXT.md).
+        # 4 characters a token (the real input is roughly twice that once history, memory notes and tool schemas are added: see the retired project-context file in git history at 4de48cb).
         # 15200 -> 15300 for the cto_rules.md directive (about 59 tokens; see tests/test_cto_constraints.py). The prompt was 5 tokens under the old figure, so any
         # honest line needed this. I did not try to trim other text to make room. The hard ceiling above (16500) is unchanged. Still a ceiling, not a target.
         # 15300 -> 15600 when the directive was replaced by the six critical rules themselves (CTO_CRITICAL_RULES, 241 words, about 385 tokens; the directive was 59), so the

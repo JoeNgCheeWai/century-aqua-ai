@@ -85,7 +85,7 @@ services:
       # Chief of Staff for an execution plan and the CTO enforces its tool-round cap and its disabled/allowed tools; the plan is recorded in AgentAuditLog.executionMeta
       # (chief_of_staff). The model recommendation and the token cap are only LOGGED in this phase. Read on every request: set it to "false" in the Render dashboard
       # to switch the pilot off at once, no redeploy or restart. If the Chief of Staff fails, the CTO answers exactly as it does with this off.
-      # ENABLED (2026-12-11): the strategic decision to bring the orchestration layer live. See PROJECT_CONTEXT.md, "What's Next", for the rationale and the fallback story.
+      # ENABLED (2026-12-11): the strategic decision to bring the orchestration layer live. See SYSTEM_MANUAL.md, Section 14.1, for the rationale and the fallback story.
       - key: ENABLE_CHIEF_OF_STAFF
         value: "true"
       # The Great Wiring: POST /api/cao, /api/coo, /api/cmo and /api/cso call the Chief of Staff (plan-only) only when ENABLE_CHIEF_OF_STAFF above AND the endpoint's own flag are on.

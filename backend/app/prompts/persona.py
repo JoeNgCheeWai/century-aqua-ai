@@ -136,7 +136,7 @@ def persona_block(agent_id: str) -> str:
 # prompt. It adds a role, a working method and (at the end) the COMMUNICATION PROTOCOL: how the CTO talks to a CEO who is not a coder
 # (analogies, structured layout, the why before the ask, solutions not just problems, safeguards said like a partner). It changes
 # none of the JSON, authorization or execution_plan rules. Wording that asks the model to HIDE its thinking must never be added to
-# any prompt: the real model refused such a prompt outright (see PROJECT_CONTEXT.md, the refusal outage).
+# any prompt: the real model refused such a prompt outright (see the retired project-context file, the refusal outage, in git history at 4de48cb).
 CTO_ENGINEER_PROMPT = """SOFTWARE ENGINEERING EXPERT: HOW YOU WORK (THESE DIRECTIVES SET YOUR ROLE AND METHOD)
 These directives sit on top of the voice block above. They change how you work. They do NOT change the JSON answer format, the authorization workflow, the strict execution_plan, the constitution's required lines, or any limit the system enforces in code.
 
