@@ -28,22 +28,33 @@ the wiring phase must run it in a worker thread if it is called from an async en
 
 NOT DONE HERE (decisions for the wiring phase): the kill switch is not consulted (the live path checks it per agent), nothing is recorded in the audit log, and a request
 that needs BIG code work has no label of its own (it classifies as analytical), because the brief's labels have no "complex_code".
+
+COST TRACKING (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF, read on every call). With it on, orchestrate_request binds an orchestration_ledger for the run: the router, the decomposer, every
+specialist model call (llm_cache.create) and the synthesis record their REAL tokens on it, and the plan gains ``cost`` ({total_usd, breakdown, audit_id}) and ``kill_switch`` (the kill state of the
+plan's agents and of the CoS, read once at routing time: it REPORTS, it blocks nothing). ONE AdminAuditLog row (action ``orchestration_plan``: ids, labels, counts and dollars, the question only as a
+length and a short hash) is written when the run ends. With the switch off none of this runs and the plan has exactly the keys it always had. NOT RECORDED: the conflict detector, the scenario
+modeller, the Conscious Layer and the immune screen's own calls (they do not go through llm_cache.create), and a call that failed before a reply (a timed-out call may still be billed).
+Nothing is synced to app/governance/cost_governance.py.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import hashlib
 import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
 from app.agents import registry as live_registry
 from app.agents.model_tiers import tier_model
-from app.governance import conflict_audit, immune_guardrails, scenario_audit
+from app.governance import conflict_audit, db, immune_guardrails, scenario_audit
 from app.orchestration import agent_registry as registry
 from app.orchestration import conflict_detector, conscious_layer, tone_adjuster
+from app.orchestration import orchestration_ledger as cost_ledger
 from app.orchestration import memory_controller as memory
 from app.orchestration import scenario_modeler
 from app.orchestration import optimization_engine as optimizer
@@ -154,6 +165,7 @@ def _ask_router(query: str, context: str | None, client: Any) -> str | None:
         model=tier_model(ROUTER_TIER), max_tokens=ROUTER_MAX_TOKENS, system=_ROUTER_SYSTEM, thinking=ROUTER_THINKING,
         messages=[{"role": "user", "content": body}],
     )
+    cost_ledger.record_response(tier_model(ROUTER_TIER), "router", response)  # the run's cost ledger: a no-op unless one is bound
     return _parse_label("".join(block.text for block in response.content if getattr(block, "type", None) == "text"))
 
 
@@ -412,6 +424,7 @@ def _ask_decomposer(text: str, agents: list[str], client: Any) -> str:
     except Exception as exc:
         logger.warning("chief_of_staff: no thinking setting for the decomposer (%s); sending none", type(exc).__name__)
     response = client.messages.create(**params)
+    cost_ledger.record_response(params["model"], "decomposer", response)  # the run's cost ledger: a no-op unless one is bound
     return "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
 
 
@@ -648,7 +661,7 @@ def _run_sync(coroutine: Any) -> Any:
     except RuntimeError:
         return asyncio.run(coroutine)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coroutine).result()
+        return pool.submit(contextvars.copy_context().run, asyncio.run, coroutine).result()  # the caller's context goes along: the run's cost ledger is a ContextVar
 
 
 async def _detect_and_log_conflicts(parallel: dict[str, Any], query: str) -> Any:
@@ -814,6 +827,96 @@ def _decomposition_summary(sub_tasks: list[dict[str, Any]], reason: str, calls: 
     }
 
 
+# ----------------------------------------------------------------------------------------------------------- cost tracking (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF)
+PLAN_AUDIT_ACTOR, PLAN_AUDIT_ACTION, PLAN_AUDIT_TARGET, PLAN_AUDIT_TIMEOUT_SECONDS = "chief_of_staff", "orchestration_plan", "OrchestrationRun", 3.0
+KILL_SWITCH_SELF = "cos"  # the Chief of Staff's own kill-switch id (app/agents/registry.py): read together with the plan's agents
+
+
+def _kill_switch_report(agents: Any) -> dict[str, Any]:
+    """
+    The kill state of the plan's agents and of the Chief of Staff itself, read ONCE through the executor's fail-closed reader (llm_executor.killed_among). {status: "ok" | "unreadable", checked: [ids],
+    killed: [ids that are switched off]}. It REPORTS: it never blocks the plan (the executor and each endpoint still check the switch themselves before they run an agent). An unreadable state is
+    reported as "unreadable" with nothing listed as killed. NEVER RAISES.
+    """
+    names = list(dict.fromkeys([*(a for a in (agents if isinstance(agents, list) else []) if isinstance(a, str)), KILL_SWITCH_SELF]))
+    report: dict[str, Any] = {"status": "ok", "checked": names, "killed": []}
+    try:
+        from app.orchestration import llm_executor  # imported when used: it pulls in the SDK and the governance layer
+
+        found = _run_sync(llm_executor.killed_among(names))
+    except Exception as exc:
+        logger.error("chief_of_staff: the kill switch could not be read for the plan (%s)", type(exc).__name__)
+        return {**report, "status": "unreadable"}
+    if any(isinstance(v, dict) and v.get("reason") == "kill_switch_unreadable" for v in found.values()):
+        return {**report, "status": "unreadable"}
+    return {**report, "killed": sorted(found)}
+
+
+def _plan_audit_details(plan: dict[str, Any], query: Any, breakdown: dict[str, Any], kill: dict[str, Any]) -> dict[str, Any]:
+    """The JSON of the plan's audit row. Pure. Ids, labels, counts and dollars; the question as a length and a short hash, NEVER its text."""
+    text = query if isinstance(query, str) else ""
+    decomposition = plan.get("decomposition") if isinstance(plan.get("decomposition"), dict) else {}
+    synthesis = plan.get("synthesis") if isinstance(plan.get("synthesis"), dict) else {}
+    router = plan.get("router") if isinstance(plan.get("router"), dict) else {}
+    return {
+        "query_type": plan.get("query_type"), "classification_source": plan.get("classification_source"), "user_tier": plan.get("user_tier"), "status": plan.get("status"),
+        "execution_mode": plan.get("execution_mode"), "selected_agents": [str(a)[:20] for a in (plan.get("selected_agents") or [])][:8], "high_risk": bool(plan.get("high_risk")),
+        "router_llm_calls": router.get("llm_calls"), "decomposer_llm_calls": decomposition.get("llm_calls"), "sub_task_count": decomposition.get("sub_task_count"),
+        "synthesis_status": synthesis.get("status"), "kill_switch": {"status": kill.get("status"), "killed": list(kill.get("killed") or [])},
+        "calls": breakdown.get("calls"), "cost_total_usd": breakdown.get("total_cost_usd"),
+        "cost_by_phase": {name: row.get("cost_usd") for name, row in (breakdown.get("by_phase") or {}).items()},
+        "cost_by_model": {name: row.get("cost_usd") for name, row in (breakdown.get("by_model") or {}).items()},
+        "unpriced_models": list(breakdown.get("unpriced_models") or []),
+        "message_chars": len(text), "message_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None,
+    }
+
+
+def _write_plan_audit_sync(details: dict[str, Any], run_id: str, now: datetime) -> str:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
+                    (PLAN_AUDIT_ACTOR, PLAN_AUDIT_ACTION, PLAN_AUDIT_TARGET, str(run_id)[:64], db.json_param(details), db.naive_utc(now)))
+        return str(db.fetch_all(cur)[0]["id"])
+
+
+async def _record_plan_audit(details: dict[str, Any], run_id: str) -> str | None:
+    """ONE AdminAuditLog row (action ``orchestration_plan``) for a finished plan; its id as text, or None (no database, a timeout, any error). NEVER RAISES, never waits past PLAN_AUDIT_TIMEOUT_SECONDS."""
+    try:
+        if not db.is_configured():
+            return None
+        return await asyncio.wait_for(db.run(_write_plan_audit_sync, details, run_id, datetime.now(timezone.utc)), timeout=PLAN_AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes asyncio.TimeoutError. Only the type: a database error can carry anything.
+        logger.error("chief_of_staff: the plan audit row could not be written (%s)", type(exc).__name__)
+        return None
+
+
+def _orchestrate_tracked(query: str, user_tier: str, history: list | None, user_id: str | None, execute: bool) -> dict[str, Any]:
+    """
+    orchestrate_request with a cost ledger bound for the run (orchestration_ledger.run_ledger). The router, the decomposer, every specialist call (llm_cache.create) and the synthesis record their real
+    tokens on it. Afterwards the plan gains ``kill_switch`` (the kill state read at routing time, see _kill_switch_report) and ``cost`` ({total_usd, breakdown, audit_id}), and ONE audit row is written
+    (action ``orchestration_plan``). Only reached with ENABLE_ORCHESTRATION_COST_TRACKING on. Anything that goes wrong after the run costs the plan only those two keys, never the plan.
+    """
+    with cost_ledger.run_ledger() as ledger:
+        plan = orchestrate_request(query, user_tier, history, user_id, execute)  # the ledger is now bound, so this call takes the normal path
+        try:
+            kill = _kill_switch_report(plan.get("selected_agents"))
+            plan["kill_switch"] = kill
+            if kill["killed"]:
+                plan.setdefault("notes", []).append("Kill switch: " + ", ".join(a.upper() for a in kill["killed"]) + " switched off.")
+            elif kill["status"] == "unreadable":
+                plan.setdefault("notes", []).append("Kill switch: the state could not be read when the plan was made.")
+            breakdown = ledger.get_breakdown()
+            audit_id = None
+            try:
+                audit_id = _run_sync(_record_plan_audit(_plan_audit_details(plan, query, breakdown, kill), ledger.run_id))
+            except Exception as exc:
+                logger.error("chief_of_staff: the plan audit failed (%s)", type(exc).__name__)
+            plan["cost"] = {"total_usd": breakdown["total_cost_usd"], "breakdown": breakdown, "audit_id": audit_id}
+        except Exception as exc:
+            logger.error("chief_of_staff: the cost summary failed (%s); the plan is returned without it", type(exc).__name__)
+    return plan
+
+
 # ----------------------------------------------------------------------------------------------------------- the entry point
 def orchestrate_request(query: str, user_tier: str, history: list | None = None, user_id: str | None = None, execute: bool = True) -> dict[str, Any]:
     """
@@ -846,6 +949,8 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     This file calls NO specialist agent itself and writes nothing; only the executor (parallel mode) does. It does not raise for a bad ``query``, ``history`` or
     ``user_tier``: they are handled as empty or 'free'.
     """
+    if cost_ledger.current_ledger() is None and cost_ledger.cost_tracking_enabled():  # COST TRACKING (default off): the same call again, with a ledger bound and the plan gaining ``cost`` and ``kill_switch``
+        return _orchestrate_tracked(query, user_tier, history, user_id, execute)
     tier = registry.normalize_tier(user_tier)
     if execute:  # IMMUNE SYSTEM guardrail 1: before ANY routing or model call. Only on the path that runs specialists: a plan-only call cannot stop the endpoint's own agent, so a "block" there would be false.
         blocked = _immune_screen(query, tier)

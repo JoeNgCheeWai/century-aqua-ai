@@ -30,6 +30,11 @@ asyncio.to_thread and a task made inside a run DO inherit it. The calls of ONE r
 NOT HERE, ON PURPOSE: syncing to cost_governance. Recording an orchestration run's Qwen or Haiku spend there would count against the immune screen's daily and monthly budgets (a busy day could
 make production skip its Qwen and Claude screening tiers), and cost_governance has no slot for Sonnet. Which models to sync, if any, is the next step's decision: sync_to_governor is the placeholder.
 
+WIRING (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF, see cost_tracking_enabled): with it on, chief_of_staff.orchestrate_request binds a run_ledger() and its router, decomposer, the
+synthesizer and (through llm_cache.create) every specialist call are recorded with record_response(model, phase, response), which reads the REAL token counts from ``response.usage``. With no
+ledger bound (the switch off, or any call made outside a run) record_response does nothing and returns 0.0. NOT recorded: calls that do not go through those four places (the conflict detector,
+the scenario modeller, the Conscious Layer, the immune screen) and a call that failed before a reply (a timed-out call may still have been billed).
+
 HONEST LIMITS. Every figure is an ESTIMATE, not an invoice. The Qwen screen prices are placeholders (see qwen_client.py). Haiku's flat per-check figure fits a tiny classifier call and UNDERSTATES a
 long Haiku answer. The single Sonnet rate ignores that input and output tokens are priced differently, and it is a price PER TOKEN (for example 0.000003), not per million. A thinking model's hidden
 tokens count only if the caller includes them in tokens_out.
@@ -209,3 +214,53 @@ def run_ledger(run_id: str | None = None) -> Iterator[OrchestrationLedger]:
         yield ledger
     finally:
         _CURRENT.reset(token)
+
+
+# ---------------------------------------------------------------------------------------------------- the switch
+COST_TRACKING_ENV = "ENABLE_ORCHESTRATION_COST_TRACKING"
+_ON = ("on", "true", "1", "yes")
+
+
+def cost_tracking_enabled() -> bool:
+    """True only when ENABLE_ORCHESTRATION_COST_TRACKING is on/true/1/yes (anything else, unset included, is OFF). Read on every call, so the Render dashboard switches it at once."""
+    return os.getenv(COST_TRACKING_ENV, "").strip().lower() in _ON
+
+
+# ---------------------------------------------------------------------------------------------------- recording from a model response
+_INPUT_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def model_name_of(model: Any) -> str | None:
+    """The ledger's name for a model ID or a tier name (claude-sonnet-5-5 -> claude-sonnet), or None for anything the ledger does not price. A Tier 4 qwen4-max id is NOT the screen's Qwen: None."""
+    name = model.strip().lower() if isinstance(model, str) else ""
+    if not name or name.startswith("qwen4"):
+        return None
+    for needle, ledger_name in (("haiku", HAIKU), ("sonnet", SONNET), ("opus", OPUS), ("qwen", QWEN)):
+        if needle in name:
+            return ledger_name
+    return None
+
+
+def _usage_tokens(usage: Any, name: str) -> int:
+    value = getattr(usage, name, 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def record_response(model: Any, phase: str, response: Any) -> float:
+    """
+    Record ONE model response on the ledger bound to this context (run_ledger) and return its estimated dollars. A no-op returning 0.0 when no ledger is bound (the normal case), so the call sites
+    (the Chief of Staff's router and decomposer, the synthesizer, llm_cache.create for the specialists) cost nothing when cost tracking is off. Tokens come from ``response.usage``: input is the
+    uncached input PLUS cache writes and cache reads (all at the full input rate: an overstatement for cache reads), output is ``output_tokens`` (hidden thinking included, as the API reports it).
+    A response with no usage is recorded with 0 tokens: the call still counts. NEVER RAISES.
+    """
+    try:
+        ledger = _CURRENT.get()
+        if ledger is None:
+            return 0.0
+        usage = getattr(response, "usage", None)
+        tokens_in = sum(_usage_tokens(usage, field) for field in _INPUT_FIELDS)
+        name = model_name_of(model)
+        return ledger.record_call(name if name is not None else str(model), phase, tokens_in, _usage_tokens(usage, "output_tokens"))
+    except Exception as exc:  # bookkeeping must never break a model call; only the type is logged
+        logger.error("orchestration_ledger: a response could not be recorded (%s)", type(exc).__name__)
+        return 0.0
