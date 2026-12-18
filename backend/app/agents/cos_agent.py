@@ -19,23 +19,25 @@ The ``thinking`` parameter is the executor's measured one per tier (llm_executor
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from anthropic import AsyncAnthropic
 
-from app.agents import internal_rag_tools, llm_cache
+from app.agents import cos_cost_tools, internal_rag_tools, llm_cache
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.chat_reply import strip_boilerplate, vetted_chat_reply
 from app.agents.model_tiers import tier_model
 from app.governance import audit as audit_module
 from app.governance.scoring import extract_sources, score_response
-from app.orchestration import internal_knowledge, strategic_layer
+from app.orchestration import internal_knowledge, orchestration_ledger, strategic_layer
 from app.orchestration.llm_executor import select_model_tier, thinking_for
 from app.orchestration.orchestrator_agent import classify_query
 from app.prompts.cos_prompt import COS_SYSTEM_PROMPT
@@ -112,6 +114,77 @@ def _thinking_tokens_of(response: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
+# ------------------------------------------------------------------------------------------------ the read-only cost-report tool (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF)
+COST_LOOP_MAX_ROUNDS = 3  # run-the-tools-and-ask-again at most this many times, then one last call with the tools off
+COST_LOOP_TIMEOUT_SECONDS = 30.0  # the whole loop; past it the question is answered by ONE plain call without the tool
+MAX_REPORT_READS = 3  # the report is read at most this many times per answer, however many the model asks for
+COST_QUESTION = re.compile(r"\b(?:cost|costs|costing|costly|budget|budgets|budgeting|budgeted)\b", re.IGNORECASE)
+COST_TOOL_SPECS = [spec for spec in cos_cost_tools.SPECS if spec["name"] == cos_cost_tools.REPORT_TOOL]  # the READ-ONLY tool and no other: the budget and switch tools are never offered
+COST_TOOL_NOTE = ("COST REPORT TOOL (available to you in this conversation, whatever else this prompt says about tools): get_routing_cost_report is READ-ONLY. It reports what the platform's "
+                  "safety-screen model tiers (Qwen, Claude and Haiku) have cost today and this month, their budgets and what is left, and the routing thresholds the optimizer has adjusted. It does NOT "
+                  "report what the executives' answers cost, and every dollar figure is an estimate, not an invoice. Use it when the CEO asks about cost or budget, and say plainly what it covers and "
+                  "what it does not. You cannot change a budget or switch a tier on or off.")
+
+
+def cost_tool_wanted(query: Any) -> bool:
+    """True only when ENABLE_ORCHESTRATION_COST_TRACKING is on AND the CEO's own question (not the context block, not the history) mentions cost or budget. Read on every call. Never raises."""
+    return bool(COST_TOOL_SPECS) and orchestration_ledger.cost_tracking_enabled() and isinstance(query, str) and COST_QUESTION.search(query) is not None
+
+
+async def _cost_tool_loop(client: Any, params: dict[str, Any], user_tier: Any) -> tuple[Any, int]:
+    """
+    ONE answer with get_routing_cost_report on offer, alongside the internal-RAG tools this caller already has (the CoS has no other tool). Returns (the final response, how many times the report was read).
+    Bounded in code: at most COST_LOOP_MAX_ROUNDS rounds, then one last call with the tools off (the same shape as internal_rag_tools.run_tool_loop); at most MAX_REPORT_READS reads. A call to any
+    other tool (adjust_routing_budget, disable_routing_tier, anything) is refused as "not one of your tools" and never run. The model's own errors are not caught here, as in the plain call.
+    """
+    common = {**{key: value for key, value in params.items() if key != "messages"}, "tools": [*internal_rag_tools.offered(AGENT_ID, user_tier), *COST_TOOL_SPECS]}
+    convo, counts, reads = list(params["messages"]), internal_rag_tools.ToolCounts(), 0
+    response = await llm_cache.create(client, messages=convo, **common)
+    for _ in range(COST_LOOP_MAX_ROUNDS):
+        if getattr(response, "stop_reason", None) != "tool_use":
+            return response, reads
+        results = []
+        for block in response.content:
+            if getattr(block, "type", None) != "tool_use":
+                continue
+            name, args = getattr(block, "name", None), getattr(block, "input", None)
+            if name == cos_cost_tools.REPORT_TOOL:
+                if reads >= MAX_REPORT_READS:
+                    results.append(internal_rag_tools.result_block(block, f"Read limit reached ({MAX_REPORT_READS} per answer).", True))
+                    continue
+                reads += 1
+                report = await cos_cost_tools.get_routing_cost_report(caller=AGENT_ID)
+                results.append(internal_rag_tools.result_block(block, json.dumps(report, ensure_ascii=False, default=str), not report.get("ok")))
+            elif internal_rag_tools.handles(block):
+                text, ok = await internal_rag_tools.handle(AGENT_ID, name, args if isinstance(args, dict) else {}, user_tier, counts)
+                results.append(internal_rag_tools.result_block(block, text, not ok))
+            else:
+                results.append(internal_rag_tools.result_block(block, f"{str(name)[:40]} is not one of your tools. Only {cos_cost_tools.REPORT_TOOL} and the internal knowledge tools exist for you.", True))
+        if not results:
+            return response, reads
+        convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
+        response = await llm_cache.create(client, messages=convo, **common)
+    if getattr(response, "stop_reason", None) == "tool_use":
+        pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."} for b in response.content if getattr(b, "type", None) == "tool_use"]
+        convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
+        response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
+    return response, reads
+
+
+async def _answer_with_cost_report(client: Any, params: dict[str, Any], system: str, user_tier: Any) -> tuple[Any, dict[str, Any]]:
+    """
+    (response, {"reads": n, "timed_out": bool}). Runs _cost_tool_loop under COST_LOOP_TIMEOUT_SECONDS with the cost-tool note added after the cached prefix. A loop that does not finish in time is dropped and
+    the question is answered by ONE plain call, exactly as it would be without the tool (the note is left out of that call, since the tool is not offered in it).
+    """
+    with_note = {**params, "system": llm_cache.cacheable(f"{system}\n\n{COST_TOOL_NOTE}", BASE_SYSTEM_PROMPT)}
+    try:
+        response, reads = await asyncio.wait_for(_cost_tool_loop(client, with_note, user_tier), timeout=COST_LOOP_TIMEOUT_SECONDS)
+        return response, {"reads": reads, "timed_out": False}
+    except asyncio.TimeoutError:
+        logger.warning("AI_COS: the cost-report tool loop passed %s s; answering without it", COST_LOOP_TIMEOUT_SECONDS)
+        return await llm_cache.create(client, **params), {"reads": 0, "timed_out": True}
+
+
 # ------------------------------------------------------------------------------------------------ the answer
 @dataclass
 class COSResult:
@@ -145,6 +218,10 @@ async def get_cos_result(
     ``user_tier`` (optional; POST /api/cos passes the internal tier, a constant: the CoS is the founder's own advisor): "internal" gives the CoS the Century Internal RAG query tool in a small bounded
     tool loop (internal_rag_tools.run_tool_loop) plus its prompt note and, for a question about Century's own data, the matching documents. With no tier (every other caller) the CoS makes exactly
     one plain call with no tool, as before.
+
+    COST QUESTIONS (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF): when the switch is on and the question itself mentions cost or budget, the model is also offered ONE read-only tool,
+    get_routing_cost_report (cos_cost_tools), in a bounded loop (at most COST_LOOP_MAX_ROUNDS rounds and COST_LOOP_TIMEOUT_SECONDS seconds; on a timeout the question is answered by one plain call).
+    The tools that change a budget or switch a tier are never offered and a call to one is refused. With the switch off, or any other question, nothing changes.
 
     ``context`` is optional background the caller supplies (a dict): it is added to the question inside a delimited block labelled as data, and it is part of what is audited.
     ``model_tier`` ("haiku", "sonnet" or "opus") forces a tier; left out, choose_model_tier decides. With ``audit=True`` (default) one row goes into AgentAuditLog under agent id
@@ -181,7 +258,10 @@ async def get_cos_result(
     thinking = thinking_for(tier)
     if thinking is not None:
         params["thinking"] = thinking  # keeps hidden thinking from eating the output cap (see llm_executor.THINKING_BY_TIER)
-    if internal_rag_tools.offered(AGENT_ID, user_tier):  # the internal tier: a small bounded tool loop (the CoS has no other tool)
+    cost_loop = None  # {reads, timed_out} when the read-only cost-report loop ran for this answer
+    if cost_tool_wanted(query):  # ENABLE_ORCHESTRATION_COST_TRACKING on and a question about cost or budget: get_routing_cost_report, read-only, bounded
+        response, cost_loop = await _answer_with_cost_report(_get_client(), params, system, user_tier)
+    elif internal_rag_tools.offered(AGENT_ID, user_tier):  # the internal tier: a small bounded tool loop (the CoS has no other tool)
         loop_args = {key: params[key] for key in params if key not in ("model", "max_tokens", "system", "messages")}
         response = await internal_rag_tools.run_tool_loop(_get_client(), AGENT_ID, user_tier, model=params["model"], max_tokens=params["max_tokens"], system=params["system"],
                                                           messages=params["messages"], create=llm_cache.create, **loop_args)
@@ -235,6 +315,8 @@ async def get_cos_result(
     meta.update(agent=AGENT_ID, model_tier=tier, routed_by=routed_by, query_type=query_type, context_supplied=bool(context_text),
                 history_messages=len(messages) - 1, duration_ms=int((time.monotonic() - started) * 1000),
                 knowledge_domains=domains_searched, knowledge_excerpts=len(kb_chunks))  # document names and counts only: never the query or the text
+    if cost_loop is not None:
+        meta["cost_report_tool"] = cost_loop  # only when the loop ran: with the switch off the telemetry has exactly the keys it always had
 
     audit_id = None
     if audit:

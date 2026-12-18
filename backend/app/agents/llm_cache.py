@@ -133,6 +133,9 @@ async def create(client: Any, **params: Any) -> Any:
         logger.warning("llm_cache: the API refused cache_control (%s); retrying without it and leaving prompt caching off for this process", type(exc).__name__)
         response = await client.messages.create(**strip_cache_control(params))
     immune_guardrails.record_usage(response)
+    from app.orchestration import orchestration_ledger  # the per-run cost ledger (a no-op unless the Chief of Staff bound one for this run); imported here to keep this module free of cycles
+
+    orchestration_ledger.record_response(params.get("model"), "specialist", response)
     return response
 
 

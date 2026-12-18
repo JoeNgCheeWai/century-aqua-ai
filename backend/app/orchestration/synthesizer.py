@@ -42,6 +42,7 @@ from typing import Any
 from app.agents.model_tiers import tier_model
 from app.models.conflict import SEVERITIES, ConflictReport
 from app.models.scenario import ScenarioReport
+from app.orchestration import orchestration_ledger
 from app.orchestration.scenario_modeler import scenario_section
 from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, epistemic_tags
 
@@ -237,6 +238,7 @@ def _ask_model(prompt: str, client: Any) -> tuple[str, str | None]:
     except Exception as exc:
         logger.warning("synthesizer: no thinking setting (%s); sending none", type(exc).__name__)
     response = client.messages.create(**params)
+    orchestration_ledger.record_response(params["model"], "synthesizer", response)  # the per-run cost ledger: a no-op unless the Chief of Staff bound one (ENABLE_ORCHESTRATION_COST_TRACKING)
     return "".join(block.text for block in response.content if getattr(block, "type", None) == "text"), getattr(response, "stop_reason", None)
 
 
