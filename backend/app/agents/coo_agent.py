@@ -212,6 +212,7 @@ async def get_coo_result(
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "coo" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
         system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     if memory:  # the learning loop: the COO's own past approved strategies that bear on this question (never raises)
+        memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier; with none given it falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
         # The OPERATIONS SUMMARY: when the CEO asks for it, the COO is given the system's own exact numbers (read from the audit log, never
         # estimated by a model). Only for a real conversation (memory=True): a cross-check review or the operational review itself gets none.

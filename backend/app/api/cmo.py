@@ -92,11 +92,12 @@ async def cmo(
             history_dicts, history_discarded = [], True
 
         # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CMO on, else nothing is called). Built from the history the CMO will
-        # really see. A failure or timeout is logged and the CMO answers as before. The CMO has no prediction tool, so it gets the plan but not the tier: get_cmo_result takes no user_tier.
+        # really see. A failure or timeout is logged and the CMO answers as before.
         prepared = await cos_gateway.prepare(AGENT_ID, request.message, request.user_tier, history_dicts, user_id)
-        # The tier is passed ONLY when it is the internal tier (Tier 4: the Century Internal RAG tool); for every other tier this call is exactly what it was.
-        tier_kwargs = {"user_tier": prepared.tier} if prepared.tier == "internal" else {}
-        result = await get_cmo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, **tier_kwargs, **prepared.plan_kwargs)
+        # The caller's tier (the gateway's: a missing one is "pro", an unknown one "free", like the CAO and COO) goes to the agent so the memory controller judges the END USER's tier, not the CMO's
+        # own minimum (a free user gets no episodic memory once the controller enforces). The CMO has no prediction or scenario tool, so for every tier below "internal" nothing else changes;
+        # "internal" (Tier 4) still adds the Century Internal RAG tool.
+        result = await get_cmo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
         return CMOResponse(
             response=result.reply,
             reply=result.reply,

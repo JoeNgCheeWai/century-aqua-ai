@@ -208,6 +208,7 @@ async def get_cao_result(
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cao" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
         system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
+        memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier; with none given it falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
     prediction_rule = prediction_tools.prompt_for(AGENT_ID, user_tier) if tools else ""  # "" unless record_prediction is really on offer: a Pro user's model is never told to use it
     if prediction_rule:

@@ -255,7 +255,7 @@ async def _memory_block(query: str, outcome: Any) -> tuple[str, int]:
         mode = memory_controller.mode()
         if mode == "off" or await memory_tools.switched_off(AGENT_ID):
             return "", 0
-        if memory_controller.decide_read(AGENT_ID, query).action != "allow":
+        if memory_controller.decide_read(AGENT_ID, query, user_tier=memory_controller._tier_of(outcome)).action != "allow":  # the END USER's tier when known, else the CSO's own min_tier
             return "", 0
         hooks = memory_controller._Hooks(True, outcome)  # installed the way memory_controller.handle installs it, but always enforcing (see above)
         token = memory_tools.set_hooks(hooks)
@@ -311,7 +311,7 @@ async def get_cso_result(
     """
     Generate an AI_CSO answer and record it for accountability.
 
-    ``user_tier`` (optional; POST /api/cso passes it ONLY for the internal tier): "internal" gives the CSO the Century Internal RAG tools, query_internal_rag and propose_internal_document, in a small
+    ``user_tier`` (optional; POST /api/cso passes the caller's normalised tier, which is at least enterprise: the endpoint refuses the rest): the memory controller judges THIS tier, not the CSO's own minimum, and "internal" gives the CSO the Century Internal RAG tools, query_internal_rag and propose_internal_document, in a small
     bounded tool loop (internal_rag_tools.run_tool_loop), plus their prompt note. Those are the ONLY tools it has: ``tools`` below still changes nothing. With no tier (every existing caller)
     or any other tier the CSO makes exactly one plain call with no tool, as before.
 
@@ -349,6 +349,7 @@ async def get_cso_result(
         if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
             system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
         if use_memory:
+            memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cso always passes one); a direct call with none falls back to the CSO's min_tier
             block, notes = await _memory_block(query, outcome)
             if block:
                 system = system + "\n\n" + block

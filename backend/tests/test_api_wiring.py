@@ -592,12 +592,16 @@ class TierReachesTheCosAndTheAgentTests(EndpointCase):
             self.assertIn("record_prediction", self.tools(result), agent)
             self.assertIn("PREDICTION TRACKING", self.system(result), agent)
 
-    def test_the_cmo_gets_the_plan_but_no_tier_because_it_has_no_prediction_tool(self):
+    def test_the_cmo_gets_the_plan_and_the_callers_tier_so_the_memory_gate_judges_the_user_not_the_agent(self):
+        # CHANGED (2026-12-18). This test used to pin the opposite: "the CMO gets the plan but no tier". The tier now reaches the CMO for every tier, so the memory controller can judge
+        # the END USER's tier (a free user gets no episodic memory once it enforces) instead of the CMO's own minimum. It still adds NO tool: the CMO has no prediction or scenario tool.
         result = self.post("cmo", flags=on("cmo"), tier="enterprise", plan=make_plan(agents=("cmo",)))
-        self.assertNotIn("user_tier", result.seen)
+        self.assertEqual(result.seen["user_tier"], "enterprise")
         self.assertIn("execution_plan", result.seen)
         self.assertEqual(result.orchestrate.call_args.args[1], "enterprise")  # the CoS still sees the tier
         self.assertNotIn("record_prediction", self.tools(result))
+        pro = self.post("cmo", flags=on("cmo"), tier="pro", plan=make_plan(agents=("cmo",)))
+        self.assertEqual(self.tools(result), self.tools(pro))  # the tier changed what the memory gate sees, not what the CMO is offered
 
 
 class SliceOverHttpTests(EndpointCase):

@@ -25,7 +25,10 @@ SAFETY.
     open (and expires after EXPIRE_AFTER_DAYS) and moves nothing: "Calibration needs outcome data".
   * The write gate FAILS OPEN on its own error (a lesson is never lost to the gate's bug, as in app/memory/controller.py) and CLOSED on an unknown query type or agent.
 
-PERSISTENCE. Distilled rules and source factors live in the Phase 4 parameters file (optimization_engine.ParamStore: sections ``rules`` and ``sources``). There is no
+PERSISTENCE (since Dec 18, 2026). Distilled rules and source factors live in POSTGRES (tables ``MemoryRule`` and ``SourceReliability``, app/governance/learned_state_store.py), reached
+through optimization_engine.PgParamStore, which keeps the same load()/update() shape as the ParamStore below and falls back to the JSON file when no database is configured, the migration
+is not applied or the database fails. Before that they were the ``rules`` and ``sources`` sections of the Phase 4 parameters file (optimization_engine.ParamStore), which a Render
+redeploy wiped; scripts/migrate_json_learned_state.py imports what an old file still holds. The text below describes the file layout, which is still the fallback. There is no
 separate epistemic_weights.json: a second file would hold a second, conflicting weight for the same source. PREDICTIONS THEMSELVES (Dec 11, 2026) live in Postgres
 (table ``Prediction``, app/governance/prediction_store.py), not in that file: a local JSON file on Render's free plan does not survive a redeploy, and a lost
 forecast is exactly the failure predictive memory must not have. This class still owns every RULE about a prediction (validation, tier gating, scoring, the
@@ -461,7 +464,7 @@ def _default_audit(entry: dict[str, Any]) -> None:
 class MemoryController:
     """
     The orchestration memory controller (see the module note). Every data source is injectable so it is tested with no database and no model:
-      store       a ParamStore (optimization_engine): the JSON file that holds ``rules`` and ``sources`` (NOT predictions: see ``predictions`` below)
+      store       a ParamStore (optimization_engine; the default is a PgParamStore: ``rules`` and ``sources`` in Postgres, JSON file fallback; NOT predictions: see ``predictions`` below)
       predictions a prediction_store module (or a fake with the same five functions) PERSISTING one Prediction row in Postgres: record_prediction,
                   get_prediction, get_open_predictions, get_predictions_due, resolve_prediction, update_context, expire_prediction, count_open_predictions,
                   get_prediction_stats (default: app.governance.prediction_store, the real table)
@@ -475,9 +478,9 @@ class MemoryController:
                  archiver: Callable[[str, str, str], bool] | None = None, audit: Callable[[dict[str, Any]], None] | None = None,
                  predictions: Any = None) -> None:
         if store is None:
-            from app.orchestration.optimization_engine import ParamStore  # imported here: that module imports this one
+            from app.orchestration.optimization_engine import default_store  # imported here: that module imports this one
 
-            store = ParamStore()
+            store = default_store()  # rules and source weights in Postgres (JSON file fallback); see optimization_engine.PgParamStore
         self.store = store
         self.predictions = predictions or default_predictions
         self._episodes = episodes or fetch_pool_episodes

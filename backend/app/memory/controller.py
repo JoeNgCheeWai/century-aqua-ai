@@ -41,6 +41,7 @@ nothing runs on a timer), multi-tenant keys, and any change to the CEO's CONTINU
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import math
 import os
@@ -69,7 +70,8 @@ TIER_LEVELS = {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "interna
 # Every number a gate uses is here: change a threshold in one place. PROVISIONAL until shadow mode has measured real traffic.
 POLICY: dict[str, Any] = {
     # The lowest subscription tier that may use each kind of memory (docs: Tier 1 semantic only; Tier 2 adds episodic; Tier 3 adds epistemic and predictive).
-    # The gate compares it with the AGENT's own min_tier in app/agents/registry (the call sites carry no end-user tier). Only "episodic" is wired today.
+    # The gate compares it with the END USER's tier when the call carries one (outcome.user_tier, or the tier the agent set for this request), and otherwise with the AGENT's
+    # own min_tier in app/agents/registry (see _tier_ok). Only "episodic" is wired today.
     "tiers": {"semantic": "free", "episodic": "pro", "epistemic": "enterprise", "predictive": "enterprise"},
     # WRITE gate. Salience below reject_below is not a durable memory; below probation_below it is saved but held back (status probation) until promoted.
     "write": {"reject_below": 0.30, "probation_below": 0.50, "near_duplicate_jaccard": 0.80, "dedup_window": 200},
@@ -210,19 +212,36 @@ _PLAIN = {
 }
 
 
-def _tier_ok(role: str, kind: str = "episodic") -> tuple[bool, str]:
-    """(allowed, reason). The agent's own registry min_tier must reach the tier this kind of memory needs. Unknown agent or tier: no (fail closed)."""
+def user_tier_level(user_tier: Any) -> int | None:
+    """
+    The rank of the END USER's subscription tier, or None when no tier was given at all (None, or blank text): the caller then falls back to the agent's own min_tier.
+    A tier that WAS given but is not one we know (a typo, 'platinum', a number) is 'free' (rank 0): it fails closed and can never unlock a memory.
+    """
+    if user_tier is None or (isinstance(user_tier, str) and not user_tier.strip()):
+        return None
+    name = user_tier.strip().lower() if isinstance(user_tier, str) else ""
+    return TIER_LEVELS.get(name, TIER_LEVELS["free"])
+
+
+def _tier_ok(role: str, kind: str = "episodic", user_tier: Any = None) -> tuple[bool, str]:
+    """
+    (allowed, reason). The tier the END USER pays for must reach the tier this kind of memory needs (POLICY["tiers"]). Unknown agent, kind or tier: no (fail closed).
+    With NO user tier given (a caller that carries none: the CTO and CMO endpoints pass one only for the internal tier, cross-checks and consultations pass none) the
+    check falls back to what it always was: the agent's own registry min_tier. The agent must be a known executive either way.
+    """
     needed = TIER_LEVELS.get(POLICY["tiers"].get(kind, ""))
     role = str(role or "").lower()
     if needed is None or not registry.is_known(role):
         return False, "tier"
-    have = TIER_LEVELS.get(registry.spec(role).min_tier)
+    have = user_tier_level(user_tier)
+    if have is None:
+        have = TIER_LEVELS.get(registry.spec(role).min_tier)
     return (have is not None and have >= needed), "tier"
 
 
-def decide_read(role: str, query: Any, kind: str = "episodic") -> ReadDecision:
-    """The pre-search read gate: tier, then relevance (enough meaningful words to search on). Pure, no IO."""
-    ok, reason = _tier_ok(role, kind)
+def decide_read(role: str, query: Any, kind: str = "episodic", *, user_tier: Any = None) -> ReadDecision:
+    """The pre-search read gate: tier (the user's, else the agent's), then relevance (enough meaningful words to search on). Pure, no IO."""
+    ok, reason = _tier_ok(role, kind, user_tier)
     if not ok:
         return ReadDecision("block", [reason])
     if len(strategy_store.words(query if isinstance(query, str) else "")) < POLICY["read"]["min_query_words"]:
@@ -266,17 +285,17 @@ def _recent_sync(limit: int) -> list[dict[str, Any]]:
         return db.fetch_all(cur)
 
 
-async def decide_write(role: str, title: Any, insight: Any, context: Any = "", *, check_duplicates: bool = True) -> WriteDecision:
+async def decide_write(role: str, title: Any, insight: Any, context: Any = "", *, check_duplicates: bool = True, user_tier: Any = None) -> WriteDecision:
     """
-    The write gate: who may write, the tier, the salience score, then near-duplicates. NEVER raises (a gate that fails is logged and the write is accepted:
-    a memory is never lost to the gate's own fault). An EXACT repeat is not a rejection here: memory_tools already answers it 'duplicate' by its unique vector id.
+    The write gate: who may write, the tier (the end user's, else the agent's), the salience score, then near-duplicates. NEVER raises (a gate that fails is logged and the write
+    is accepted: a memory is never lost to the gate's own fault). An EXACT repeat is not a rejection here: memory_tools already answers it 'duplicate' by its unique vector id.
     """
     who = str(role or "").strip().upper()
     policy = POLICY["roles"].get(who)
     if policy is None:
         return WriteDecision("reject", None, ["unknown_role"])
     if who != "CEO":
-        ok, reason = _tier_ok(who.lower())
+        ok, reason = _tier_ok(who.lower(), "episodic", user_tier)
         if not ok:
             return WriteDecision("reject", None, [reason])
     title_text, insight_text, context_text = (memory_tools._clean(x) for x in (title, insight, context))
@@ -589,6 +608,28 @@ async def _log(role: str, store: str, target_id: str, entry: dict[str, Any], per
         logger.error("memory controller: could not log a decision (%s); skipping the log for %.0f s", type(exc).__name__, LOG_COOLDOWN_SECONDS)
 
 
+# ------------------------------------------------------------------------------------------------ the END USER's tier, carried to the gates
+# with_memory and handle must keep the signatures of the functions they stand in front of (a test pins that), so the user's tier cannot be a parameter of theirs. It travels
+# two ways instead. handle reads ``outcome.user_tier`` (the tool loops' outcome object already carries it, set by code, never by the model). with_memory reads this ContextVar,
+# which an agent sets just before it calls with_memory: it belongs to the one request's task, so another request never sees it. Nothing set = no tier = the agent's own min_tier.
+_user_tier: contextvars.ContextVar[Any] = contextvars.ContextVar("memory_controller_user_tier", default=None)
+
+
+def set_user_tier(user_tier: Any) -> contextvars.Token:
+    """Record the caller's subscription tier for the read gate of this request (see above). Returns a token for reset_user_tier; an agent that never resets it is fine, the value ends with the request."""
+    return _user_tier.set(user_tier)
+
+
+def reset_user_tier(token: contextvars.Token) -> None:
+    _user_tier.reset(token)
+
+
+def _tier_of(outcome: Any = None) -> Any:
+    """The end user's tier for this call: the outcome's own ``user_tier`` when it has one, else the one the agent set for this request, else None (the agent's min_tier then decides)."""
+    own = getattr(outcome, "user_tier", None) if outcome is not None else None
+    return own if own is not None else _user_tier.get()
+
+
 def _kill_entry(m: str, op: str, store: str, off: str) -> dict[str, Any]:
     reason = "kill_switch" if off == memory_tools.SWITCHED_OFF else "kill_state_unreadable"
     return {"mode": m, "op": op, "store": store, "decision": "block", "reasons": [reason], "would_block": True, "enforced": True, "blocked": True}
@@ -606,7 +647,7 @@ async def with_memory(system: str, agent_role: str, query: str) -> tuple[str, in
         return await strategy_store.with_memory(system, agent_role, query)
     decision = ReadDecision("allow")
     try:
-        decision = decide_read(role, query)
+        decision = decide_read(role, query, user_tier=_tier_of())
     except Exception as exc:  # a broken gate never costs an answer its memory
         logger.error("memory controller: the read gate failed (%s); allowing", type(exc).__name__)
     entry: dict[str, Any] = {"mode": m, "op": "read", "store": "approved_strategies", "decision": decision.action, "reasons": decision.reasons,
@@ -657,9 +698,9 @@ async def save_approved_strategy(audit_id: int, actor: str | None = None) -> str
 
 
 # ------------------------------------------------------------------------------------------------ call sites 5-6: the two memory tools
-def _read_gate(role: str, args: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _read_gate(role: str, args: dict[str, Any], user_tier: Any = None) -> tuple[dict[str, Any], str]:
     """The pure part of the read gate for the search tool: (entry fields, the message an enforced block would give)."""
-    read = decide_read(role, args.get("query"))
+    read = decide_read(role, args.get("query"), user_tier=user_tier)
     return ({"decision": read.action, "reasons": read.reasons, "would_block": read.would_block},
             "Memory was not searched: " + "; ".join(_PLAIN.get(r, r) for r in read.reasons) + ".")
 
@@ -681,13 +722,13 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
     gate_message = ""
     try:
         if saving:
-            write = await decide_write(role, args.get("title"), args.get("insight"), args.get("context") or "")
+            write = await decide_write(role, args.get("title"), args.get("insight"), args.get("context") or "", user_tier=_tier_of(outcome))
             entry.update(decision=write.action, reasons=write.reasons, would_block=write.would_block, review_by=write.review_by,
                          salience=write.salience.score if write.salience else None, band=write.salience.band if write.salience else None,
                          duplicate_of=write.duplicate_of)
             gate_message = "Memory not saved: " + "; ".join(_PLAIN.get(r, r) for r in write.reasons) + ". Only a lasting rule, lesson or insight is kept."
         else:
-            fields, gate_message = _read_gate(role, args)
+            fields, gate_message = _read_gate(role, args, _tier_of(outcome))
             entry.update(fields)
     except Exception as exc:  # a broken gate never stops a memory tool
         logger.error("memory controller: the %s gate failed (%s); allowing", op, type(exc).__name__)
@@ -842,6 +883,49 @@ async def list_held(limit: int = HELD_LIMIT) -> tuple[list[dict[str, Any]], int]
         items.append({"signature": row["vectorId"], "agent_name": role.lower(), "title": row["title"], "created_at": row["createdAt"],
                       "salience_score": score.score, "salience_band": score.band, "review_by": POLICY["roles"].get(role, {}).get("review", "unknown")})
     return items, total
+
+
+# ------------------------------------------------------------------------------------------------ the human review: promote ONE held memory (POST /api/memory/{signature}/promote)
+# Unlike promote() above (which also restores an ARCHIVED memory, a deliberate soft delete that is the CEO's to undo), this moves a memory from probation to active and nothing else:
+# an active one is a no-op that says so, an archived one is refused. The status check, the change and the audit row are ONE transaction on a locked row, so two reviewers cannot both
+# promote it and a memory archived a moment ago is never brought back by a stale list. The audit row is the same ``memory_status_change`` set_status writes (who, from, to, why; no text).
+def _review_promote_sync(signature: str, actor: str, reason: str) -> dict[str, Any]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        try:
+            cur.execute('SELECT "id","vectorId","status" FROM "ExecutiveMemory" WHERE "vectorId"=%s FOR UPDATE', (signature,))
+        except Exception as exc:
+            if _undefined_column(exc):
+                raise StatusColumnMissing() from exc
+            raise
+        rows = db.fetch_all(cur)
+        if not rows:
+            return {"ok": False, "reason": "not_found"}
+        row = rows[0]
+        if row["status"] == SERVED_STATUS:
+            return {"ok": True, "changed": False, "previous": row["status"], "status": SERVED_STATUS}
+        if row["status"] != HELD_STATUS:
+            return {"ok": False, "reason": "not_on_probation", "status": row["status"]}
+        cur.execute('UPDATE "ExecutiveMemory" SET "status"=%s WHERE "id"=%s', (SERVED_STATUS, row["id"]))
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+                    (actor, "memory_status_change", "ExecutiveMemory", str(row["vectorId"])[:60],
+                     db.json_param({"from": row["status"], "to": SERVED_STATUS, "reason": reason[:200]})))
+        return {"ok": True, "changed": True, "previous": HELD_STATUS, "status": SERVED_STATUS}
+
+
+async def review_promote(signature: Any, actor: Any, reason: str = "ceo_review") -> dict[str, Any]:
+    """
+    A person's decision to release ONE memory from probation. Returns {ok, changed, previous, status} or {ok: False, reason} where reason is bad_signature, actor_required,
+    database_not_configured, not_found or not_on_probation (with the memory's ``status``). Raises StatusColumnMissing, or whatever the database raises: the caller (the endpoint)
+    turns those into a 503 and never shows the error text. The signature must be exactly ``mem-`` plus 32 lower-case hex characters, checked BEFORE the database is touched.
+    """
+    if not isinstance(signature, str) or not _SIGNATURE.fullmatch(signature):  # fullmatch: the pattern's ``$`` alone would let a trailing newline through
+        return {"ok": False, "reason": "bad_signature"}
+    if not isinstance(actor, str) or not actor.strip():
+        return {"ok": False, "reason": "actor_required"}
+    if not db.is_configured():
+        return {"ok": False, "reason": "database_not_configured"}
+    return await db.run(_review_promote_sync, signature, actor.strip()[:100], str(reason or ""))
 
 
 # ------------------------------------------------------------------------------------------------ CONSOLIDATION: similar probation memories become one active memory

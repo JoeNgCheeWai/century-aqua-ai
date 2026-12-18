@@ -240,6 +240,43 @@ Memories are stored in their own Pinecone namespace so a library search (the ind
 
 **Tests.** `backend/tests/test_memory_namespace.py` (33 tests): the reader (default, override, blank, spaces, every refusal, read at call time, no network); end to end through the real save and search over the fake index (lands in and is found in the configured namespace only; two namespaces on one index; an unwritten namespace is empty; a bad value writes nothing; no fallback; fixing it restores memory); the controller follows the setting; the library is untouched. One existing test helper (`fake_world` in `test_executive_memory.py`) now sets `PINECONE_NAMESPACE` to empty so those tests do not depend on the machine's environment; no assertion changed.
 
+### M. Three prerequisites for `enforce` (2026-12-18)
+
+Built on the branch `docs/context-cost-tracking-verified`. **Nothing here is committed, pushed or deployed, and the new migration is applied to the LOCAL database only.** `MEMORY_CONTROLLER_MODE` is still `shadow` in `render.yaml`.
+
+**1. The gates judge the END USER's tier.** Before, `_tier_ok` compared the agent's own registry `min_tier` with what a kind of memory needs. Every executive needs `pro` or more to be reached at all, so that check could never block a real call. Now `decide_read` and `decide_write` take a keyword-only `user_tier`:
+- A tier **was given**: it is compared with `POLICY["tiers"]`. A free user gets no episodic memory, even through an enterprise agent. A tier that is given but unknown (`platinum`, a number) is `free`: it fails closed.
+- **No tier** (None or blank): the agent's `min_tier` decides, exactly as before. The CTO and CMO endpoints pass a tier only for the internal tier and cross-checks pass none, so without this fallback enforce would silently blank their memory.
+- `handle` reads `outcome.user_tier` (set by code, never by the model). `with_memory` keeps the signature of `strategy_store.with_memory` (a test pins it), so the agents call `memory_controller.set_user_tier(user_tier)` just before it; that is a `ContextVar`, so one request never sees another's tier. The CSO's direct `decide_read` call uses the same value.
+- **Closed (2026-12-18, Phase 1C):** `POST /api/cmo` and `POST /api/cso` used to pass a tier to their agent only for `internal`, so a normal request fell back to the agent's own minimum. They now pass the caller's normalised tier for every tier (a missing tier is `pro`, an unknown one `free`, like the CAO and COO). `POST /api/cto` needed no change: it is internal-only, has no tier input, and passes the constant `internal` (a tier in the body is dropped, and a test pins that). A direct agent call with no tier still falls back to the agent's `min_tier`. This changed one existing test (`test_api_wiring`: the CMO "gets the plan but no tier"), which pinned the old behaviour.
+- **Still true:** the tier is the CALLER's claim. These endpoints are internal and key-gated, so whoever holds the key can name any tier (`security.py` says the same).
+
+**2. The CEO's review path.** `GET /api/memory/probation` (same items as `/api/memory/held`, but an empty queue is a 200 with an empty list) and `POST /api/memory/{signature}/promote`, both on `INTERNAL_CEO_KEY` (`X-Internal-CEO-Key`), the promote also needing `X-Admin-Id`. No schema change: `ExecutiveMemory.status` and the `memory_status_change` audit row already existed.
+- `controller.review_promote` is **narrower than `promote`**: probation to active only. An active memory is a no-op (200, `changed: false`), an archived one is a 409 (an archive is a deliberate soft delete, and restoring it is not this endpoint's job), an unknown one a 404. The status check, the update and the audit row are one transaction on a locked row.
+- This gives a held **COO** memory (whose reviewer is the CEO) a way out. The COO's `promote_memory` tool is unchanged.
+- The old `/held` list stays on `INTERNAL_ADMIN_KEY` and still answers 404 when empty.
+
+**3. Learned state in Postgres.** New tables `MemoryRule` and `SourceReliability` (migration `20261218100000_add_memory_rule_and_source_reliability`, applied to the LOCAL database only). `optimization_engine.PgParamStore` keeps the `ParamStore` interface: `rules` and `sources` come from Postgres (cached 15 s), everything else (`constraints`, `rag_config`, `memory_config`, `last_run`) stays in the JSON file.
+- **Both writers had to move together.** The memory controller writes the *prediction* factor and the optimization engine writes the *reception* factor into the same source entry, and readers use their product. Moving only one would have split a single source across two places.
+- **Fallback:** no database configured, tables missing (Postgres 42P01) or a failing database: the store works from the JSON file as before and does not ask the failing database again for 60 s. A write Postgres refused goes to the file, so it is not dropped. **Limit:** such file-only changes are invisible once Postgres is back, because Postgres is then the authority.
+- It never deletes a row, and it leaves the file's own `rules` and `sources` untouched, so `scripts/migrate_json_learned_state.py` (dry run by default, `--allow-remote` for any non-local database, skips anything already in Postgres) can still import them.
+- **Still ephemeral:** `constraints`, `rag_config`, `memory_config` and the Gaussian optimizer's own state file are on Render's disk and are lost on a redeploy. Not part of this change.
+
+**Tests.** `test_memory_user_tier.py` (38), `test_memory_review_endpoints.py` (52, of which 6 run on the real local database), `test_learned_state_store.py` (55, of which 4 run on the real local tables), `test_migrate_json_learned_state.py` (15). The existing suites that touch these modules were rerun and pass.
+
+**Before `enforce` in production.** Apply the migration to staging's database, then production's (the code runs without it, on the file). Run the decision report on real traffic first. Set `INTERNAL_CEO_KEY` where the review endpoints will be used.
+
+### N. Two blocking fixes found in review (2026-12-18, Phase 1B and 1C)
+
+**1B. The CTO endpoint no longer blocks the event loop on the rules lookup.** `api/cto.py::_with_distilled_rules` was synchronous and calls `rules_for`, which can now read Postgres (every 15 s, through `PgParamStore`). It is now `async`: the lookup runs in a worker thread under `RULES_TIMEOUT_SECONDS` (2 s). On a timeout or any error the plan comes back **unchanged** and ONE warning names the exception's **type** only (never its text: it can carry a connection string or the question).
+- **Limit, stated plainly:** a thread cannot be cancelled. After a timeout the worker thread keeps waiting on the database until the driver gives up (at most its 10 s connect timeout). The store's own 60 s failure cooldown stops the next request from starting another while the database is known to be down, but a thread can still be left waiting. The request itself is no longer held. Measured with a stub, not with a real outage.
+- Other callers of the same read need nothing: `chief_of_staff._gate_memory` already runs inside `asyncio.to_thread(orchestrate_request, ...)`, and the 24-hour learning job runs in a thread.
+- Tests also pin the mutation: with the timeout wrapper replaced by a direct blocking call, six of them fail.
+
+**1C. The tier gap.** See the "Closed" note under item 1 of section M above. `test_memory_endpoint_tiers.py` pins, per endpoint, what is handed to the agent, and, per agent, what the memory gate then does with it (a free user gets no episodic memory from the CMO, CSO or CTO in `enforce` mode; an enterprise user does; with no tier the agent's own minimum decides as before; in `shadow` mode a free user is still served and only logged). With the old "tier only when internal" behaviour put back, the endpoint tests fail.
+
+**Not done, on purpose.** Epistemic and predictive memory are in the policy table but have no call site that applies them to an end user yet; the tests pin what the table MEANS for each tier, not a behaviour that is wired. The tier is still the caller's claim (see section M).
+
 ---
 
 ## 0. How this was produced, and what it cannot tell you

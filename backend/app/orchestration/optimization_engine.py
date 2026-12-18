@@ -43,11 +43,13 @@ import math
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from app.governance import db
+from app.governance import learned_state_store as default_state
 from app.orchestration import gaussian_optimizer as gauss
 from app.orchestration import memory_controller as mc
 
@@ -272,6 +274,113 @@ class ParamStore:
                 return False
 
 
+class PgParamStore(ParamStore):
+    """
+    ParamStore with the LEARNED memory state in Postgres: the ``rules`` section (table MemoryRule) and the ``sources`` section (table SourceReliability), which used to be lost on
+    every Render redeploy with the JSON file. The other sections (constraints, rag_config, memory_config, last_run) stay in the JSON file, so ``load()`` and ``update()`` keep the
+    exact shape and meaning every caller already relies on.
+
+      * READ: load() returns the file's sections with rules and sources replaced by Postgres's, cached for CACHE_SECONDS (rules_for runs on every request).
+      * WRITE: update() runs ``change`` on that merged dict, then upserts ONLY the rules and sources the change touched (one transaction), and writes the JSON file only when one of
+        ITS sections changed. It never deletes a row, and it leaves the file's own rules and sources exactly as found, so scripts/migrate_json_learned_state.py can still import them.
+      * FALLBACK: with no database configured, the tables missing (migration not applied), or the database failing, everything works from the JSON file exactly as before, and the
+        failing database is not asked again for FAILURE_COOLDOWN_SECONDS (a down database must not add its connect timeout to every request). A write that Postgres refused is
+        written to the file instead, so a change is never silently dropped. LIMIT: those file-only changes are invisible once Postgres is back (it is the authority again), and the
+        lock is in-process (Render runs one instance).
+    """
+
+    CACHE_SECONDS = 15.0
+    FAILURE_COOLDOWN_SECONDS = 60.0
+    PG_SECTIONS = ("rules", "sources")
+
+    def __init__(self, path: Path | None = None, state: Any = None) -> None:
+        super().__init__(path)
+        self._state = state  # a module like app.governance.learned_state_store (load_all, save_changes, is_missing_table); None means that module
+        self._cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
+        self._skip_until = 0.0
+
+    @property
+    def state(self) -> Any:
+        return self._state or default_state
+
+    def reset(self) -> None:
+        """Forget the cache and the failure cooldown (tests, and a deploy that has just applied the migration)."""
+        with self._lock:
+            self._cache, self._skip_until = None, 0.0
+
+    def _usable(self) -> bool:
+        return (self._state is not None or db.is_configured()) and time.monotonic() >= self._skip_until
+
+    def _failed(self, exc: BaseException, what: str) -> None:
+        self._skip_until, self._cache = time.monotonic() + self.FAILURE_COOLDOWN_SECONDS, None
+        if self.state.is_missing_table(exc):
+            logger.warning("optimization_engine: the MemoryRule/SourceReliability tables do not exist on this database (apply the add_memory_rule_and_source_reliability migration); "
+                           "the learned state stays in the parameters file")
+        else:
+            logger.error("optimization_engine: the learned state could not be %s in Postgres (%s); using the parameters file for %.0f s", what, type(exc).__name__, self.FAILURE_COOLDOWN_SECONDS)
+
+    def _pg_state(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(rules, sources) from the cache or Postgres, as private copies, or None when Postgres cannot be used (the caller then uses the file). Never raises."""
+        if not self._usable():
+            return None
+        cached = self._cache
+        if cached is None or time.monotonic() - cached[0] >= self.CACHE_SECONDS:
+            try:
+                rules, sources = self.state.load_all()
+            except Exception as exc:
+                self._failed(exc, "read")
+                return None
+            cached = self._cache = (time.monotonic(), rules, sources)
+        return copy.deepcopy(cached[1]), copy.deepcopy(cached[2])
+
+    def load(self) -> dict[str, Any]:
+        with self._lock:
+            data = super().load()
+            pg = self._pg_state()
+            if pg is not None:
+                data["rules"], data["sources"] = pg
+            return data
+
+    def update(self, change: Callable[[dict[str, Any]], None]) -> bool:
+        with self._lock:
+            data = self.load()
+            before = {key: copy.deepcopy(data[key]) for key in self.PG_SECTIONS}
+            change(data)  # an exception propagates and nothing is saved, as in ParamStore
+            return self._write(data, before)
+
+    def save(self, data: dict[str, Any]) -> bool:
+        with self._lock:
+            return self._write(data, None)
+
+    def _write(self, data: dict[str, Any], before: dict[str, Any] | None) -> bool:
+        """
+        Save ``data``. ``before`` is the rules and sources as they were when ``change`` started (None for a whole-dict save(): every entry then counts as changed).
+        Only entries that differ from ``before`` are sent to Postgres. Postgres first, then the file: if Postgres accepts the change the file keeps its own rules and sources
+        and is rewritten only when one of ITS sections changed; if Postgres is unusable or refuses, the whole dict goes to the file, as it always did.
+        """
+        changed = {key: {k: v for k, v in data[key].items() if isinstance(v, dict) and (before is None or before[key].get(k) != v)} for key in self.PG_SECTIONS}
+        authority = self._usable()
+        wrote_pg = False
+        if authority and (changed["rules"] or changed["sources"]):
+            try:
+                self.state.save_changes(changed["rules"], changed["sources"])
+                wrote_pg, self._cache = True, None  # the next read comes from Postgres
+            except Exception as exc:
+                self._failed(exc, "written")
+        if not (wrote_pg or (authority and not (changed["rules"] or changed["sources"]))):
+            return ParamStore.save(self, data)  # Postgres is not usable, or just refused this write: everything goes to the file
+        on_file = ParamStore.load(self)
+        payload = {**data, **{key: on_file[key] for key in self.PG_SECTIONS}}  # the file's OWN rules and sources are left exactly as found
+        if all(payload.get(key) == on_file.get(key) for key in (*(k for k in PARAM_SECTIONS if k not in self.PG_SECTIONS), "updated_at", "last_run")):
+            return True  # nothing of the file's own changed: no rewrite
+        return ParamStore.save(self, payload)
+
+
+def default_store() -> ParamStore:
+    """The store the optimization engine and the memory controller use unless they are handed one: learned rules and source weights in Postgres, the rest in the JSON file."""
+    return PgParamStore()
+
+
 # ----------------------------------------------------------------------------------------------------------- reading history, and the audit trail
 def _fetch_rows_sync(since: datetime, limit: int) -> list[dict[str, Any]]:
     """Audit rows that carry telemetry, newest first, bounded. Only the columns this module reads."""
@@ -476,7 +585,7 @@ class OptimizationEngine:
     def __init__(self, store: ParamStore | None = None, history: Callable[[], list[dict[str, Any]]] | None = None,
                  audit: Callable[[dict[str, Any]], None] | None = None, claims: Callable[[], dict[str, list[str]]] | None = None,
                  memory: Any = None, gaussian: Any = None) -> None:
-        self.store = store or ParamStore()
+        self.store = store or default_store()
         self._gaussian = gaussian  # a gaussian_optimizer.GaussianOptimizer; None builds one on its default state file the first time it is needed
         self._history = history or fetch_history
         self._audit = audit or _default_audit_sink
