@@ -3,14 +3,15 @@ Tests for the orchestration cost ledger (app/orchestration/orchestration_ledger.
 
     cd backend; python -m unittest tests.test_orchestration_ledger
 
-NO network, NO model, NO database: the ledger is pure bookkeeping. Every expected figure is computed from the constants of the module that OWNS the price (qwen_client, tier4_classifier,
-cost_governance), never typed in here, and one test patches those constants to prove the ledger reads them at call time. What is proven:
-  * all four models are recorded and priced by their own rule (Qwen and Opus per million tokens, Haiku a flat figure per call, Sonnet per token from SONNET_PER_TOKEN_USD);
-  * Sonnet with no usable rate is recorded at 0.0, marked unpriced, warned about ONCE, and never raises; a rate of 0 is a price;
+NO network, NO model, NO database: the ledger is pure bookkeeping. The ledger OWNS its prices (its PRICING table, dollars per million tokens), so the expected figures here are written out as
+LITERALS: a change to the table is then a deliberate change to these tests too. What is proven:
+  * the four ledger models are priced from the table: Qwen, Haiku and Sonnet at their own rates, Opus at the SONNET rate for now (understated; pinned so the fix is a visible change);
+  * the table is read at call time, a model with no usable price is recorded at 0.0 and marked unpriced (warned about once, never raising), and a price of 0 is a price;
+  * nothing is imported from cost_governance, qwen_client or tier4_classifier any more, and SONNET_PER_TOKEN_USD is ignored;
   * the cost maths, the breakdown by phase and by model (and its stable shape), a call that cannot be recorded (counted, logged, 0.0), and reset;
   * isolation: two threads, two asyncio tasks and nested runs each see only their own ledger, and many threads can write to one ledger without losing a call;
   * sync_to_governor is a no-op, and the ledger never writes to the cost governor.
-NOT proven here: real spend. Every figure is an estimate from the owning modules' own prices.
+NOT proven here: real spend, or that the table matches a provider's price list. Every figure is an estimate.
 """
 
 from __future__ import annotations
@@ -28,21 +29,31 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.governance import cost_governance as cg  # noqa: E402
-from app.governance import qwen_client as q  # noqa: E402
-from app.governance import tier4_classifier as t4  # noqa: E402
+from app.governance import cost_governance as cg  # noqa: E402  (only to prove the ledger never writes to it)
 from app.orchestration import orchestration_ledger as ol  # noqa: E402
 
 LOGGER = "app.orchestration.orchestration_ledger"
 DELTA = 1e-8  # the ledger rounds to 8 decimals
+HAIKU_RATES, SONNET_RATES, QWEN_RATES = (0.10, 0.50), (2.00, 10.00), (0.05, 0.40)  # dollars per million (input, output) tokens: the PRICING table, as literals
+
+
+def _cost(rates: tuple[float, float], tokens_in: int, tokens_out: int) -> float:
+    return (tokens_in * rates[0] + tokens_out * rates[1]) / 1_000_000
+
+
+def haiku_expected(tokens_in: int, tokens_out: int) -> float:
+    return _cost(HAIKU_RATES, tokens_in, tokens_out)
+
+
+def sonnet_expected(tokens_in: int, tokens_out: int) -> float:
+    return _cost(SONNET_RATES, tokens_in, tokens_out)
 
 
 def qwen_expected(tokens_in: int, tokens_out: int) -> float:
-    return (tokens_in * q.INPUT_USD_PER_MILLION + tokens_out * q.OUTPUT_USD_PER_MILLION) / 1_000_000
+    return _cost(QWEN_RATES, tokens_in, tokens_out)
 
 
-def opus_expected(tokens_in: int, tokens_out: int) -> float:
-    return (tokens_in * t4.OPUS_USD_PER_MILLION[0] + tokens_out * t4.OPUS_USD_PER_MILLION[1]) / 1_000_000
+opus_expected = sonnet_expected  # Opus is priced at the Sonnet rates FOR NOW (MODEL_ALIASES["opus"])
 
 
 class LedgerCase(unittest.TestCase):
@@ -50,93 +61,100 @@ class LedgerCase(unittest.TestCase):
         patcher = mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop(ol.SONNET_PRICE_ENV, None)  # a developer's real .env must not decide the Sonnet tests
         self.ledger = ol.OrchestrationLedger()
 
 
 class PricingTests(LedgerCase):
-    def test_qwen_is_priced_per_million_tokens_from_qwen_client(self):
+    def test_the_pricing_table_and_aliases_are_the_ones_the_owner_set(self):
+        self.assertEqual(ol.PRICING, {"claude-haiku-5-5": {"input_per_million": 0.10, "output_per_million": 0.50},
+                                      "claude-sonnet-5-5": {"input_per_million": 2.00, "output_per_million": 10.00},
+                                      "qwen": {"input_per_million": 0.05, "output_per_million": 0.40}})
+        self.assertEqual(ol.MODEL_ALIASES, {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-sonnet-5-5"})
+
+    def test_qwen_is_priced_from_the_table(self):
         cost = self.ledger.record_call("qwen", "router", 1000, 200)
         self.assertAlmostEqual(cost, qwen_expected(1000, 200), delta=DELTA)
-        self.assertAlmostEqual(self.ledger.get_total_cost(), qwen_expected(1000, 200), delta=DELTA)
+        self.assertAlmostEqual(self.ledger.get_total_cost(), 0.00013, delta=DELTA)
 
-    def test_haiku_is_one_flat_price_per_call_whatever_the_tokens(self):
-        flat = cg.HAIKU_COST_PER_CHECK_USD
-        for tokens in ((0, 0), (10, 5), (100_000, 50_000)):
-            self.assertAlmostEqual(self.ledger.record_call("claude-haiku", "router", *tokens), flat, delta=DELTA)
-        self.assertAlmostEqual(self.ledger.get_total_cost(), 3 * flat, delta=DELTA)
+    def test_haiku_is_priced_per_token_and_no_longer_one_flat_price_per_call(self):
+        small, large = self.ledger.record_call("claude-haiku", "router", 10, 5), self.ledger.record_call("claude-haiku", "router", 100_000, 50_000)
+        self.assertAlmostEqual(small, haiku_expected(10, 5), delta=DELTA)
+        self.assertAlmostEqual(large, haiku_expected(100_000, 50_000), delta=DELTA)
+        self.assertAlmostEqual(large, 0.035, delta=DELTA)  # 100,000 in at $0.10/M plus 50,000 out at $0.50/M
+        self.assertGreater(large, small)
 
-    def test_opus_is_priced_per_million_tokens_from_tier4_classifier(self):
-        cost = self.ledger.record_call("claude-opus", "synthesizer", 10_000, 2_000)
-        self.assertAlmostEqual(cost, opus_expected(10_000, 2_000), delta=DELTA)
-        self.assertAlmostEqual(cost, t4.tier4_cost("claude-opus", 10_000, 2_000), delta=DELTA)  # the same figure the Tier 4 code itself would record
-
-    def test_sonnet_with_a_rate_is_priced_per_token_over_input_and_output(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0.000003"
-        cost = self.ledger.record_call("claude-sonnet", "decomposer", 1000, 500)
-        self.assertAlmostEqual(cost, 1500 * 0.000003, delta=DELTA)
+    def test_sonnet_is_priced_per_million_tokens_with_different_input_and_output_rates(self):
+        self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "decomposer", 1_000_000, 0), 2.00, delta=DELTA)
+        self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "decomposer", 0, 1_000_000), 10.00, delta=DELTA)
+        self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "decomposer", 1000, 500), sonnet_expected(1000, 500), delta=DELTA)
         breakdown = self.ledger.get_breakdown()
         self.assertEqual((breakdown["unpriced_models"], breakdown["by_model"]["claude-sonnet"]["unpriced_calls"]), ([], 0))
 
-    def test_sonnet_with_no_rate_is_recorded_at_zero_marked_unpriced_and_warned_about_once(self):
-        with self.assertLogs(LOGGER, level="WARNING") as logged:
+    def test_opus_is_priced_at_the_sonnet_rates_for_now_and_stays_visible_as_opus(self):
+        cost = self.ledger.record_call("claude-opus", "synthesizer", 10_000, 2_000)
+        self.assertAlmostEqual(cost, sonnet_expected(10_000, 2_000), delta=DELTA)
+        self.assertAlmostEqual(cost, 0.04, delta=DELTA)
+        self.assertEqual(self.ledger.get_breakdown()["by_model"]["claude-opus"]["calls"], 1)  # still filed under claude-opus, not merged into Sonnet
+
+    def test_all_four_models_in_one_run_add_up(self):
+        self.ledger.record_call("qwen", "router", 500, 20)
+        self.ledger.record_call("claude-haiku", "router", 300, 10)
+        self.ledger.record_call("claude-sonnet", "decomposer", 800, 300)
+        self.ledger.record_call("claude-opus", "synthesizer", 4000, 900)
+        expected = qwen_expected(500, 20) + haiku_expected(300, 10) + sonnet_expected(800, 300) + opus_expected(4000, 900)
+        self.assertAlmostEqual(self.ledger.get_total_cost(), expected, delta=DELTA)
+        self.assertEqual([m for m, v in self.ledger.get_breakdown()["by_model"].items() if v["calls"]], list(ol.MODELS))
+
+    def test_the_old_price_sources_are_gone_and_the_sonnet_env_var_is_ignored(self):
+        for name in ("cost_governance", "qwen_client", "tier4_classifier", "SONNET_PRICE_ENV", "_sonnet_rate"):
+            self.assertFalse(hasattr(ol, name), name)
+        os.environ["SONNET_PER_TOKEN_USD"] = "999"
+        self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "specialist", 1000, 500), sonnet_expected(1000, 500), delta=DELTA)
+        self.assertEqual(self.ledger.get_breakdown()["unpriced_models"], [])
+
+    def test_the_tier_names_and_loose_spelling_are_accepted_and_filed_under_the_ledger_names(self):
+        for name in ("haiku", "  Claude-Haiku ", "SONNET", "opus", " QWEN "):
+            self.ledger.record_call(name, "router", 1, 1)
+        by_model = self.ledger.get_breakdown()["by_model"]
+        self.assertEqual({m: v["calls"] for m, v in by_model.items()}, {"qwen": 1, "claude-haiku": 2, "claude-sonnet": 1, "claude-opus": 1})
+
+    def test_the_table_is_read_at_call_time(self):
+        changed = {"claude-haiku-5-5": {"input_per_million": 1.0, "output_per_million": 2.0}, "claude-sonnet-5-5": {"input_per_million": 3.0, "output_per_million": 4.0},
+                   "qwen": {"input_per_million": 5.0, "output_per_million": 6.0}}
+        with mock.patch.object(ol, "PRICING", changed):
+            self.assertAlmostEqual(self.ledger.record_call("claude-haiku", "router", 1_000_000, 1_000_000), 3.0, delta=DELTA)
+            self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "specialist", 1_000_000, 1_000_000), 7.0, delta=DELTA)
+            self.assertAlmostEqual(self.ledger.record_call("claude-opus", "specialist", 1_000_000, 1_000_000), 7.0, delta=DELTA)  # opus follows its alias
+            self.assertAlmostEqual(self.ledger.record_call("qwen", "router", 1_000_000, 1_000_000), 11.0, delta=DELTA)
+
+    def test_a_model_with_no_usable_price_is_recorded_at_zero_marked_unpriced_and_warned_about_once(self):
+        with mock.patch.object(ol, "PRICING", {}), self.assertLogs(LOGGER, level="WARNING") as logged:
             first = self.ledger.record_call("claude-sonnet", "decomposer", 1000, 500)
             second = self.ledger.record_call("claude-sonnet", "specialist", 2000, 800)
         self.assertEqual((first, second, self.ledger.get_total_cost()), (0.0, 0.0, 0.0))
-        self.assertEqual(len(logged.records), 1)  # one warning per ledger, not one per call
-        self.assertIn(ol.SONNET_PRICE_ENV, logged.output[0])
+        self.assertEqual(len(logged.records), 1)  # one warning per ledger and model, not one per call
+        self.assertIn("PRICING", logged.output[0])
         breakdown = self.ledger.get_breakdown()
         sonnet = breakdown["by_model"]["claude-sonnet"]
         self.assertEqual(breakdown["unpriced_models"], ["claude-sonnet"])
         self.assertEqual((breakdown["calls"], sonnet["calls"], sonnet["unpriced_calls"]), (2, 2, 2))
         self.assertEqual((sonnet["tokens_in"], sonnet["tokens_out"]), (3000, 1300))  # the tokens are still counted
 
-    def test_a_sonnet_rate_that_is_not_an_amount_is_unpriced_and_never_raises(self):
-        for bad in ("abc", "-1", "nan", "inf", "-inf", "   ", ""):
-            with self.subTest(value=bad):
-                os.environ[ol.SONNET_PRICE_ENV] = bad
-                ledger = ol.OrchestrationLedger()
-                with self.assertLogs(LOGGER, level="WARNING"):
-                    self.assertEqual(ledger.record_call("claude-sonnet", "specialist", 10, 10), 0.0)
-                self.assertEqual(ledger.get_breakdown()["unpriced_models"], ["claude-sonnet"])
+    def test_a_price_that_is_not_an_amount_makes_the_model_unpriced_and_never_raises(self):
+        good = {"input_per_million": 1.0, "output_per_million": 1.0}
+        for label, entry in (("text", {"input_per_million": "x", "output_per_million": 1.0}), ("negative", {"input_per_million": -1.0, "output_per_million": 1.0}),
+                             ("nan", {"input_per_million": float("nan"), "output_per_million": 1.0}), ("inf", {"input_per_million": 1.0, "output_per_million": float("inf")}),
+                             ("bool", {"input_per_million": True, "output_per_million": 1.0}), ("missing key", {"input_per_million": 1.0}), ("not a dict", 5), ("none", None)):
+            with self.subTest(entry=label):
+                with mock.patch.object(ol, "PRICING", {"claude-sonnet-5-5": entry, "claude-haiku-5-5": good, "qwen": good}), self.assertLogs(LOGGER, level="WARNING"):
+                    self.assertEqual(ol.OrchestrationLedger().record_call("claude-sonnet", "specialist", 10, 10), 0.0)
 
-    def test_a_sonnet_rate_of_zero_is_a_price_not_a_missing_one(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0"
-        self.assertEqual(self.ledger.record_call("claude-sonnet", "specialist", 10, 10), 0.0)
+    def test_a_price_of_zero_is_a_price_not_a_missing_one(self):
+        free = {"input_per_million": 0.0, "output_per_million": 0.0}
+        with mock.patch.object(ol, "PRICING", {"claude-sonnet-5-5": free}):
+            self.assertEqual(self.ledger.record_call("claude-sonnet", "specialist", 10, 10), 0.0)
         breakdown = self.ledger.get_breakdown()
         self.assertEqual((breakdown["unpriced_models"], breakdown["by_model"]["claude-sonnet"]["unpriced_calls"]), ([], 0))
-
-    def test_the_sonnet_rate_is_read_on_every_call(self):
-        with self.assertLogs(LOGGER, level="WARNING"):
-            self.assertEqual(self.ledger.record_call("claude-sonnet", "specialist", 100, 100), 0.0)
-        os.environ[ol.SONNET_PRICE_ENV] = "0.00001"
-        self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "specialist", 100, 100), 200 * 0.00001, delta=DELTA)
-
-    def test_all_four_models_in_one_run_add_up(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0.000003"
-        self.ledger.record_call("qwen", "router", 500, 20)
-        self.ledger.record_call("claude-haiku", "router", 300, 10)
-        self.ledger.record_call("claude-sonnet", "decomposer", 800, 300)
-        self.ledger.record_call("claude-opus", "synthesizer", 4000, 900)
-        expected = qwen_expected(500, 20) + cg.HAIKU_COST_PER_CHECK_USD + 1100 * 0.000003 + opus_expected(4000, 900)
-        self.assertAlmostEqual(self.ledger.get_total_cost(), expected, delta=DELTA)
-        self.assertEqual([m for m, v in self.ledger.get_breakdown()["by_model"].items() if v["calls"]], list(ol.MODELS))
-
-    def test_the_prices_are_read_from_their_owners_at_call_time_not_typed_in_the_ledger(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0.5"
-        with mock.patch.object(q, "INPUT_USD_PER_MILLION", 2.0), mock.patch.object(q, "OUTPUT_USD_PER_MILLION", 4.0), \
-                mock.patch.object(t4, "OPUS_USD_PER_MILLION", (1.0, 3.0)), mock.patch.object(cg, "HAIKU_COST_PER_CHECK_USD", 0.5):
-            self.assertAlmostEqual(self.ledger.record_call("qwen", "router", 1_000_000, 1_000_000), 6.0, delta=DELTA)
-            self.assertAlmostEqual(self.ledger.record_call("claude-opus", "synthesizer", 1_000_000, 1_000_000), 4.0, delta=DELTA)
-            self.assertAlmostEqual(self.ledger.record_call("claude-haiku", "router", 1, 1), 0.5, delta=DELTA)
-            self.assertAlmostEqual(self.ledger.record_call("claude-sonnet", "specialist", 1, 1), 1.0, delta=DELTA)
-
-    def test_the_tier_names_and_loose_spelling_are_accepted_and_filed_under_the_ledger_names(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0.000001"
-        for name in ("haiku", "  Claude-Haiku ", "SONNET", "opus", " QWEN "):
-            self.ledger.record_call(name, "router", 1, 1)
-        by_model = self.ledger.get_breakdown()["by_model"]
-        self.assertEqual({m: v["calls"] for m, v in by_model.items()}, {"qwen": 1, "claude-haiku": 2, "claude-sonnet": 1, "claude-opus": 1})
 
     def test_a_call_that_cannot_be_recorded_is_counted_logged_costs_nothing_and_never_raises(self):
         bad = [("gpt-4", "router", 1, 1), ("qwen4-max", "router", 1, 1), (None, "router", 1, 1), ("qwen", "planner", 1, 1), ("qwen", None, 1, 1), ("qwen", "router", -1, 1),
@@ -151,7 +169,6 @@ class PricingTests(LedgerCase):
 
 class BreakdownTests(LedgerCase):
     def fill(self):
-        os.environ[ol.SONNET_PRICE_ENV] = "0.000002"
         self.ledger.record_call("qwen", "router", 400, 10)
         self.ledger.record_call("claude-haiku", "router", 400, 10)
         self.ledger.record_call("claude-sonnet", "decomposer", 1000, 400)
@@ -162,9 +179,9 @@ class BreakdownTests(LedgerCase):
     def test_cost_by_phase(self):
         self.fill()
         by_phase = self.ledger.get_breakdown()["by_phase"]
-        self.assertAlmostEqual(by_phase["router"]["cost_usd"], qwen_expected(400, 10) + cg.HAIKU_COST_PER_CHECK_USD, delta=DELTA)
-        self.assertAlmostEqual(by_phase["decomposer"]["cost_usd"], 1400 * 0.000002, delta=DELTA)
-        self.assertAlmostEqual(by_phase["specialist"]["cost_usd"], 2900 * 0.000002 + opus_expected(3000, 700), delta=DELTA)
+        self.assertAlmostEqual(by_phase["router"]["cost_usd"], qwen_expected(400, 10) + haiku_expected(400, 10), delta=DELTA)
+        self.assertAlmostEqual(by_phase["decomposer"]["cost_usd"], sonnet_expected(1000, 400), delta=DELTA)
+        self.assertAlmostEqual(by_phase["specialist"]["cost_usd"], sonnet_expected(2000, 900) + opus_expected(3000, 700), delta=DELTA)
         self.assertAlmostEqual(by_phase["synthesizer"]["cost_usd"], opus_expected(5000, 1200), delta=DELTA)
         self.assertEqual({p: v["calls"] for p, v in by_phase.items()}, {"router": 2, "decomposer": 1, "specialist": 2, "synthesizer": 1})
         self.assertEqual((by_phase["specialist"]["tokens_in"], by_phase["specialist"]["tokens_out"]), (5000, 1600))
@@ -206,7 +223,7 @@ class BreakdownTests(LedgerCase):
 
     def test_reset_clears_the_calls_the_rejections_and_the_warnings_but_keeps_the_run_id(self):
         self.ledger.record_call("qwen", "router", 100, 10)
-        with self.assertLogs(LOGGER, level="WARNING"):
+        with mock.patch.object(ol, "PRICING", {}), self.assertLogs(LOGGER, level="WARNING"):
             self.ledger.record_call("nope", "router", 1, 1)
             self.ledger.record_call("claude-sonnet", "specialist", 1, 1)
         run_id = self.ledger.run_id
@@ -214,7 +231,7 @@ class BreakdownTests(LedgerCase):
         breakdown = self.ledger.get_breakdown()
         self.assertEqual((breakdown["calls"], breakdown["total_cost_usd"], breakdown["rejected_calls"], breakdown["unpriced_models"], breakdown["by_phase_model"]), (0, 0.0, 0, [], {}))
         self.assertEqual((self.ledger.get_total_cost(), self.ledger.run_id), (0.0, run_id))
-        with self.assertLogs(LOGGER, level="WARNING") as again:  # the once-per-ledger unpriced warning starts over
+        with mock.patch.object(ol, "PRICING", {}), self.assertLogs(LOGGER, level="WARNING") as again:  # the once-per-ledger unpriced warning starts over
             self.ledger.record_call("claude-sonnet", "specialist", 1, 1)
         self.assertEqual(len(again.records), 1)
 
@@ -326,7 +343,7 @@ class SyncHookTests(LedgerCase):
     def test_the_ledger_never_writes_to_the_cost_governor(self):
         governor = cg.get_cost_governor()
         before = (governor.get_spend_report()["total"], governor.get_tier4_report()["total"])
-        with mock.patch.object(cg.CostGovernor, "record_spend") as record_spend, self.assertLogs(LOGGER, level="WARNING"):
+        with mock.patch.object(cg.CostGovernor, "record_spend") as record_spend:
             for model in ol.MODELS:
                 self.ledger.record_call(model, "specialist", 1000, 500)
             self.ledger.get_total_cost()
