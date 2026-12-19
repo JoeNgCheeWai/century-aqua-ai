@@ -45,6 +45,7 @@ from app.api.council import router as council_router
 from app.api.council_sessions import router as council_sessions_router
 from app.api.cross_check import router as cross_check_router
 from app.api.cso import router as cso_router
+from app.api.cso_outcomes import router as cso_outcomes_router
 from app.api.cso_upload import router as cso_upload_router
 from app.api.cto import router as cto_router
 from app.api.documents import router as documents_router
@@ -70,6 +71,8 @@ app.include_router(cmo_router)
 app.include_router(cso_router)
 # POST /api/cso/upload: the CEO hands the CSO a document, which is PROPOSED to the Century Internal RAG (never ingested directly). Gated by INTERNAL_CEO_KEY (header X-Internal-CEO-Key) and ENABLE_INTERNAL_RAG.
 app.include_router(cso_upload_router)
+# POST /api/cso/upload_outcome: the CEO feeds measured farm outcomes (FarmRecord rows) so the 24 h learning job can settle predictions. Gated by INTERNAL_CEO_KEY (header X-Internal-CEO-Key); one transaction writes the records and an AdminAuditLog row.
+app.include_router(cso_outcomes_router)
 # AI_COS (Chief of Staff, the founder's strategic advisor in conversation; internal only, POST /api/cos, Phase 1) has its own INTERNAL_COS_KEY (header X-Internal-Cos-Key) and a rate limit of 30 per minute.
 app.include_router(cos_router)
 # Dr. Aqua's PUBLIC airlock endpoint (POST /api/dr_aqua): the tier is resolved by the SERVER (the body has no tier field), free and pro are limited to 10 messages per 5 hours, Haiku only.

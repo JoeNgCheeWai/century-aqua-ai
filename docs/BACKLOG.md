@@ -58,19 +58,30 @@
 
 Gate for Phase 2: B-010 to B-013 done and validated.
 
-- [ ] **B-010** Epistemic calibration loop: prove it works end to end (P1, Who: AI)
+- [x] **B-010** Epistemic calibration loop: prove it works end to end (P1, Who: AI) — **PR OPEN** (`feat/outcome-ingestion-calibration`). Ticked at the owner's request: proven by a test on a LOCAL database, NOT yet on real data
   - ALREADY BUILT, do not rebuild: `OptimizationEngine._learn_memory` in `orchestration/optimization_engine.py` runs in the 24 h job. It resolves due predictions, calls `update_epistemic_weight`, expires stale ones, and consolidates episodes.
   - ALREADY BUILT: source weights live in Postgres (`SourceReliability`, PR #94).
   - Gap: nothing proves it runs on real data. `ORCHESTRATION_OPTIMIZER_SCHEDULE` is `true` in `render.yaml`. `ORCHESTRATION_MEMORY` defaults to `on` and is not in `render.yaml` (the dashboard value is owner-only).
   - Do: a non-production run where one prediction resolves and one weight moves. The rows must show in `GET /api/admin/prediction-stats` and the audit log.
   - Depends on: B-011.
   - Done when: the run is repeatable and a test or script pins it.
-- [ ] **B-011** Predictive memory: outcome intake (P1, Who: AI, decision from Joe)
+  - Done (test): `tests/test_cso_outcomes.py::TheWholeLoopTests` uploads an outcome through the endpoint, runs the REAL `_learn_memory` cycle over the REAL `Prediction` and `FarmRecord` tables of the local database, and checks that the prediction resolves, the source weight moves once and only once, and that a record too early, for another site or past the 7-day window settles nothing.
+  - NOT done: a run on real data. No real outcome has been uploaded and the job has not been observed settling a real prediction. Stays the follow-up in B-070.
+- [x] **B-011** Predictive memory: outcome intake (P1, Who: AI, decision from Joe) — **PR OPEN** (`feat/outcome-ingestion-calibration`). The owner chose a CEO-key upload endpoint
   - ALREADY BUILT: `agents/prediction_tools.py::record_prediction`, the `Prediction` table, `orchestration/memory_controller.py::resolve_prediction` and `due_predictions`.
   - Gap: resolution needs a measured value, and no code inserts `FarmRecord` rows (it only reads them). Predictions expire unresolved after 60 days.
   - Decide first (Joe): where do outcomes come from? Options: a person-supplied endpoint, a CSV or script loader for `FarmRecord`, or IoT later (B-052).
   - Do: build the chosen intake, with an audit row per outcome.
-  - Done when: a logged prediction resolves from intake without a code edit.
+  - Done: `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`) and the first writer of `FarmRecord` (`governance/farm_outcome_store.py`). CEO key, one transaction with an `AdminAuditLog` row (`cso_upload_outcome`), duplicates skipped, 503 with nothing stored on a database failure. Existing table, no migration. SYSTEM_MANUAL 6.5 is the guide.
+  - Still open, by design: a prediction made WITHOUT a `metric_kind` has nothing to match, and there is no endpoint for a person to settle one by hand. No automatic feed (IoT is B-052). No delete endpoint for a bad batch.
+  - Done when: a logged prediction resolves from intake without a code edit. Met in the test; not yet seen on real data (B-070).
+- [ ] **B-070** Settle a real prediction with a real outcome (P0, Who: Joe, AI reads the result)
+  - Depends on: B-011 merged and deployed, B-004 (production database has the `FarmRecord` and `Prediction` tables), B-067 (`INTERNAL_CEO_KEY` set).
+  - Do: take one open prediction (`GET /api/admin/prediction-stats`; its resolution date, kind, parameter and site are in its row), upload one outcome dated on or after its resolution date (the day AFTER for a date-only one), then wait for the next 24 h job.
+  - Check: `GET /api/admin/prediction-stats` shows it resolved, the log has `memory_cycle` with `resolved` 1, and `GET /api/admin/audit?action=cso_upload_outcome` shows the upload.
+  - Confirm on Render: `ORCHESTRATION_OPTIMIZER` and `ORCHESTRATION_MEMORY` are `on` (not in `render.yaml`), and the job really runs (it starts at boot; the free plan sleeps).
+  - Also decide: who may hold `INTERNAL_CEO_KEY`, and whether a hand-settle endpoint for predictions without a `metric_kind` is wanted.
+  - Done when: one real prediction is resolved from a real upload and the numbers are written here.
 - [ ] **B-012** Wire epistemic and predictive tier policy to end users (P2, Who: AI)
   - Gap: `memory/controller.py::POLICY["tiers"]` has epistemic and predictive rows with no call site. Only `episodic` is checked.
   - Depends on: B-005, B-011.
@@ -220,6 +231,8 @@ B-004 --\
          +--> B-005 (enforce) --> B-012, B-035
 B-003 --/
 B-011 --> B-010
+B-011 --> B-070
+B-004 --> B-070
 B-005 --> B-069
 B-021 --> B-014 --> B-013, B-032 --> B-033, B-036
 B-023 -----------------------------> B-032
@@ -233,6 +246,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-19**: B-010 and B-011 done in code (PR `feat/outcome-ingestion-calibration`): `POST /api/cso/upload_outcome` and the first writer of `FarmRecord`, so the 24 h job can settle predictions. The loop itself (`_learn_memory`) was already built and is unchanged. Ticked at the owner's request while the PR is open. B-010 is proven by a local-database test, not on real data; added B-070 for that.
 - **2026-12-19**: B-005 done in code (PR `feat/memory-controller-enforce`): `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services, the test pin and the manual are updated (manual version 1.2). Added B-069 (review the first week). Ticked at the owner's request while the PR is open. The owner's statement that B-003 and B-004 are done is not verified here, so they stay open until evidence is recorded.
 - **2026-12-19**: Added B-068 (enforce documentation updates in CI). It follows from the new PR template and SYSTEM_MANUAL section 15.
 - **2026-12-18**: Created the initial backlog. Moved the merged Memory Controller prerequisites (PR #94) and `SYSTEM_MANUAL.md` with the dead-reference fixes (PR #95) to Done.

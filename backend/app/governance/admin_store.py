@@ -281,6 +281,7 @@ DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     "memory_calibration": ("outcome", "from", "to", "audit_id"),
     "memory_consolidation": ("role", "merged", "archived", "episodes", "clusters", "applied"),
     "memory_decision": ("mode", "op", "store", "decision", "reasons", "would_block", "enforced", "blocked", "held_on_probation", "salience"),
+    "cso_upload_outcome": ("batch", "received", "inserted", "duplicates", "payload_hash", "kinds"),  # numbers, ids and a hash: the farm names, values and notes are never in the row
     "council_governance": ("session_id", "status", "tier", "requested_agents", "seated_agents", "gaps", "stages_gated", "model_calls", "input_tokens",
                            "output_tokens", "logged_turns_by_agent", "flat_cost_usd", "cost_basis", "delivery", "gate"),
     "executive_queue": ("action", "request_id", "ok"),
