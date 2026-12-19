@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.5
+- **Version:** 1.6
 - **Date:** December 19, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -497,7 +497,7 @@ Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `gov
 
 Indexes: `timestamp`, and `actorId` with `timestamp`. `GET /api/admin/audit` returns only a per-action allow-list of `details` keys (`governance/admin_store.py::DETAIL_KEYS`); any action not on the list comes back as `details: null` with `details_redacted: true`. Without `start_date` it covers the last 30 days.
 
-Actions written today (each name was checked as a string literal in `backend/app`): `agent_kill`, `agent_restore`, `agent_reset`, `memory_decision`, `memory_status_change`, `memory_consolidation`, `memory_calibration`, `immune_system_triggered`, `immune_routing_decision`, `routing_threshold_adjusted`, `tier4_routing_decision`, `orchestration_plan`, `orchestration_optimization`, `orchestration_memory`, `epistemic_conflict_detected`, `scenario_model_run`, `cos_degraded`, `cos_adjust_budget`, `cos_disable_routing_tier`, `cto_emergency_fetch`, `cto_propose_hotfix`, `cto_run_sandbox_tests`, `cto_create_emergency_pr`, `cto_rollback_hotfix`, `cto_rollback_hotfix_confirmed`, `cto_draft_code_fix`, `coo_approve_hotfix`, `coo_reject_hotfix`, `internal_rag_approval`, `internal_rag_ingestion`, `council_governance`, `executive_read`, `executive_memory`, `executive_queue`, `sentiment_detected`, `tone_adjusted`, `feedback_recorded`, `immune_tuning_recommended`, `cso_upload_outcome`. The list is not exhaustive (the COO's task decisions and the Boardroom write rows too): `TODO: verify` for any action added after this commit.
+Actions written today (each name was checked as a string literal in `backend/app`): `agent_kill`, `agent_restore`, `agent_reset`, `memory_decision`, `memory_status_change`, `memory_consolidation`, `memory_calibration`, `immune_system_triggered`, `immune_routing_decision`, `routing_threshold_adjusted`, `tier4_routing_decision`, `orchestration_plan`, `orchestration_optimization`, `orchestration_memory`, `epistemic_conflict_detected`, `scenario_model_run`, `cos_degraded`, `cos_adjust_budget`, `cos_disable_routing_tier`, `cto_emergency_fetch`, `cto_propose_hotfix`, `cto_run_sandbox_tests`, `cto_create_emergency_pr`, `cto_rollback_hotfix`, `cto_rollback_hotfix_confirmed`, `cto_draft_code_fix`, `coo_approve_hotfix`, `coo_reject_hotfix`, `internal_rag_approval`, `internal_rag_ingestion`, `council_governance`, `executive_read`, `executive_memory`, `executive_queue`, `sentiment_detected`, `tone_adjusted`, `feedback_recorded`, `immune_tuning_recommended`, `cso_upload_outcome`, `doc_automator_triggered`, `cto_draft_doc_update`, `doc_automator_webhook_auth_failed`. The list is not exhaustive (the COO's task decisions and the Boardroom write rows too): `TODO: verify` for any action added after this commit.
 
 `AgentAuditLog` (one row per executive answer or executor run, Clause 6): `id`, `agentId`, `userId`, `query`, `response`, `constitutionalScore` (1 to 100, a surface check), `sourcesCited[]`, `reasoningChain[]`, `scenarios` (Json), `preConsultationRequests` (Json), `authorizationRequest` (Json), `humanAction` (`Pending`, `Approved`, `Modified`, `Rejected`), `humanActionAt`, `humanActionBy`, `executionMeta` (Json: orchestration id, status `success`, `failed` or `blocked_by_kill_switch`, tokens, cost, attempts, error code, `user_tier`, 50-character query preview, model), `timestamp`. A decision never rewrites the agent's own `timestamp`.
 
@@ -524,6 +524,31 @@ File: `backend/app/orchestration/proposal_automator.py`. Started by `main.py::_s
 - `POST /api/cso/upload` (`api/cso_upload.py`, header `X-Internal-CEO-Key` against `INTERNAL_CEO_KEY`, body `content`, `source`, `classification`, `sensitivity`) creates the proposal in `pending_co_review`.
 
 Sources: `api/authorization.py`, `agents/operational_approval.py`, `agents/exec_approval.py`, `agents/exec_requests.py`, `agents/coo_emergency_tools.py`, `agents/coo_tools.py`, `agents/coo_review.py`, `agents/safe_to_implement.py`, `agents/ceo_agent.py`, `agents/tools.py`, `governance/internal_rag_approval.py`, `governance/ceo_notifications.py`, `governance/admin_store.py`, `governance/audit.py`, `orchestration/proposal_automator.py`, `api/memory.py`, `api/boardroom.py`, `api/cso_upload.py`, `main.py`, `frontend/prisma/schema.prisma`, `render.yaml`.
+
+### 8.7 Audited Documentation Automator, Part 1 (B-073)
+
+A merged pull request makes the AI_CTO DRAFT an update to the two living documents. **Part 1 stops at a stored draft.** The COO's review (Part 2) and the branch, commit and documentation PR (Part 3) are NOT built: nothing in Part 1 changes a file, a branch or a pull request. It is a separate path from the Walled Garden (section 8.6): the draft never enters the Internal RAG, no CSO, CAO or CEO step touches it, and `review_internal_document` cannot see it.
+
+| Step | What happens | Code |
+|---|---|---|
+| 1 | GitHub sends `POST /api/webhooks/github`. With `ENABLE_DOC_AUTOMATOR` off (the default) the answer is 200 and NOTHING else happens: no signature check, no task, no audit row | `api/webhooks.py`, `doc_automator.enabled` |
+| 2 | Flag on but `GITHUB_WEBHOOK_SECRET` unset: 503, nothing processed | `api/webhooks.py` |
+| 3 | The signature is checked on the RAW body before the JSON is read: `X-Hub-Signature-256` against HMAC-SHA256 of the body with the secret, constant-time. A bad or missing one is 403 and one `doc_automator_webhook_auth_failed` row (the caller's address and the header's state; of a well-formed signature only the scheme and 8 characters). At most 20 such rows a minute per process; a body over 2 MB is refused unread | `doc_automator.verify_signature`, `record_auth_failure` |
+| 4 | Only `pull_request` with `action` `closed` and `merged` exactly `true`, from the repository `tools.allowed_repo()` names, merged into its default branch, and not from a `docs/auto-sync-pr-` branch (no loop). Anything else: 200, ignored | `doc_automator.parse_event` |
+| 5 | A valid event: 202 at once, and `asyncio.create_task` runs the pipeline (the council and boardroom pattern: tasks kept in `_tasks`, at most 3 at once, one run per PR number) | `doc_automator.start_pipeline` |
+| 6 | The pipeline reads the PR's file list (a GET through `GITHUB_PAT`). A PR that changed only the two documents needs no draft. Otherwise it writes `doc_automator_triggered`. No row, no model call (audit first) | `doc_automator.run_pipeline` |
+| 7 | It reads the diff (a GET, secrets masked, cut to 60,000 characters) and asks the CTO for a JSON draft: ONE direct model call on the CTO's model with the Executive Constitution first, NO tools, no library, no memory. The CTO kill switch is honoured. The PR title, description and diff are fenced as DATA | `doc_automator.ask_cto`, `build_prompt` |
+| 8 | The draft is checked in code. It may name ONLY `SYSTEM_MANUAL.md` (repository root) and `docs/BACKLOG.md`, by exact match, and only as additions (`append_to_section`, `insert_after_heading`). One other file, one other operation, a missing section, too much text or anything that looks like a secret refuses the WHOLE draft with a warning (no partial draft is kept) | `doc_automator.parse_draft` |
+| 9 | The draft is kept in memory at `pending_coo_review` and `cto_draft_doc_update` is written. If that row cannot be written the draft is discarded: no draft without its audit row | `doc_proposal_store.create_draft`, `discard_draft` |
+
+- **Audit rows (`AdminAuditLog`, plain SQL through `db.transaction()` like the boardroom):** `doc_automator_triggered` (actor `doc_automator`: `pr_number`, `pr_title`, `commit_hash`, `files_changed`), `cto_draft_doc_update` (actor `ai_cto`: `pr_number`, `draft_id`, `target_files`, `summary`, `reasoning`) and `doc_automator_webhook_auth_failed` (actor `github_webhook`: `ip_address`, `signature_header`). All three are on the `admin_store.DETAIL_KEYS` allow-list with exactly those keys, so they show in `GET /api/admin/audit`. No diff, no draft body and no secret is ever in a row. **`reasoning` is the one free-text key on that list**: `tests/test_mission_control_admin_api.py` bans free text in `DETAIL_KEYS`, and it was relaxed for this one pair on purpose (owner decision). It is the CTO's own words about documentation, refused if it looks like a secret, and cut to 200 characters when shown.
+- **The store** (`orchestration/doc_proposal_store.py`): a module-level dict, in memory, bounded at 200 drafts (the oldest is dropped, its audit row stays). It returns copies, imports nothing from the RAG or vector modules, and is lost on a restart.
+- **Config:** `ENABLE_DOC_AUTOMATOR` and `GITHUB_WEBHOOK_SECRET` (section 9.4). The PR is read through the existing `GITHUB_PAT` (it needs Pull requests: read). No new write token exists in Part 1.
+- **Limits (code facts):** the draft's section anchors are NOT checked against the real files in Part 1 (Part 3 must check them before it writes). A refused, empty or failed run leaves the `doc_automator_triggered` row and a log line, not a row of its own. GitHub does not retry a failed delivery; replay it from the webhook's Deliveries page. Drafts, run counters and the failure-row limit are per process. Behind Render's proxy `request.client.host` may be the proxy's address (B-060), so the address in the failure row can be that. Proven only on a scripted model, a fake GitHub and an in-memory audit log: no real webhook, model or database was used.
+- **Rollback:** set `ENABLE_DOC_AUTOMATOR` to `false` (or unset it). No deploy, no data change.
+- **Tests:** `tests/test_doc_automator.py` (60 tests, no database, no network, no model).
+
+Sources: `api/webhooks.py`, `orchestration/doc_automator.py`, `orchestration/doc_proposal_store.py`, `governance/admin_store.py`, `agents/tools.py`, `agents/llm_cache.py`, `main.py`, `render.yaml`, `backend/.env.example`.
 
 ## 9. Environment Variables (Canonical Reference)
 
@@ -623,6 +648,8 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `ENABLE_TIER4_MODEL_CLASSIFIER` | One Haiku tie-break for the Tier 4 classifier | off | not set | YES | `governance/tier4_classifier.py` |
 | `COO_AUTO_APPROVAL` | COO approval authority (tasks, hotfixes, memory promotion, consolidation) | off | `"off"` | YES | `agents/operational_approval.py` |
 | `ENABLE_INTERNAL_RAG` | The Walled Garden workflow. `false` or `off`: ingestion fails, queries return nothing | ON | not set | YES | `governance/internal_rag_ingestor.py` |
+| `ENABLE_DOC_AUTOMATOR` | The documentation automator's GitHub webhook (section 8.7, B-073 Part 1). `on`, `true`, `1`, `yes`; off: `POST /api/webhooks/github` answers 200 and does nothing | off | `"false"` (both services) | YES | `orchestration/doc_automator.py` |
+| `GITHUB_WEBHOOK_SECRET` | The secret the GitHub webhook signs deliveries with (HMAC-SHA256, `X-Hub-Signature-256`). Flag on and unset: 503. Never in a file | none | `sync: false` (both services), a secret | Unset turns the feature off (503) | `orchestration/doc_automator.py` |
 | `PROPOSAL_AUTOMATOR_ENABLED` | Background COO routing of proposals. Exactly `true` | off | not set | YES | `orchestration/proposal_automator.py` |
 | `PROPOSAL_AUTOMATOR_POLL_INTERVAL`, `PROPOSAL_AUTOMATOR_MAX_ATTEMPTS` | Poll seconds, attempts per proposal | 10, 2 | not set | n/a | `orchestration/proposal_automator.py` |
 | `ENABLE_SCHEDULED_FETCH` | 48-hour strategic fetch sweep. `false`, `off`, `0`, `no` turn it off; a typo is OFF | ON | not set | YES | `orchestration/fetch_scheduler.py` |
@@ -1021,7 +1048,7 @@ Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red t
 ```
 backend/app/
   __init__.py  (0)  package marker
-  main.py  (276)  FastAPI app: routers, CORS, startup hooks, /api/health, legacy /api/chat
+  main.py  (283)  FastAPI app: routers, CORS, startup hooks, /api/health, legacy /api/chat
   agents/
     __init__.py  (0)  package marker
     base_constitution.py  (140)  Executive Constitution Clauses 0 to 15, Council Clause 17, build_system_prompt
@@ -1117,6 +1144,7 @@ backend/app/
     memory.py  (117)  Memory review: /held (admin), /probation and /promote (CEO)
     operations.py  (37)  GET /api/operations/summary
     orchestrate.py  (60)  POST /api/orchestrate/execute
+    webhooks.py  (62)  POST /api/webhooks/github: signed GitHub webhook of the documentation automator (flag-gated, B-073)
     security.py  (221)  Key checks (require_*_key), actor header, kill-switch gate require_agent_active
     admin/
       __init__.py  (1)  package marker
@@ -1140,7 +1168,7 @@ backend/app/
     data_collection.py  (54)  Negative-donation schema (pydantic), automated_screener and signature
   governance/
     __init__.py  (0)  package marker
-    admin_store.py  (503)  Mission Control queries; DETAIL_KEYS allow-list for audit details
+    admin_store.py  (509)  Mission Control queries; DETAIL_KEYS allow-list for audit details
     audit.py  (333)  AgentAuditLog and AgentState writes (Clause 6); executionMeta
     audit_report.py  (150)  The COO's audit report
     ceo_notifications.py  (151)  CEO notifications for critical decisions
@@ -1214,6 +1242,8 @@ backend/app/
     internal_knowledge.py  (91)  Internal RAG context for tier-4 agents
     llm_executor.py  (442)  Orchestrator LLM loop, kill-switch read, THINKING_BY_TIER
     memory_controller.py  (863)  Policy layer over memory/controller.py: write gate, rules, predictions, source weights
+    doc_automator.py  (458)  Documentation automator Part 1: signature check, merged-PR filter, CTO draft pipeline, audit rows (B-073, flag-gated)
+    doc_proposal_store.py  (103)  In-memory store of the CTO's documentation drafts (separate from the Internal RAG; never ingests)
     optimization_engine.py  (1173)  24-hour learning job, ParamStore, PgParamStore, constraint tightening, effective_optimized_tiers
     orchestration_ledger.py  (266)  Per-run cost ledger and PRICING table
     orchestrator_agent.py  (497)  Orchestrator V1.1 (keyword classifier) used by consultation and executor; TIER_HIERARCHY
@@ -1294,6 +1324,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Dr. Aqua through the Chief of Staff | `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` by decision | Enable after observing the internal endpoints |
 | Epistemic and predictive memory for end users | Policy rows have no end-user call site. The CEO can now upload outcomes (`POST /api/cso/upload_outcome`, section 6.5), but none has been uploaded and nothing sends them automatically | Wire the policy; upload real outcomes (B-010); IoT intake is B-052 |
 | Gaussian optimizer state, `rag_config`, `memory_config` | In Postgres only with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on (B-071, migration `20261219120000_add_gaussian_rag_state`, section 5.5). Flag off: JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy. `constraints` is still JSON only | Apply the migration, turn the flag on in staging first. `constraints` stays on B-020 |
+| Audited Documentation Automator, Part 1 | Built, OFF (`ENABLE_DOC_AUTOMATOR`, section 8.7, B-073): a signed GitHub webhook starts a CTO draft of `SYSTEM_MANUAL.md` and `docs/BACKLOG.md` updates after a merged PR, kept in memory with three audit rows. Proven only on a scripted model, a fake GitHub and an in-memory audit log. The COO review (Part 2) and the commit and documentation PR (Part 3) are NOT built, so nothing is ever written to the repository | Joe: set `GITHUB_WEBHOOK_SECRET`, add the webhook in GitHub (pull_request events, JSON), switch the flag on in staging first. Part 2 and Part 3 are B-073 |
 | Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded). Checked 2026-12-19 on `e8dcac3`: still true with the flag off. With `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on, `internal` is tuned too and the CAO, COO and CMO use the tuned `top_k` and threshold and write a numbers-only retrieval record with a cited-ratio signal (section 5.5, Part 2, `agents/exec_retrieval.py`). Flag off, they write none, as before. `read_knowledge_base` is not tuned. Part 2 is proven only on a scripted model | Joe: apply the migration, turn the flag on in staging, check `GaussianState` fills from real traffic. Whether to tune model-initiated retrieval tools is B-072 |
 | Full test-suite failures | 58 failures and 4 errors in the last full run, not traced | Trace them; isolate the API key in the flaky tests |
 
@@ -1404,6 +1435,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.6 | `c4b07e5` | Backlog B-073, Part 1 of the Audited Documentation Automator: new `POST /api/webhooks/github` (`api/webhooks.py`), new `orchestration/doc_automator.py` (HMAC-SHA256 signature check on the raw body, merged-PR filter, a background task that has the CTO DRAFT updates to `SYSTEM_MANUAL.md` and `docs/BACKLOG.md` only, checked in code: any other file refuses the whole draft) and `orchestration/doc_proposal_store.py` (in-memory, separate from the Internal RAG, never ingests). Three `AdminAuditLog` actions, all on `admin_store.DETAIL_KEYS`: `doc_automator_triggered`, `cto_draft_doc_update`, `doc_automator_webhook_auth_failed`. New flag `ENABLE_DOC_AUTOMATOR` (default off: the endpoint answers 200 and does nothing) and secret `GITHUB_WEBHOOK_SECRET`, both in `render.yaml` (both services) and `backend/.env.example`. New section 8.7; updated 9.4, 13, 14.2 and the audit action list. New test file `tests/test_doc_automator.py` (60). The guard in `tests/test_mission_control_admin_api.py` that bans free text in `DETAIL_KEYS` was relaxed for exactly one pair, `cto_draft_doc_update` / `reasoning` (owner decision). The COO review (Part 2) and the commit and PR (Part 3) are NOT built: Part 1 changes nothing in the repository. Proven on a scripted model only |
 | 2026-12-19 | 1.5 | `f0b4db1` | Backlog B-071, Part 2 of the Gaussian RAG sweep (same flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, no new variable, no migration): the CAO, COO and CMO pass the plan's tuned `top_k` and `similarity_threshold` to their own library search and leave a numbers-only retrieval record (`params`, `relevance_score`, `token_cost`, `mean_similarity`, `cited_ratio`) under `executionMeta.chief_of_staff.applied.retrieval`. New `agents/exec_retrieval.py` (shared helper; shared ceiling `MAX_TUNED_TOP_K` = 10; cited ratio is `null`, not 0, when no valid `[n]` is found; blended 0.5 / 0.5 with the mean similarity only when known; computed from the pre-rewrite `model_text`); `exec_tools.cos_meta` and `plan_execution_meta` gain an optional `retrieval` argument (default `None`, byte-identical when absent). `read_knowledge_base`, the CTO's path, Dr. Aqua, CSO and `routing_optimizer.py` are untouched. New section 5.5 Part 2 block; updated 13 and 14.2. New test file `tests/test_exec_retrieval.py` (35). Flag off, nothing changes. Verified on a scripted model only |
 | 2026-12-19 | 1.4 | `e8dcac3` | Backlog B-071, Part 1 of the Gaussian RAG sweep: new flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` (default off, an additional gate on `ORCHESTRATION_OPTIMIZER`); new tables `GaussianState` and `GaussianHarvestState` (migration `20261219120000_add_gaussian_rag_state`) and `governance/gaussian_state_store.py` holding the Gaussian optimizer's observations, harvest watermark, `rag_config` and `memory_config`, with the JSON files as fallback and a 60 s failure cooldown; `optimization_engine.effective_optimized_tiers()` adds the `internal` tier (the CTO's) with the flag on. New section 5.5; updated 7.2, 9.4, 13 and 14.2. New test file `tests/test_gaussian_state_store.py`. Flag off, nothing changes. `chunk_size` and `decay_rate` are still not applied per request; CAO, COO and CMO are not wired (Part 2). The migration is applied to the LOCAL database only |
 | 2026-12-19 | 1.3 | `fff6fac` | Backlog B-010 and B-011: new `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`) and the first writer of `FarmRecord` (`governance/farm_outcome_store.py`), so the 24 h job can settle predictions. Existing table, no migration. CEO key, one transaction with an `AdminAuditLog` row (`cso_upload_outcome`, on the `DETAIL_KEYS` allow-list). New section 6.5; updated 0.2, 6.1, 6.4, 9, 13, 14.2 and the audit action list. New test file `tests/test_cso_outcomes.py`. The loop itself (`optimization_engine._learn_memory`) is unchanged. No real outcome has been uploaded |

@@ -56,6 +56,7 @@ from app.api.founder_console import router as founder_console_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
 from app.api.orchestrate import router as orchestrate_router
+from app.api.webhooks import router as webhooks_router
 
 app = FastAPI(title="Century Aquaculture Intelligence Platform (CAIP)")
 
@@ -134,6 +135,9 @@ app.include_router(founder_console_router)
 # The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}, POST /api/boardroom/{job_id}/approve): async, consultation tier only, a report is held for the CEO.
 # INTERNAL_BOARDROOM_KEY opens the first two, INTERNAL_CEO_KEY the approval; each answers 503 until set.
 app.include_router(boardroom_router)
+# The Audited Documentation Automator's GitHub webhook (POST /api/webhooks/github, B-073 Part 1): OFF unless ENABLE_DOC_AUTOMATOR (then it answers 200 and does nothing). Its only key is GitHub's own HMAC
+# signature (GITHUB_WEBHOOK_SECRET); a merged pull request starts the CTO's documentation draft in a background task. Nothing is changed in the repository in Part 1.
+app.include_router(webhooks_router)
 
 
 # The Chief of Staff's self-optimization (app/orchestration/optimization_engine.py): the 24-hour learning job. OFF unless ORCHESTRATION_OPTIMIZER_SCHEDULE is on/true/1/yes (and the

@@ -289,6 +289,11 @@ DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     "executive_memory": ("tool", "outcome", "vector_id", "ok"),
     "task_event": ("event", "audit_id", "agent", "status", "risk"),
     "coo_oversight": ("event", "audit_id", "agent", "status", "risk"),
+    # The Audited Documentation Automator, Part 1 (B-073). These rows hold DOCUMENTATION text and a PR's title: ``summary`` and ``reasoning`` are the CTO's own words and ``pr_title`` is the author's,
+    # so they are cut to MAX_DETAIL_TEXT here, like every string. No diff, no draft body and no secret is ever in a row: the writer (orchestration/doc_automator.py) never puts one there.
+    "doc_automator_triggered": ("pr_number", "pr_title", "commit_hash", "files_changed"),
+    "cto_draft_doc_update": ("pr_number", "draft_id", "target_files", "summary", "reasoning"),
+    "doc_automator_webhook_auth_failed": ("ip_address", "signature_header"),
 }
 MAX_DETAIL_TEXT = 200
 OPEN_NOTIFICATIONS = "(\"status\" IN ('unread', 'read'))"

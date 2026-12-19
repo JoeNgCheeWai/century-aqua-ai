@@ -557,9 +557,19 @@ class AllowlistTests(unittest.TestCase):
 
     def test_no_allowed_key_is_one_known_to_carry_free_text(self):
         free_text = ("note", "reason", "reasoning", "query", "response", "text", "insight", "context", "memo", "title", "explanation")
+        # ONE deliberate, owner-approved exemption (B-073 Part 1): the CTO's ``reasoning`` for its documentation draft is shown on cto_draft_doc_update ONLY. It is the CTO's own words about
+        # documentation (never a user's question or answer), the writer refuses a draft whose reasoning looks like a secret (doc_automator.parse_draft), it is cut to MAX_DETAIL_TEXT here, and the
+        # row holds no diff and no draft body. Any OTHER action or key with free text still fails this test. A test below pins that the exemption is exactly this one pair.
+        exempt = {("cto_draft_doc_update", "reasoning")}
         for action, keys in admin_store.DETAIL_KEYS.items():
             for key in keys:
-                self.assertNotIn(key, free_text, (action, key))
+                if (action, key) not in exempt:
+                    self.assertNotIn(key, free_text, (action, key))
+
+    def test_the_free_text_exemption_is_exactly_one_action_and_one_key(self):
+        free_text = ("note", "reason", "reasoning", "query", "response", "text", "insight", "context", "memo", "title", "explanation")
+        found = {(action, key) for action, keys in admin_store.DETAIL_KEYS.items() for key in keys if key in free_text}
+        self.assertEqual(found, {("cto_draft_doc_update", "reasoning")})
 
     def test_every_action_a_writer_uses_is_either_listed_or_deliberately_withheld(self):
         withheld = {"coo_task_decision", "coo_memory_promotion"}  # their details carry the COO's own words
