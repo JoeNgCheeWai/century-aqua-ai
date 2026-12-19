@@ -19,6 +19,11 @@ more than MAX_RELEVANCE_DROP. 5. P(new beats current) must exceed CONFIDENCE_REQ
 
 LIMITS. The 0.90 is a model probability under a Gaussian, fixed-hyper-parameter, independent-noise assumption, not a guarantee; runs are not independent draws of the future. State is one JSON
 file, written atomically, kept to MAX_OBSERVATIONS per tier and query type, so the model learns across restarts. Pure Python (no numpy): a few dozen points.
+
+DURABLE STATE (ENABLE_GAUSSIAN_RAG_OPTIMIZATION, default OFF). With the flag off nothing below applies and the optimizer is exactly what it was: a JSON file. With it on, an optional ``durable`` store
+(governance/gaussian_state_store.py, handed in by the optimization engine: this module imports nothing from the governance layer) holds the observations and the harvest watermark in Postgres, and the
+JSON file becomes the FALLBACK: Postgres is asked first and is the authority whenever it answers; a write it refuses goes to the file, so nothing is dropped. The flag also lets the platform's own
+``internal`` tier (the CTO's) be tuned, under its own policy (INTERNAL_TIER_POLICY, never allowed to spend more); see policy_for and active_tiers. OPTIMIZED_TIERS and TIER_POLICY are NOT changed by the flag.
 """
 
 from __future__ import annotations
@@ -58,6 +63,13 @@ TIER_POLICY: dict[str, dict[str, Any]] = {
     "consultation": {"cost_weight": 0.10, "max_top_k": 10, "may_spend_more": True},
 }
 
+# The optional extension (see DURABLE STATE above). Read on every call, like the other switches: exactly on / true / 1 / yes turns it on, anything else (unset included) is OFF.
+GAUSSIAN_RAG_ENV = "ENABLE_GAUSSIAN_RAG_OPTIMIZATION"
+OPTIMIZER_MODE_ENV = "ORCHESTRATION_OPTIMIZER"  # the engine's own switch (off | shadow | on, default on, a typo means off): the extension is an ADDITIONAL gate on top of it
+INTERNAL_TIER = "internal"  # the platform's own staff tier: the CTO is internal-only (api/cto.py COS_PILOT_TIER), so without this tier its retrieval records are never learned from
+# Used ONLY while the flag is on. Enterprise's cost weight and top_k cap, but NEVER allowed to spend more: nothing has been learned for this tier yet, so it may only tighten until the data says otherwise.
+INTERNAL_TIER_POLICY: dict[str, Any] = {"cost_weight": 0.20, "max_top_k": 8, "may_spend_more": False}
+
 COST_REF_TOKENS = 4000.0
 MIN_OBSERVATIONS = 20
 MAX_OBSERVATIONS = 60
@@ -77,6 +89,31 @@ def _num(value: Any) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
+def _optimizer_not_off() -> bool:
+    """ORCHESTRATION_OPTIMIZER is not off: unset or blank is the default (on); shadow and on count; anything else, a typo included, is OFF. The same reading as the engine's own mode() (a test pins that they agree)."""
+    value = os.getenv(OPTIMIZER_MODE_ENV)
+    return True if value is None or not value.strip() else value.strip().lower() in ("shadow", "on")
+
+
+def rag_flag_on() -> bool:
+    """True only when ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on (default OFF) AND ORCHESTRATION_OPTIMIZER is not off. Read on every call. With the optimizer off the extension is off, whatever its own flag says."""
+    return os.getenv(GAUSSIAN_RAG_ENV, "").strip().lower() in ("on", "true", "1", "yes") and _optimizer_not_off()
+
+
+def policy_for(tier: Any) -> dict[str, Any] | None:
+    """The tier's safety policy, or None for a tier that is not tuned. The three paid tiers always; ``internal`` only while the flag is on. Nothing is mapped: a tier is itself or it is unknown."""
+    if not isinstance(tier, str):
+        return None
+    if tier in TIER_POLICY:
+        return TIER_POLICY[tier]
+    return INTERNAL_TIER_POLICY if tier == INTERNAL_TIER and rag_flag_on() else None
+
+
+def active_tiers() -> tuple[str, ...]:
+    """The tiers this optimizer tunes right now: OPTIMIZED_TIERS exactly as it is with the extension off, plus ``internal`` with it on (the flag on and the optimizer not off: see rag_flag_on)."""
+    return (*OPTIMIZED_TIERS, INTERNAL_TIER) if rag_flag_on() else OPTIMIZED_TIERS
+
+
 def defaults() -> dict[str, float]:
     return {name: spec[2] for name, spec in SPACE.items()}
 
@@ -89,8 +126,9 @@ def normalize_params(params: Any, tier: str | None = None) -> dict[str, float]:
         value = _num(source.get(name))
         if value is not None:
             out[name] = min(high, max(low, value))
-    if tier in TIER_POLICY:
-        out["top_k"] = min(out["top_k"], TIER_POLICY[tier]["max_top_k"])
+    policy = policy_for(tier)
+    if policy is not None:
+        out["top_k"] = min(out["top_k"], policy["max_top_k"])
     return {n: (int(round(v)) if SPACE[n][3] else round(v, 4)) for n, v in out.items()}
 
 
@@ -204,15 +242,39 @@ class GaussianOptimizer:
     Thread-safe; never raises for a bad observation or a corrupt file (a bad observation is refused and reported by the False it returns; a corrupt file reads as 'nothing learned').
     """
 
-    def __init__(self, path: Path | None = None) -> None:
-        self._path, self._lock = path, threading.RLock()
+    def __init__(self, path: Path | None = None, durable: Any = None) -> None:
+        """``durable``: an optional Postgres-backed state (governance/gaussian_state_store.GaussianStateStore: ``load()`` answers {observations, harvested_until} or None, ``save_observations`` answers
+        True or False; neither raises). Used ONLY while ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on; ``path`` stays the fallback. The tuned rag_config and memory_config are not kept here: the engine's
+        params store holds them (its PgParamStore puts them in Postgres under the same flag)."""
+        self._path, self._lock, self._durable = path, threading.RLock(), durable
 
     @property
     def path(self) -> Path:
         return self._path or state_path()
 
     # --- persistence
+    def _durable_store(self) -> Any:
+        """The durable store while the flag is on (read per call, so the switch acts at once), else None: the optimizer is then the JSON file it always was."""
+        return self._durable if self._durable is not None and rag_flag_on() else None
+
     def _load(self) -> dict[str, Any]:
+        durable = self._durable_store()
+        snapshot = durable.load() if durable is not None else None
+        if snapshot is not None:  # Postgres answered: it is the authority (an empty answer means nothing learned yet, not 'look in the file')
+            return {"version": 1, "updated_at": None, "observations": snapshot["observations"], "harvested_until": snapshot["harvested_until"]}
+        return self._load_file()
+
+    def _save(self, data: dict[str, Any], touched: list[str] | None = None, watermark: bool = False) -> bool:
+        """Postgres first when it is on and usable: the ``touched`` keys' observations (all of them when None) and, with ``watermark``, the harvest marker, in ONE transaction, so the marker can never
+        run ahead of the observations it covers. When Postgres is off, unusable or refuses, the whole state goes to the file, as it always did."""
+        durable = self._durable_store()
+        if durable is not None:
+            keys = list(data["observations"]) if touched is None else touched
+            if durable.save_observations({key: data["observations"].get(key, []) for key in keys}, data.get("harvested_until") if watermark else None):
+                return True
+        return self._save_file(data)
+
+    def _load_file(self) -> dict[str, Any]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -224,7 +286,7 @@ class GaussianOptimizer:
             return {"version": 1, "updated_at": None, "observations": {}}
         return data
 
-    def _save(self, data: dict[str, Any]) -> bool:
+    def _save_file(self, data: dict[str, Any]) -> bool:
         try:
             path = self.path
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -257,7 +319,7 @@ class GaussianOptimizer:
         stored) for an unknown tier or query type, a relevance outside 0 to 1, or a cost that is negative or not a number. At most MAX_OBSERVATIONS are kept per tier and query type (the newest).
         """
         relevance, cost = _num(relevance_score), _num(token_cost)
-        if tier not in TIER_POLICY or query_type not in QUERY_TYPES or relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0 or not isinstance(params, dict):
+        if policy_for(tier) is None or query_type not in QUERY_TYPES or relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0 or not isinstance(params, dict):
             return False
         row = {"params": normalize_params(params, tier), "relevance": round(relevance, 4), "cost": round(cost, 2), "at": datetime.now(timezone.utc).isoformat()}
         with self._lock:
@@ -266,21 +328,22 @@ class GaussianOptimizer:
             rows.append(row)
             del rows[:-MAX_OBSERVATIONS]
             data["updated_at"] = row["at"]
-            return self._save(data)
+            return self._save(data, touched=[_key(tier, query_type)])
 
 
     def record_batch(self, items: list[dict[str, Any]], harvested_until: str | None = None) -> int:
         """Log many runs with ONE file write (the daily job reads a month of history). Each item is {params, relevance_score, token_cost, tier, query_type}; a bad one is skipped.
         ``harvested_until`` (an ISO time) is stored as the watermark so the next cycle skips what this one read. Returns how many were stored."""
-        stored = 0
+        stored, touched = 0, []
         with self._lock:
             data = self._load()
             for item in items if isinstance(items, list) else []:
                 if not isinstance(item, dict):
                     continue
                 tier, query_type, relevance, cost = item.get("tier"), item.get("query_type"), _num(item.get("relevance_score")), _num(item.get("token_cost"))
-                if tier not in TIER_POLICY or query_type not in QUERY_TYPES or relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0 or not isinstance(item.get("params"), dict):
+                if policy_for(tier) is None or query_type not in QUERY_TYPES or relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0 or not isinstance(item.get("params"), dict):
                     continue
+                touched.append(_key(tier, query_type))
                 rows = data["observations"].setdefault(_key(tier, query_type), [])
                 rows.append({"params": normalize_params(item["params"], tier), "relevance": round(relevance, 4), "cost": round(cost, 2), "at": datetime.now(timezone.utc).isoformat()})
                 del rows[:-MAX_OBSERVATIONS]
@@ -289,7 +352,7 @@ class GaussianOptimizer:
                 data["harvested_until"] = harvested_until
             if stored or harvested_until:
                 data["updated_at"] = datetime.now(timezone.utc).isoformat()
-                self._save(data)
+                self._save(data, touched=list(dict.fromkeys(touched)), watermark=bool(harvested_until))  # the observations and the marker are written together: both persist or neither does
         return stored
 
     def harvested_until(self) -> str | None:
@@ -309,7 +372,7 @@ class GaussianOptimizer:
         current = normalize_params(current_params, tier)
         result: dict[str, Any] = {"changed": False, "params": current, "current": current, "reason": "", "confidence": None, "observations": 0, "predicted": None}
         try:
-            if tier not in TIER_POLICY:
+            if policy_for(tier) is None:
                 result["reason"] = f"{tier!r} is not an optimized tier"
                 return result
             if query_type not in QUERY_TYPES:
@@ -336,7 +399,7 @@ class GaussianOptimizer:
             return result
 
     def _search(self, tier: str, query_type: str, current: dict[str, float], relevance: GaussianProcess, cost: GaussianProcess, n: int) -> dict[str, Any] | None:
-        policy, here = TIER_POLICY[tier], _unit(current)
+        policy, here = policy_for(tier) or TIER_POLICY[tier], _unit(current)
         cur_rel = max(relevance.predict(here), 1e-3)
         cur_cost = max(cost.predict(here), 1e-3)
         best, seen, tested = None, {tuple(current.values())}, 0

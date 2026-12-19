@@ -27,6 +27,8 @@ TRANSPARENCY. Every decision (applied, shadow, withheld, learned, reverted, sour
 
 PERSISTENCE. Learned parameters live in one JSON file (ORCHESTRATION_PARAMS_PATH, default backend/var/orchestration_params.json), written atomically. LIMIT: on a host with an
 ephemeral disk (Render's free plan) the file survives a restart but not a redeploy; the engine then simply starts with nothing learned, which is the safe state.
+With ENABLE_GAUSSIAN_RAG_OPTIMIZATION on (default OFF, and only while ORCHESTRATION_OPTIMIZER is not off) the Gaussian Optimizer's state moves to Postgres (GaussianState and
+GaussianHarvestState, governance/gaussian_state_store.py) with these files as the fallback, and the platform's own ``internal`` tier is tuned too (effective_optimized_tiers). Off, none of that exists.
 
 CONFIG. ORCHESTRATION_OPTIMIZER = off | shadow | on (default on; anything unrecognised is OFF). shadow computes and logs but applies nothing. The 24-hour job starts only when
 ORCHESTRATION_OPTIMIZER_SCHEDULE is on. Only the ENTERPRISE and CONSULTATION tiers are optimized.
@@ -49,6 +51,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.governance import db
+from app.governance import gaussian_state_store as gss
 from app.governance import learned_state_store as default_state
 from app.orchestration import gaussian_optimizer as gauss
 from app.orchestration import memory_controller as mc
@@ -198,6 +201,15 @@ def mode() -> str:
     return value if value in MODES else "off"
 
 
+def effective_optimized_tiers() -> tuple[str, ...]:
+    """
+    The tiers the Gaussian Optimizer learns from and tunes RIGHT NOW. ENABLE_GAUSSIAN_RAG_OPTIMIZATION off (the default), or ORCHESTRATION_OPTIMIZER off: exactly gaussian_optimizer.OPTIMIZED_TIERS,
+    as it always was. Both allow it: those plus ``internal``, the tier the CTO (internal-only) runs on, whose retrieval records were otherwise thrown away. Read on every call. Nothing is mapped to
+    another tier. (``OPTIMIZATION_TIERS`` above, the tiers whose CONSTRAINTS are tightened, is a different list and is not touched.)
+    """
+    return gauss.active_tiers()
+
+
 def params_path() -> Path:
     configured = os.getenv(PARAMS_PATH_ENV, "").strip()
     return Path(configured) if configured else Path(__file__).resolve().parents[2] / "var" / "orchestration_params.json"
@@ -278,7 +290,9 @@ class PgParamStore(ParamStore):
     """
     ParamStore with the LEARNED memory state in Postgres: the ``rules`` section (table MemoryRule) and the ``sources`` section (table SourceReliability), which used to be lost on
     every Render redeploy with the JSON file. The other sections (constraints, rag_config, memory_config, last_run) stay in the JSON file, so ``load()`` and ``update()`` keep the
-    exact shape and meaning every caller already relies on.
+    exact shape and meaning every caller already relies on. EXCEPT while ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on (default off): then rag_config and memory_config (the Gaussian Optimizer's tuned
+    entries) are read from and written to Postgres too (governance/gaussian_state_store.py), by the same rule: Postgres is the authority when it answers, the file is the fallback and keeps its
+    own copy as found. Off, none of that code runs and this class is exactly what it was.
 
       * READ: load() returns the file's sections with rules and sources replaced by Postgres's, cached for CACHE_SECONDS (rules_for runs on every request).
       * WRITE: update() runs ``change`` on that merged dict, then upserts ONLY the rules and sources the change touched (one transaction), and writes the JSON file only when one of
@@ -292,10 +306,12 @@ class PgParamStore(ParamStore):
     CACHE_SECONDS = 15.0
     FAILURE_COOLDOWN_SECONDS = 60.0
     PG_SECTIONS = ("rules", "sources")
+    GAUSSIAN_SECTIONS = ("rag_config", "memory_config")  # in Postgres too, but ONLY while ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on
 
-    def __init__(self, path: Path | None = None, state: Any = None) -> None:
+    def __init__(self, path: Path | None = None, state: Any = None, gaussian_state: Any = None) -> None:
         super().__init__(path)
         self._state = state  # a module like app.governance.learned_state_store (load_all, save_changes, is_missing_table); None means that module
+        self._gaussian_state = gaussian_state  # a gaussian_state_store.GaussianStateStore; None means the shared one, unless ``state`` was injected (a test store never reaches the real database)
         self._cache: tuple[float, dict[str, Any], dict[str, Any]] | None = None
         self._skip_until = 0.0
 
@@ -303,10 +319,23 @@ class PgParamStore(ParamStore):
     def state(self) -> Any:
         return self._state or default_state
 
+    @property
+    def gaussian_state(self) -> Any:
+        """The Gaussian state store this store and the Gaussian Optimizer share (one cache, one failure cooldown); None for a store built with an injected ``state`` and no ``gaussian_state``."""
+        if self._gaussian_state is not None:
+            return self._gaussian_state
+        return gss.get_store() if self._state is None else None
+
+    def _gaussian(self) -> Any:
+        """The Gaussian state store while ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on (and ORCHESTRATION_OPTIMIZER is not off), else None. Read per call."""
+        return self.gaussian_state if gauss.rag_flag_on() else None
+
     def reset(self) -> None:
         """Forget the cache and the failure cooldown (tests, and a deploy that has just applied the migration)."""
         with self._lock:
             self._cache, self._skip_until = None, 0.0
+        if self.gaussian_state is not None and hasattr(self.gaussian_state, "reset"):
+            self.gaussian_state.reset()
 
     def _usable(self) -> bool:
         return (self._state is not None or db.is_configured()) and time.monotonic() >= self._skip_until
@@ -339,12 +368,42 @@ class PgParamStore(ParamStore):
             pg = self._pg_state()
             if pg is not None:
                 data["rules"], data["sources"] = pg
+            configs = self._gaussian_configs()
+            if configs is not None:  # Postgres answered (an empty answer is 'nothing tuned yet'): it is the authority over the file's rag_config and memory_config
+                data["rag_config"], data["memory_config"] = configs
             return data
+
+    def _gaussian_configs(self) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """(rag_config, memory_config) from Postgres while the flag is on, else None (the file's own are used). Never raises."""
+        try:
+            gaussian = self._gaussian()
+            return gaussian.load_configs() if gaussian is not None else None
+        except Exception as exc:
+            logger.error("optimization_engine: the Gaussian configuration could not be read (%s); using the parameters file", type(exc).__name__)
+            return None
+
+    def _write_gaussian(self, data: dict[str, Any], before: dict[str, Any] | None) -> bool:
+        """
+        Send the rag_config and memory_config entries that changed (all of them when ``before`` is None) to Postgres. True when Postgres has them, or when nothing changed and it answers: the file then
+        keeps ITS rag_config and memory_config as found. False when the flag is off, nothing can be reached or Postgres refused: the file carries them, as it always did. Never raises.
+        """
+        try:
+            gaussian = self._gaussian()
+            if gaussian is None:
+                return False
+            keys = [(tier, query_type) for section in self.GAUSSIAN_SECTIONS for tier, by_type in data[section].items() if isinstance(by_type, dict)
+                    for query_type, entry in by_type.items() if isinstance(entry, dict) and (before is None or ((before.get(section) or {}).get(tier) or {}).get(query_type) != entry)]
+            if not keys:
+                return gaussian.load_configs() is not None
+            return bool(gaussian.save_configs(data["rag_config"], data["memory_config"], list(dict.fromkeys(keys))))
+        except Exception as exc:
+            logger.error("optimization_engine: the Gaussian configuration could not be written (%s); the parameters file carries it", type(exc).__name__)
+            return False
 
     def update(self, change: Callable[[dict[str, Any]], None]) -> bool:
         with self._lock:
             data = self.load()
-            before = {key: copy.deepcopy(data[key]) for key in self.PG_SECTIONS}
+            before = {key: copy.deepcopy(data[key]) for key in (*self.PG_SECTIONS, *self.GAUSSIAN_SECTIONS)}
             change(data)  # an exception propagates and nothing is saved, as in ParamStore
             return self._write(data, before)
 
@@ -359,6 +418,7 @@ class PgParamStore(ParamStore):
         and is rewritten only when one of ITS sections changed; if Postgres is unusable or refuses, the whole dict goes to the file, as it always did.
         """
         changed = {key: {k: v for k, v in data[key].items() if isinstance(v, dict) and (before is None or before[key].get(k) != v)} for key in self.PG_SECTIONS}
+        kept = (*self.PG_SECTIONS, *(self.GAUSSIAN_SECTIONS if self._write_gaussian(data, before) else ()))  # the sections Postgres holds: the file's own copy of them is left exactly as found
         authority = self._usable()
         wrote_pg = False
         if authority and (changed["rules"] or changed["sources"]):
@@ -370,8 +430,8 @@ class PgParamStore(ParamStore):
         if not (wrote_pg or (authority and not (changed["rules"] or changed["sources"]))):
             return ParamStore.save(self, data)  # Postgres is not usable, or just refused this write: everything goes to the file
         on_file = ParamStore.load(self)
-        payload = {**data, **{key: on_file[key] for key in self.PG_SECTIONS}}  # the file's OWN rules and sources are left exactly as found
-        if all(payload.get(key) == on_file.get(key) for key in (*(k for k in PARAM_SECTIONS if k not in self.PG_SECTIONS), "updated_at", "last_run")):
+        payload = {**data, **{key: on_file[key] for key in kept}}  # the file's OWN copy of what Postgres holds is left exactly as found
+        if all(payload.get(key) == on_file.get(key) for key in (*(k for k in PARAM_SECTIONS if k not in kept), "updated_at", "last_run")):
             return True  # nothing of the file's own changed: no rewrite
         return ParamStore.save(self, payload)
 
@@ -547,7 +607,7 @@ def retrieval_observation(row: Any) -> dict[str, Any] | None:
         record = applied.get("retrieval") if isinstance(applied, dict) else None
         tier = plan.get("user_tier") if isinstance(plan, dict) else None
         qt = query_type_of(meta)
-        if not isinstance(record, dict) or tier not in gauss.OPTIMIZED_TIERS or qt is None or not isinstance(record.get("params"), dict):
+        if not isinstance(record, dict) or tier not in effective_optimized_tiers() or qt is None or not isinstance(record.get("params"), dict):
             return None
         relevance, cost = _number(record.get("relevance_score")), _number(record.get("token_cost"))
         if relevance is None or cost is None or not 0.0 <= relevance <= 1.0 or cost < 0:
@@ -783,7 +843,8 @@ class OptimizationEngine:
         (or ORCHESTRATION_GAUSSIAN_PATH when set)."""
         if self._gaussian is None:
             configured = os.getenv(gauss.STATE_PATH_ENV, "").strip()
-            self._gaussian = gauss.GaussianOptimizer(Path(configured) if configured else self.store.path.with_name("gaussian_optimizer.json"))
+            # durable: the Postgres state, only on a store that has one (the default PgParamStore, not a test's temporary store) and only used while the flag is on
+            self._gaussian = gauss.GaussianOptimizer(Path(configured) if configured else self.store.path.with_name("gaussian_optimizer.json"), durable=getattr(self.store, "gaussian_state", None))
         return self._gaussian
 
     def gaussian_for(self, tier: str, query_type: str, now: Any = None) -> dict[str, Any] | None:
@@ -792,7 +853,7 @@ class OptimizationEngine:
         Only for the tiers the optimizer tunes. An entry older than GAUSSIAN_MAX_AGE_DAYS since it was adopted or renewed is not active (a stopped job cannot leave stale tuning in force). Never raises.
         """
         try:
-            if tier not in gauss.OPTIMIZED_TIERS:
+            if tier not in effective_optimized_tiers():
                 return None
             data = self.store.load()
             rag = (data["rag_config"].get(tier) or {}).get(query_type)
@@ -828,7 +889,7 @@ class OptimizationEngine:
             params = self.store.load()
             changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
             renewals: list[tuple[str, str]] = []
-            for tier in gauss.OPTIMIZED_TIERS:
+            for tier in effective_optimized_tiers():
                 for query_type in QUERY_TYPES:
                     entry_rag = (params["rag_config"].get(tier) or {}).get(query_type) or {}
                     entry_mem = (params["memory_config"].get(tier) or {}).get(query_type) or {}

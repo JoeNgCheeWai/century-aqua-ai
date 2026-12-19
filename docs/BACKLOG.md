@@ -130,7 +130,16 @@ Gate for Phase 2: B-010 to B-013 done and validated.
   - `agents/ceo_agent.py` exists and nothing imports it. Needs a CEO-key endpoint (`INTERNAL_CEO_KEY`, `X-Admin-Id`).
 - [ ] **B-020** Move learned and tuned state off the ephemeral disk (P2, Who: AI)
   - Still JSON in `backend/var/`: Gaussian state, `constraints`, `rag_config`, `memory_config`. Lost on a free-plan redeploy.
+  - PROGRESS (B-071, PR open): the Gaussian state (observations, harvest watermark) and `rag_config` and `memory_config` now have Postgres tables, used only with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on. Still open here: `constraints` (JSON only), the flag being switched on in production, and the migration being applied there.
   - Also per process and reset on restart: immune thresholds and the spend ledger.
+- [ ] **B-071** Gaussian RAG state persistence and flag foundation (Part 1 of the Gaussian RAG sweep) (P1, Who: AI) — **PR OPEN** (`feat/gaussian-rag-state-persistence`)
+  - ALREADY BUILT, not redone: `orchestration/gaussian_optimizer.py` (RAG and memory parameters per tier and query type), `chief_of_staff._gaussian_config`, the daily `_learn_gaussian` cycle, `cto_agent.tuned_retrieval` and `retrieval_record`. `governance/routing_optimizer.py` is a separate optimizer (immune thresholds) and stays so.
+  - Found in the audit: the CTO runs on the `internal` tier, which is outside `OPTIMIZED_TIERS`, so its retrieval records were discarded and its plan was skipped. Nothing could be learned from real traffic.
+  - Done (flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, default off, an additional gate on top of `ORCHESTRATION_OPTIMIZER`): tables `GaussianState` and `GaussianHarvestState` (migration `20261219120000_add_gaussian_rag_state`) with `governance/gaussian_state_store.py` (cache, 60 s failure cooldown, JSON fallback, no text stored, watermark written with its observations); `optimization_engine.effective_optimized_tiers()` adds `internal` with the flag on (`INTERNAL_TIER_POLICY`, never spends more). Flag off: nothing changes. SYSTEM_MANUAL section 5.5 is the guide.
+  - Tests: `tests/test_gaussian_state_store.py` (88, five on the real LOCAL database only).
+  - NOT done (Part 2, stays open): wire CAO, COO and CMO to the tuned arguments and to a retrieval record; a usage or cited-ratio signal; `chunk_size` and `decay_rate` are still not applied per request. No Dr. Aqua change, no CSO change.
+  - Joe: apply the migration (workflow `.github/workflows/prisma-migrate.yml`, B-004 explains how), then set the flag in STAGING first. Applied to the LOCAL database only so far.
+  - Done when: merged, migration applied, flag on in staging, and a daily cycle has stored a row in `GaussianState` from real CTO traffic. Not met yet. Do not tick this item until then; the whole sweep is not done.
 - [ ] **B-022** Wrap `main.py::_start_optimization_job` in try/except and configure logging once at startup (P2, Who: AI)
   - The other two startup hooks already protect the boot. No file under `backend/app` configures logging, so `logger.info` is dropped.
 - [ ] **B-021** Fix the Opus cost understatement in the orchestration ledger (P1, Who: AI)
@@ -246,6 +255,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-19**: Added B-071 (Gaussian RAG state persistence and flag foundation, Part 1 of the sweep; PR `feat/gaussian-rag-state-persistence`, not ticked: it closes only when merged, migrated and seen working). Progress note on B-020: the Gaussian state and `rag_config` and `memory_config` now have Postgres tables behind `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` (default off). `constraints` is still JSON only, so B-020 stays open.
 - **2026-12-19**: B-010 and B-011 done in code (PR `feat/outcome-ingestion-calibration`): `POST /api/cso/upload_outcome` and the first writer of `FarmRecord`, so the 24 h job can settle predictions. The loop itself (`_learn_memory`) was already built and is unchanged. Ticked at the owner's request while the PR is open. B-010 is proven by a local-database test, not on real data; added B-070 for that.
 - **2026-12-19**: B-005 done in code (PR `feat/memory-controller-enforce`): `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services, the test pin and the manual are updated (manual version 1.2). Added B-069 (review the first week). Ticked at the owner's request while the PR is open. The owner's statement that B-003 and B-004 are done is not verified here, so they stay open until evidence is recorded.
 - **2026-12-19**: Added B-068 (enforce documentation updates in CI). It follows from the new PR template and SYSTEM_MANUAL section 15.
