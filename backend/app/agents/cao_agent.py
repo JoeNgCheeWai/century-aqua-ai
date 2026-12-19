@@ -13,7 +13,7 @@ from anthropic import AsyncAnthropic
 
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
-from app.agents import cto_tools, exec_checks, exec_requests, exec_tools, language_guard, operational_approval, prediction_tools
+from app.agents import cto_tools, exec_checks, exec_requests, exec_retrieval, exec_tools, language_guard, operational_approval, prediction_tools
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
@@ -101,7 +101,7 @@ The excerpts below come from Century Aqua's proprietary document library (trial 
 EXCERPTS>>>"""
 
 
-async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
+async def _build_system_prompt(query: str, use_rag: bool, retrieval_args: dict | None = None) -> tuple[str, list]:
     """Return the full system prompt (constitution first) and the retrieved sources (empty if none)."""
     if not use_rag:
         return BASE_SYSTEM_PROMPT, []
@@ -112,7 +112,7 @@ async def _build_system_prompt(query: str, use_rag: bool) -> tuple[str, list]:
     try:
         from app.rag.retrieval import retrieve_context_with_sources
 
-        result = await retrieve_context_with_sources(query)
+        result = await retrieve_context_with_sources(query, **(retrieval_args or {}))  # the tuned top_k and threshold, only with ENABLE_GAUSSIAN_RAG_OPTIMIZATION on and a ready plan that carried valid ones
     except Exception as exc:
         logger.warning("RAG unavailable (%s); answering without context.", type(exc).__name__)
         return BASE_SYSTEM_PROMPT, []
@@ -203,7 +203,8 @@ async def get_cao_result(
 
     messages.append({"role": "user", "content": query})
 
-    system, sources = await _build_system_prompt(query, use_rag)
+    retrieval_args = exec_retrieval.retrieval_args_for(execution_plan)  # {} unless ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on and a ready plan carries valid tuned values: then the call below is exactly the old one
+    system, sources = await _build_system_prompt(query, use_rag, retrieval_args) if retrieval_args else await _build_system_prompt(query, use_rag)
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cao" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
         system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
@@ -316,7 +317,9 @@ async def get_cao_result(
 
     audit_id = None
     if audit:
-        plan_meta = exec_tools.plan_execution_meta(AGENT_ID, execution_plan, outcome, model_used=model_id)  # None with no plan: the row is then recorded exactly as before
+        # The retrieval record (numbers only) is built from the model's OWN text, before the language guard and the strategic layer rewrote it; None with the flag off, so the row is then recorded exactly as before.
+        retrieval = exec_retrieval.retrieval_for_audit(execution_plan, sources, system, retrieval_args, model_text)
+        plan_meta = exec_tools.plan_execution_meta(AGENT_ID, execution_plan, outcome, model_used=model_id, retrieval=retrieval)  # None with no plan: the row is then recorded exactly as before
         audit_id, _ = await audit_module.record_response(
             AGENT_ID,
             user_id,
