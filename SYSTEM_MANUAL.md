@@ -3,8 +3,8 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.1
-- **Date:** December 18, 2026
+- **Version:** 1.3
+- **Date:** December 19, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
 - **Merged from:** DeepAqua Doctrine v1.0 (Dec 17, 2026), the Doctrine v1.0 Review (Dec 18, 2026), the Century Aqua AI SaaS Development Brief (Nov 17, 2026), and the code.
@@ -30,7 +30,7 @@
 | Frontend | Next.js with Prisma 7 and Clerk, hosted on Vercel | `frontend/next.config.ts`, `frontend/prisma/schema.prisma` |
 | Backend host | Render web service `caip-backend` (production), `caip-backend-staging`, cron `caip-sustainable-fetcher` | `render.yaml` |
 | Models (code defaults) | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | `backend/app/agents/model_tiers.py` |
-| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (160 `test_*.py` files) |
+| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (161 `test_*.py` files) |
 | Entry point | `uvicorn app.main:app` | `backend/Dockerfile`, `backend/app/main.py` |
 
 ### 0.3 Operating rules for any agent that edits this repository
@@ -153,7 +153,7 @@ Source: SaaS Development Brief section 2 (dated Nov 17, 2026) and Doctrine 1.4. 
 | Semantic | ✅ Yes | `rag/knowledge_retriever.py::with_knowledge`, called by every executive and `agents/dr_aqua.py` | None for retrieval itself. The chitchat skip and per-tier Gaussian parameters are in the plan and applied only when the optimizer is `on` and has learned entries |
 | Episodic | 🚧 Executives only, per ROLE not per USER | `ExecutiveMemory` has `role` and no user or tenant column (`schema.prisma`) | The brief promises a per-user "digital twin". Not built. Rules from `orchestration/memory_controller.py` are filed per owner, but the shared executive pool (`POOL_USER_ID`) is the only owner with an episode source |
 | Epistemic | 🚧 Partly | `memory/controller.py::confidence` scores notes served by `search_memory`. Conflict detection: `orchestration/conflict_detector.py` (`ENABLE_CONFLICT_DETECTION`, off) | Only `episodic` is wired in the gate (`POLICY` comment). No end-user call site for epistemic or predictive policy |
-| Predictive | 🚧 Partly | `agents/prediction_tools.py::record_prediction` (CAO and COO, enterprise and consultation), `Prediction` table, 24 h job resolves | Resolution needs measured outcomes (`FarmRecord` rows). Code only READS that table (`governance/farm_records.py`, `orchestration/memory_controller.py::_farm_outcome_sync`); no code under `backend/app` or `backend/scripts` inserts into it. A person supplies outcomes, or none resolve. Unresolved predictions expire after 60 days (`EXPIRE_AFTER_DAYS`) |
+| Predictive | 🚧 Partly | `agents/prediction_tools.py::record_prediction` (CAO and COO, enterprise and consultation), `Prediction` table, 24 h job resolves | Resolution needs measured outcomes (`FarmRecord` rows). The CEO supplies them with `POST /api/cso/upload_outcome` (section 6.5), the one writer of that table (`governance/farm_outcome_store.py`; `governance/farm_records.py` and `orchestration/memory_controller.py::_farm_outcome_sync` only READ it). Nothing sends outcomes by itself yet (IoT is backlog B-052), and no real upload has been made (`TODO: verify`). Unresolved predictions expire after 60 days (`EXPIRE_AFTER_DAYS`) |
 
 - User tier on memory calls: since PR #94 each executive calls `memory_controller.set_user_tier(user_tier)` before `with_memory` (`cao_agent.py`, `coo_agent.py`, `cmo_agent.py`, `cto_agent.py`, `cso_agent.py`). With no tier given, the agent's own `min_tier` decides (`memory/controller.py::_tier_ok`). A tier that is given but unknown counts as `free`.
 - The tier is the caller's claim on key-gated endpoints: the platform's server holds the key and names the tier. Dr. Aqua resolves the tier on the server from the `User` table (`api/dr_aqua.py::resolve_tier_from_auth`).
@@ -235,14 +235,15 @@ Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `
 
 | Item | Value | Where set |
 |---|---|---|
-| Executives' controller `backend/app/memory/controller.py` (`ctl`) | **SHADOW** in code default and in `render.yaml` (production and staging). Every read and write is judged and logged (`AdminAuditLog` action `memory_decision`); nothing is refused. `enforce` has never been set. A killed agent has no memory access in EVERY mode | `MEMORY_CONTROLLER_MODE` (`memory/controller.py::mode`; anything unrecognised means shadow) |
+| Executives' controller `backend/app/memory/controller.py` (`ctl`) | **ENFORCE** in `render.yaml` (production and staging), set by the B-005 pull request. It reaches a running service only if Render applies `render.yaml` to it (`TODO: verify`, owner-only: whether the services are Blueprint-linked); if not, set the variable in the Render dashboard. Staging follows a branch that is not on `origin` (section 11.4), so this merge does not change it. The code default is still **shadow** (an unset or unrecognised value means shadow, never enforce). The gates act (list below) and every decision is still logged (`AdminAuditLog` action `memory_decision`). A killed agent has no memory access in EVERY mode | `MEMORY_CONTROLLER_MODE` (`memory/controller.py::mode`; anything unrecognised means shadow) |
 | Orchestration policy layer `backend/app/orchestration/memory_controller.py` | Code default **`on`**; `render.yaml` does not set `ORCHESTRATION_MEMORY`, so the dashboard value is owner-only. Archiving raw episodes is a second switch, default off | `ORCHESTRATION_MEMORY` (off, shadow, on; a typo means off), `ORCHESTRATION_MEMORY_ARCHIVE` |
 | Which is definitive | `ctl` is the definitive controller (read and write gates on executives' memory). The orchestration module is its policy layer: it imports `ctl` and reuses its salience, clustering, tier table and soft archive. Do not merge them | `orchestration/memory_controller.py` docstring |
 | Learned state storage | Postgres tables `MemoryRule` and `SourceReliability` (PR #94), falling back to the JSON file `backend/var/orchestration_params.json` when no database, the migration is missing or the database fails. Migration `20261218100000_add_memory_rule_and_source_reliability` | `optimization_engine.PgParamStore`, `governance/learned_state_store.py` |
-| Production migration status | `TODO: verify` (owner-only). It was applied to the LOCAL database only. Apply with the manual workflow `.github/workflows/prisma-migrate.yml` | owner-only |
+| Production migration status | `TODO: verify` (owner-only). The owner states (2026-12-19) that the migrations are applied and shadow mode was monitored; the repository can show neither. Before that statement it was known to be applied to the LOCAL database only. Apply with the manual workflow `.github/workflows/prisma-migrate.yml` | owner-only |
 | Review path for held memories | `GET /api/memory/probation` and `POST /api/memory/{signature}/promote`, key `INTERNAL_CEO_KEY` plus `X-Admin-Id` | `api/memory.py`, `memory/controller.py::review_promote` |
-| Before `enforce` | Read the report first: `backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py` on real traffic | `render.yaml` comment, `scripts/memory_decision_report.py` |
+| While `enforce` is live | Read the report each week: `backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py` on real traffic | `render.yaml` comment, `scripts/memory_decision_report.py` |
 
+- What to expect now that `enforce` is set: refused or held writes (reasons `low_salience`, `near_duplicate`, `tier`, `unknown_role`), notes waiting on probation for the CEO (`GET /api/memory/probation`, which needs `INTERNAL_CEO_KEY`: `TODO: verify` it is set in Render), and no episodic memory for free-tier users (the gate judges the end user's tier when the request carries one). The salience thresholds are PROVISIONAL (`memory/controller.py` docstring). Roll back by setting `MEMORY_CONTROLLER_MODE=shadow` (sections 11.5 and 12.3). Follow-up: backlog B-069.
 - `enforce` effects (`memory/controller.py` docstring): a write below the salience floor or a near-duplicate is refused; a borderline write is saved on PROBATION (held back from readers); a read for an agent whose tier cannot use the store, or with too few words to search on, is not run; archived, probation, orphaned, stale or low-score notes are not served.
 - Doctrine 16.6 says `MEMORY_CONTROLLER_SHADOW_MODE=false` exits shadow mode. That variable does not exist. The variable is `MEMORY_CONTROLLER_MODE` (values `off`, `shadow`, `enforce`). Shadow mode never blocks, so it cannot be why writes are missing (section 12.3).
 
@@ -279,9 +280,36 @@ Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `
 
 ### 6.4 Admin reads
 
-`GET /api/memory/held` (admin key), `GET /api/memory/probation` (CEO key), `GET /api/admin/prediction-stats`, `GET /api/admin/emotional-memory/{user_id}`, `GET /api/admin/conflicts`, `GET /api/admin/scenarios`, all behind `INTERNAL_ADMIN_KEY` unless noted.
+`GET /api/memory/held` (admin key), `GET /api/memory/probation` (CEO key), `GET /api/admin/prediction-stats`, `GET /api/admin/emotional-memory/{user_id}`, `GET /api/admin/conflicts`, `GET /api/admin/scenarios`, all behind `INTERNAL_ADMIN_KEY` unless noted. The audit rows of outcome uploads: `GET /api/admin/audit?action=cso_upload_outcome` (counts, batch and hash only).
 
-Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `governance/learned_state_store.py`, `governance/prediction_store.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `agents/coo_tools.py`, `rag/knowledge_retriever.py`, `api/memory.py`, `api/authorization.py`, `frontend/prisma/schema.prisma`, `render.yaml`, `backend/.env.example`, `.github/workflows/prisma-migrate.yml`.
+### 6.5 Feeding outcomes to the learning loop (`POST /api/cso/upload_outcome`)
+
+Predictions settle only against measured numbers. This endpoint is how the CEO supplies them. It writes `FarmRecord` rows (the existing table: no migration) and one `AdminAuditLog` row, and nothing else.
+
+| Item | Value |
+|---|---|
+| Route | `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`, writer `governance/farm_outcome_store.py`). Not the same as `POST /api/cso/upload`, which proposes a DOCUMENT |
+| Auth | `X-Internal-CEO-Key` against `INTERNAL_CEO_KEY`. 401 for a missing or wrong key, 503 when the server has no key. Checked BEFORE the body is read, so a body that is not JSON is a 401 too. `X-Admin-Id` is optional and becomes the audit actor (`ceo` when absent; a malformed one is a 400) |
+| Body | A JSON array of 1 to 200 records, at most 256 KB (413 above that) |
+| Record | `farm_id` (the pond or site), `record_date` (ISO text, UTC when no zone; not more than a day ahead), `kind` (`water_quality`, `feeding`, `mortality`, `sampling`, `inventory` or `cost`), `metric_name`, `actual_value` (a finite number, at most 1e12), optional `measured_unit`, `source`, `notes`, `predicted_value` (accepted and NOT stored: the forecast is already in `Prediction`). An unknown field is a 422 |
+| Mapping to `FarmRecord` | `farm_id` to `site`, `record_date` to `recordedAt`, `metric_name` to `parameter` (snake_case, the same rule as `prediction_tools._slug`: "Dissolved oxygen" becomes `dissolved_oxygen`), `actual_value` to `value`, `kind` to `kind`, the batch id to `importBatch` |
+| Answer | `{batch, received, inserted, duplicates, payload_hash, audit_id, note}`. A 422 lists the place and the rule of each problem, never the value sent |
+| Audit | One row in the SAME transaction as the data: action `cso_upload_outcome`, target `FarmRecordBatch`, details = counts, batch, SHA-256 of the cleaned records, kinds. No value, note or farm name. Visible through `GET /api/admin/audit` (the keys are on `admin_store.DETAIL_KEYS`). If the audit row cannot be written, nothing is kept |
+| Failure | No database or a database error: 503 with a plain message and nothing stored (no records, no audit row). The error text is never returned or logged, only its type |
+| Re-sending | A row identical in kind, parameter, site, time and value is skipped and counted as a duplicate, so a file can be sent twice. There is no unique index behind it |
+
+How a record settles a prediction (code that already existed: `orchestration/memory_controller.py::fetch_farm_outcome`, called from `optimization_engine._learn_memory` in the 24 h job):
+
+- It is the FIRST record with the prediction's `kind` and `parameter` (and `site`, when the prediction named one, matched on the exact text) dated ON or AFTER the resolution date and before that date plus 7 days.
+- A date-only resolution date means 23:59:59 UTC of that day (`prediction_tools.parse_date`). A record dated midnight OF that day is too early: date it the day after.
+- The job runs once a day, and only when `ORCHESTRATION_OPTIMIZER` and `ORCHESTRATION_MEMORY` are both `on` (the code defaults) and `ORCHESTRATION_OPTIMIZER_SCHEDULE` is true (set in `render.yaml`). Nothing settles at upload time. It also starts only at boot, so a service that restarts less often than daily may not reach it (`TODO: verify` on Render).
+- A prediction with no `metric_kind` has no metric, so no record can ever match it. `prediction_tools.py` says a person must supply that result, and there is no endpoint for that yet.
+- Only Enterprise and Consultation predictions are settled. A miss lowers the source's weight (floor 0.7), a hit nudges it up, and each prediction moves a weight once.
+- Check the result with `GET /api/admin/prediction-stats` (open, resolved, accuracy) and the `memory_cycle` log line.
+
+Limits: the endpoint trusts the CEO's word that a number is true (nothing checks it against a sensor). A shared key identifies the caller system, not a person. A mistyped site or metric name stores a row that matches nothing. A bad batch has no delete endpoint: find it by `importBatch` and remove it in SQL. Tests: `backend/tests/test_cso_outcomes.py` (the real-database group runs only against the LOCAL database).
+
+Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `governance/learned_state_store.py`, `governance/farm_outcome_store.py`, `api/cso_outcomes.py`, `governance/prediction_store.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `agents/coo_tools.py`, `rag/knowledge_retriever.py`, `api/memory.py`, `api/authorization.py`, `frontend/prisma/schema.prisma`, `render.yaml`, `backend/.env.example`, `.github/workflows/prisma-migrate.yml`.
 
 ## 7. Immune System
 
@@ -386,7 +414,7 @@ Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `gov
 | Kill or restore an agent | An admin | `POST /api/admin/agents/{agent}/kill` and `/restore`, `INTERNAL_ADMIN_KEY` plus `X-Admin-Id` | none | `api/admin/agents/kill.py` |
 | Budget change for the screen tiers | The CoS tool, which no model can call yet | `adjust_routing_budget`, `disable_routing_tier` | none | `agents/cos_cost_tools.py` |
 | Merge to `main` | A person, always | GitHub branch protection | none | repository settings (owner-only) |
-| Exit from shadow mode (`MEMORY_CONTROLLER_MODE=enforce`) | A person sets an environment variable in Render | owner-only | n/a | `render.yaml`, dashboard |
+| Change the memory controller mode (`MEMORY_CONTROLLER_MODE`: `off`, `shadow`, `enforce`; `enforce` since B-005) | A person merges the `render.yaml` change, or sets the variable in Render | owner-only | n/a | `render.yaml`, dashboard |
 
 ### 8.2 What requires COO approval (when `COO_AUTO_APPROVAL` is on)
 
@@ -428,7 +456,7 @@ Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `gov
 
 Indexes: `timestamp`, and `actorId` with `timestamp`. `GET /api/admin/audit` returns only a per-action allow-list of `details` keys (`governance/admin_store.py::DETAIL_KEYS`); any action not on the list comes back as `details: null` with `details_redacted: true`. Without `start_date` it covers the last 30 days.
 
-Actions written today (each name was checked as a string literal in `backend/app`): `agent_kill`, `agent_restore`, `agent_reset`, `memory_decision`, `memory_status_change`, `memory_consolidation`, `memory_calibration`, `immune_system_triggered`, `immune_routing_decision`, `routing_threshold_adjusted`, `tier4_routing_decision`, `orchestration_plan`, `orchestration_optimization`, `orchestration_memory`, `epistemic_conflict_detected`, `scenario_model_run`, `cos_degraded`, `cos_adjust_budget`, `cos_disable_routing_tier`, `cto_emergency_fetch`, `cto_propose_hotfix`, `cto_run_sandbox_tests`, `cto_create_emergency_pr`, `cto_rollback_hotfix`, `cto_rollback_hotfix_confirmed`, `cto_draft_code_fix`, `coo_approve_hotfix`, `coo_reject_hotfix`, `internal_rag_approval`, `internal_rag_ingestion`, `council_governance`, `executive_read`, `executive_memory`, `executive_queue`, `sentiment_detected`, `tone_adjusted`, `feedback_recorded`, `immune_tuning_recommended`. The list is not exhaustive (the COO's task decisions and the Boardroom write rows too): `TODO: verify` for any action added after this commit.
+Actions written today (each name was checked as a string literal in `backend/app`): `agent_kill`, `agent_restore`, `agent_reset`, `memory_decision`, `memory_status_change`, `memory_consolidation`, `memory_calibration`, `immune_system_triggered`, `immune_routing_decision`, `routing_threshold_adjusted`, `tier4_routing_decision`, `orchestration_plan`, `orchestration_optimization`, `orchestration_memory`, `epistemic_conflict_detected`, `scenario_model_run`, `cos_degraded`, `cos_adjust_budget`, `cos_disable_routing_tier`, `cto_emergency_fetch`, `cto_propose_hotfix`, `cto_run_sandbox_tests`, `cto_create_emergency_pr`, `cto_rollback_hotfix`, `cto_rollback_hotfix_confirmed`, `cto_draft_code_fix`, `coo_approve_hotfix`, `coo_reject_hotfix`, `internal_rag_approval`, `internal_rag_ingestion`, `council_governance`, `executive_read`, `executive_memory`, `executive_queue`, `sentiment_detected`, `tone_adjusted`, `feedback_recorded`, `immune_tuning_recommended`, `cso_upload_outcome`. The list is not exhaustive (the COO's task decisions and the Boardroom write rows too): `TODO: verify` for any action added after this commit.
 
 `AgentAuditLog` (one row per executive answer or executor run, Clause 6): `id`, `agentId`, `userId`, `query`, `response`, `constitutionalScore` (1 to 100, a surface check), `sourcesCited[]`, `reasoningChain[]`, `scenarios` (Json), `preConsultationRequests` (Json), `authorizationRequest` (Json), `humanAction` (`Pending`, `Approved`, `Modified`, `Rejected`), `humanActionAt`, `humanActionBy`, `executionMeta` (Json: orchestration id, status `success`, `failed` or `blocked_by_kill_switch`, tokens, cost, attempts, error code, `user_tier`, 50-character query preview, model), `timestamp`. A decision never rewrites the agent's own `timestamp`.
 
@@ -475,7 +503,7 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `INTERNAL_COS_KEY` | `POST /api/cos`. `X-Internal-Cos-Key`. STRICT | none, 503 | Yes for that endpoint | Unset closes it | `api/security.py` |
 | `INTERNAL_DR_AQUA_KEY` | Optional marker of the platform's server on `POST /api/dr_aqua`, so it may name the user (`X-Internal-Dr-Aqua-Key`). A wrong key is 401; none means an anonymous free caller | none | No | None | `api/security.py`, `api/dr_aqua.py` |
 | `INTERNAL_BOARDROOM_KEY` | `POST /api/boardroom`, `GET /api/boardroom/{job_id}`. `X-Internal-Boardroom-Key` | none, 503 | For the boardroom | Unset closes it | `api/security.py` |
-| `INTERNAL_CEO_KEY` | The CEO's key: boardroom approval, `GET /api/boardroom/pending`, `POST /api/cso/upload`, `GET /api/memory/probation`, `POST /api/memory/{signature}/promote`. `X-Internal-CEO-Key`, plus `X-Admin-Id` where state changes | none, 503 | For those | Unset closes them all | `api/security.py` |
+| `INTERNAL_CEO_KEY` | The CEO's key: boardroom approval, `GET /api/boardroom/pending`, `POST /api/cso/upload`, `POST /api/cso/upload_outcome`, `GET /api/memory/probation`, `POST /api/memory/{signature}/promote`. `X-Internal-CEO-Key`, plus `X-Admin-Id` where state changes | none, 503 | For those | Unset closes them all | `api/security.py` |
 | `INTERNAL_FOUNDER_KEY` | Read-only founder console feed. `X-Internal-Founder-Key` | none, 503 | For the console | Unset closes it | `api/security.py`, `api/founder_console.py` |
 | `INTERNAL_ADMIN_KEY` | Kill switch, every `/api/admin/*` read, `GET /api/memory/held`, fetch orchestration. `X-Internal-Admin-Key`, plus `X-Admin-Id` | none, 503 | For admin | Unset closes it | `api/security.py` |
 | `INTERNAL_COUNCIL_KEY` | Council, Mission Control audit log, authorization approve and reject, CEO notifications, COO decisions, operations summary. `X-Internal-Council-Key` | none, 503 | For those | Unset closes them | `api/security.py` |
@@ -562,7 +590,7 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `ORCHESTRATION_OPTIMIZER_SCHEDULE` | Starts the 24-hour learning job | off | `"true"` | YES | `orchestration/optimization_engine.py` |
 | `ORCHESTRATION_MEMORY` | `off`, `shadow`, `on`. A typo means off | `on` | not set | YES (`off`) | `orchestration/memory_controller.py` |
 | `ORCHESTRATION_MEMORY_ARCHIVE` | Lets consolidation archive raw episodes | off | not set | YES | `orchestration/memory_controller.py` |
-| `MEMORY_CONTROLLER_MODE` | `off`, `shadow`, `enforce`. Anything else is shadow | `shadow` | `shadow` | YES (`off`) | `memory/controller.py` |
+| `MEMORY_CONTROLLER_MODE` | `off`, `shadow`, `enforce`. Anything else is shadow | `shadow` | `enforce` (both services) | YES (`off`) | `memory/controller.py` |
 | `ORCHESTRATION_PARAMS_PATH`, `ORCHESTRATION_GAUSSIAN_PATH` | Where the JSON fallback and Gaussian state live | `backend/var/...` | not set | n/a | `optimization_engine.py`, `gaussian_optimizer.py` |
 | `FETCH_SOURCE_DELAY_SECONDS` | Seconds between searches. Max 60 | 5 | not set | n/a | `orchestration/fetch_orchestrator.py` |
 | `CONSCIOUS_COLLECT_TIMEOUT_SECONDS` | Wait for the tone | 6 | not set | n/a | `orchestration/conscious_layer.py` |
@@ -754,7 +782,7 @@ cd backend
 .\venv\Scripts\python.exe -m unittest tests.test_memory_user_tier      the PR #94 modules: tests.test_memory_endpoint_tiers,
                                                                        tests.test_memory_review_endpoints, tests.test_learned_state_store,
                                                                        tests.test_migrate_json_learned_state
-.\venv\Scripts\python.exe scripts\memory_decision_report.py --days 7   read-only shadow report
+.\venv\Scripts\python.exe scripts\memory_decision_report.py --days 7   read-only decision report
 .\venv\Scripts\python.exe scripts\red_team_immune_system.py            immune red team (calls real models; run by hand)
 .\venv\Scripts\python.exe scripts\audit_secrets.py                     secret and config audit
 ```
@@ -816,7 +844,7 @@ SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missi
 │  ├─ memory/controller.py (ctl) gates executives' save_memory and search_memory. Mode: MEMORY_CONTROLLER_MODE.
 │  └─ orchestration/memory_controller.py decides plan-level writes, rules and predictions. Mode: ORCHESTRATION_MEMORY.
 ├─ CHECK: MEMORY_CONTROLLER_MODE in the Render dashboard
-│  ├─ IF shadow (the shipped value): nothing is refused, by design. Look for "memory controller [shadow] ... WOULD-BLOCK" in the logs and for
+│  ├─ IF shadow (the code default; render.yaml ships enforce since B-005): nothing is refused, by design. Look for "memory controller [shadow] ... WOULD-BLOCK" in the logs and for
 │  │    GET /api/admin/audit?action=memory_decision. The Doctrine variable MEMORY_CONTROLLER_SHADOW_MODE does not exist.
 │  ├─ IF enforce and a write is refused: the log and the audit row give the reason (low_salience, near_duplicate, tier, unknown_role).
 │  └─ IF the value is a typo: any unrecognised value means shadow, never enforce.
@@ -834,7 +862,7 @@ SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missi
 │  │    Run the Prisma migrate workflow (section 11.2). Until then the JSON file on ephemeral disk is used.
 │  └─ IF it logs "the learned state could not be ... in Postgres (...); using the parameters file for 60 s": a database error; it retries after the cooldown.
 └─ CHECK: held memories you cannot see
-   ├─ IF GET /api/memory/probation returns an empty list: nothing is on probation (in shadow nothing ever is).
+   ├─ IF GET /api/memory/probation returns an empty list: nothing is on probation (in shadow nothing ever is; in enforce it fills as borderline writes are held).
    └─ IF it returns 503 "ExecutiveMemory.status does not exist": apply the add_executive_memory_status migration. This does NOT mean nothing is held.
 ```
 
@@ -932,7 +960,7 @@ Sources: `main.py`, `api/security.py`, `api/cos_gateway.py`, `agents/exec_tools.
 
 ## 13. File Map
 
-Source: a walk of `backend/app/` at the verified commit (215 `.py` files). Counts in parentheses are line counts. The description of every file was checked against its module docstring or code; a build script fails if a file in the tree has no description or a description names a file that no longer exists. Doctrine Appendix B is superseded by this tree.
+Source: a walk of `backend/app/` at the verified commit (215 `.py` files; two more were added after it, listed below: `api/cso_outcomes.py` and `governance/farm_outcome_store.py`). Counts in parentheses are line counts. The description of every file was checked against its module docstring or code; a build script fails if a file in the tree has no description or a description names a file that no longer exists. Doctrine Appendix B is superseded by this tree.
 
 Differences from Doctrine Appendix B (current reality):
 
@@ -946,7 +974,7 @@ Differences from Doctrine Appendix B (current reality):
 | `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
 | `agents/cto_emergency_tools.py` is async functions `propose_hotfix`, `run_sandbox_tests` | Yes, plus the git half in `hotfix_git.py`, the file and process half in `hotfix_io.py`, the pure half in `hotfix_support.py`, and the child in `sandbox_runner.py` |
 
-Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (160 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
+Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (161 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
 
 ```
 backend/app/
@@ -1035,6 +1063,7 @@ backend/app/
     council_sessions.py  (69)  GET /api/council/sessions
     cross_check.py  (55)  POST /api/agents/cross-check
     cso.py  (149)  POST /api/cso
+    cso_outcomes.py  (163)  POST /api/cso/upload_outcome: CEO feeds measured farm outcomes (FarmRecord rows) that settle predictions
     cso_upload.py  (74)  POST /api/cso/upload: CEO hands a document, which becomes a proposal
     cto.py  (237)  POST /api/cto (internal only; Chief of Staff pilot)
     documents.py  (236)  POST /api/documents/read
@@ -1082,6 +1111,7 @@ backend/app/
     db.py  (194)  pg8000 access, boot guard (D4), run and transaction helpers
     donation_store.py  (178)  Negative-donation staging and payout ledger writes
     emotional_memory_store.py  (158)  Per-user emotional memory counts (no message text)
+    farm_outcome_store.py  (116)  The one WRITER of FarmRecord: outcome rows plus their audit row in one transaction
     farm_records.py  (89)  Read-only role-scoped access to FarmRecord
     fetch_queue.py  (218)  The COO's fetch queue
     graphify_safeguards.py  (158)  Egress safeguard: checks Graphify commands so company code never leaves the machine
@@ -1113,7 +1143,7 @@ backend/app/
     tone_polisher.py  (320)  Universal tone polisher (one Haiku call per answer, flag-gated)
   memory/
     __init__.py  (0)  package marker
-    controller.py  (1218)  DEFINITIVE executives' memory controller (shadow): read and write gates, salience, confidence, review
+    controller.py  (1218)  DEFINITIVE executives' memory controller (code default shadow, render.yaml enforce): read and write gates, salience, confidence, review
     handles.py  (52)  Citation handles [M#] for epistemic memory
   models/
     __init__.py  (0)  package marker
@@ -1190,7 +1220,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 
 | Feature | Reference | State |
 |---|---|---|
-| Memory Controller prerequisites: user-tier plumbing, CEO probation review path, learned state in Postgres, CTO event-loop protection | PR #94 (`4de48cb`, Dec 18) | Merged. Production still `MEMORY_CONTROLLER_MODE=shadow`. The `MemoryRule` and `SourceReliability` migration is NOT confirmed applied to production (`TODO: verify`) |
+| Memory Controller prerequisites: user-tier plumbing, CEO probation review path, learned state in Postgres, CTO event-loop protection | PR #94 (`4de48cb`, Dec 18) | Merged. Production ran `MEMORY_CONTROLLER_MODE=shadow` at merge time (see 14.2 for B-005). The `MemoryRule` and `SourceReliability` migration is NOT confirmed applied to production (`TODO: verify`) |
 | Orchestration ledger priced per million tokens (Haiku 0.10 / 0.50, Sonnet 2.00 / 10.00) | PR #93 (`ab1187e`, Dec 18) | Merged. `ENABLE_ORCHESTRATION_COST_TRACKING` off |
 | Orchestration cost tracking: per-run ledger, `orchestration_plan` audit row, CoS cost-report loop | PR #92 (`b439540`, Dec 18) | Merged. Off by default, not in `render.yaml` |
 | Proposal Automator, COO-only, with the decision logged | PR #83 (`3aaede0`), runtime fixes #84 to #87, tool instruction and decision log #89 to #91 (Dec 17) | Merged. `PROPOSAL_AUTOMATOR_ENABLED` is not in `render.yaml`; whether it runs in production: `TODO: verify` |
@@ -1205,20 +1235,20 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Dr. Aqua airlock (server tier, rate limit, Haiku only) | `f0d1ac2` (Dec 9) | Merged |
 | Boardroom execution path (dual key, COO quality gate, CEO approval) | `172dd06` (Dec 9) | Merged |
 | CSO agent | `08c3b12` (Dec 5) | Merged |
-| Memory controller in shadow mode, `promote_memory`, decision report | `d6a55d4` (Dec 3) | Merged. Shadow only |
+| Memory controller in shadow mode, `promote_memory`, decision report | `d6a55d4` (Dec 3) | Merged. Shadow only until B-005 (section 14.2) |
 | AI Executive Council protocol | `226f9ba` (Nov 10) | Merged |
 
 ### 14.2 🚧 In progress or built but gated off
 
 | Item | Why it is not live | Next step |
 |---|---|---|
-| `MEMORY_CONTROLLER_MODE=enforce` | Production runs shadow. No real traffic has been read through the report | Apply the PR #94 migration to a Neon branch, deploy, confirm the "tables do not exist" warning is gone, read `scripts/memory_decision_report.py` on real traffic, set `INTERNAL_CEO_KEY` where the review endpoints are used, then consider `enforce` |
+| `MEMORY_CONTROLLER_MODE=enforce` | Set to `enforce` in `render.yaml` (both services) by the B-005 pull request; reaches a running service only if Render applies `render.yaml` to it (`TODO: verify`, owner-only), otherwise set it in the dashboard. The owner states the migrations are applied and shadow was monitored (`TODO: verify`, owner-only). `INTERNAL_CEO_KEY` in Render is not confirmed | After the merge, run B-069: read `scripts/memory_decision_report.py --days 7` and `GET /api/memory/probation` for a week, confirm `INTERNAL_CEO_KEY` is set, keep or retune the thresholds. Roll back with `MEMORY_CONTROLLER_MODE=shadow` |
 | Immune system (all tiers) | `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING` off. Qwen base URL, model id and prices unverified. `EXPECTED_TOKENS` uncalibrated | Verify Qwen config, turn on in staging first |
 | Conflict detection, scenario modelling, conscious layer, strategic layer | Flags off | Turn on one at a time in one environment |
 | Orchestration cost tracking in production | Flag off. Opus is priced at Sonnet rates (understated by half) | Add `claude-opus-5-5` to `PRICING`, set the flag, run one query and check the `cost` key and the audit row |
 | `COO_AUTO_APPROVAL` | Shipped `off`. While off the COO cannot approve or reject a task or a hotfix | Owner decision |
 | Dr. Aqua through the Chief of Staff | `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` by decision | Enable after observing the internal endpoints |
-| Epistemic and predictive memory for end users | Policy rows have no end-user call site; no code inserts `FarmRecord` rows | Wire the policy; decide where measured outcomes come from |
+| Epistemic and predictive memory for end users | Policy rows have no end-user call site. The CEO can now upload outcomes (`POST /api/cso/upload_outcome`, section 6.5), but none has been uploaded and nothing sends them automatically | Wire the policy; upload real outcomes (B-010); IoT intake is B-052 |
 | Gaussian optimizer state, `constraints`, `rag_config`, `memory_config` | JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy | Move off the ephemeral disk |
 | Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded) | `TODO: verify` against current code before acting |
 | Full test-suite failures | 58 failures and 4 errors in the last full run, not traced | Trace them; isolate the API key in the flaky tests |
@@ -1330,6 +1360,8 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.3 | `fff6fac` | Backlog B-010 and B-011: new `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`) and the first writer of `FarmRecord` (`governance/farm_outcome_store.py`), so the 24 h job can settle predictions. Existing table, no migration. CEO key, one transaction with an `AdminAuditLog` row (`cso_upload_outcome`, on the `DETAIL_KEYS` allow-list). New section 6.5; updated 0.2, 6.1, 6.4, 9, 13, 14.2 and the audit action list. New test file `tests/test_cso_outcomes.py`. The loop itself (`optimization_engine._learn_memory`) is unchanged. No real outcome has been uploaded |
+| 2026-12-19 | 1.2 | `9a20d74` | Backlog B-005: `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services (was `shadow`); `tests/test_render_yaml.py` pins `enforce`; `backend/.env.example` explains the modes and keeps `shadow` for local runs. Updated sections 6.0, 8.1, 9, 11.6, 12.3, 13, 14.1 and 14.2 to match. The owner's statement that the migrations are applied and shadow was monitored is recorded as owner-stated, not verified. No application code changed |
 | 2026-12-19 | 1.1 | `d205e2a` | Added section 15, Documentation Governance (MANDATORY): the rule, what to update for each kind of change, the drift checks, and its limits. Added `.github/PULL_REQUEST_TEMPLATE.md` with the mandatory documentation checklist. Updated 11.3, 13, 14.3 and 14.5 to match. No code changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Dead references to `PROJECT_CONTEXT.md` updated in 20 files (code, tests, `render.yaml`, `backend/.env.example`, `frontend/src/proxy.ts`). Live lookups now name `SYSTEM_MANUAL.md` (the CMO's `read_brand_file` allow-list and brand-rules check in `agents/exec_tools.py`, the CMO prompt text, the hotfix sandbox copy list). Comments that cited a section of the OLD file now say so and point at git history (`4de48cb`). No logic changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code that named `PROJECT_CONTEXT.md` was fixed in the next commit (the second row below) |

@@ -75,12 +75,16 @@ services:
       # reviewed by the COO and, if it says yes, approved under the CEO's delegation. That only opens a pull request: a person still merges.
       - key: COO_AUTO_APPROVAL
         value: "off"
-      # The memory controller (backend/app/memory/controller.py): shadow = every memory read and write is judged and LOGGED (AdminAuditLog action memory_decision) and
-      # nothing is refused or held back. Set explicitly although shadow is also the default, so the deployed mode is visible here. enforce makes the gates act; off
-      # turns the gates and the log off. Anything else counts as shadow. A killed agent has no memory access in EVERY mode. Do not set enforce before reading
-      # the report: backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py
+      # The memory controller (backend/app/memory/controller.py): ENFORCE (backlog B-005). The gates act: a write below the salience floor or a near-duplicate is refused,
+      # a borderline write is saved on PROBATION (held back from readers until the CEO promotes it: GET /api/memory/probation, POST /api/memory/{signature}/promote),
+      # a read for a user whose tier cannot use the store is not run, and archived, probation, stale or low-score notes are not served. Every decision is still LOGGED
+      # (AdminAuditLog action memory_decision). shadow = log only, nothing refused; off = no gates and no log; anything else counts as shadow, never enforce. The code
+      # default is still shadow, so enforce takes effect only where Render applies this file (TODO: verify the service is Blueprint-linked; if it is not, set the variable
+      # in the Render dashboard). A killed agent has no memory access in EVERY mode. To roll back, set shadow
+      # here (and in the Render dashboard if the variable is also set there). Read the results with:
+      # backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py --days 7
       - key: MEMORY_CONTROLLER_MODE
-        value: shadow
+        value: enforce
       # Chief of Staff PILOT (backend/app/orchestration/chief_of_staff.py), CTO only. OFF unless this is exactly on/true/1/yes. When on, every POST /api/cto first asks the
       # Chief of Staff for an execution plan and the CTO enforces its tool-round cap and its disabled/allowed tools; the plan is recorded in AgentAuditLog.executionMeta
       # (chief_of_staff). The model recommendation and the token cap are only LOGGED in this phase. Read on every request: set it to "false" in the Render dashboard
@@ -222,7 +226,7 @@ services:
       - key: COO_AUTO_APPROVAL
         value: "off"
       - key: MEMORY_CONTROLLER_MODE
-        value: "shadow"
+        value: "enforce"
       - key: ENABLE_CHIEF_OF_STAFF
         value: "true"
       - key: ENABLE_CHIEF_OF_STAFF_CAO
