@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.4
+- **Version:** 1.5
 - **Date:** December 19, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -229,7 +229,7 @@ Master switches (all read on every request): `ENABLE_CHIEF_OF_STAFF` plus the en
 
 Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `orchestration/parallel_executor.py`, `orchestration/synthesizer.py`, `orchestration/conscious_layer.py`, `orchestration/orchestration_ledger.py`, `api/cos_gateway.py`, `api/cto.py`, `api/boardroom.py`, `governance/immune_guardrails.py`, `render.yaml`, `backend/docs` capability notes.
 
-### 5.5 Gaussian RAG optimization (`ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, Part 1 of the sweep, B-071)
+### 5.5 Gaussian RAG optimization (`ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, Parts 1 and 2 of the sweep, B-071)
 
 - **What exists already (unchanged):** `orchestration/gaussian_optimizer.py` tunes `top_k`, `chunk_size`, `similarity_threshold`, `salience_threshold` and `decay_rate` per tier and query type. `chief_of_staff._gaussian_config` reads the tuned values into the plan (`rag_config`, `memory_config`) and only the CTO applies them (`cto_agent.tuned_retrieval`). Section 5.1, step 7.
 - **What Part 1 adds:** a durable Postgres home for that state, and a way for the CTO's own `internal` tier to be learned from. Both sit behind one new flag. Nothing else changes.
@@ -250,11 +250,25 @@ Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `
 - **Failure cooldown:** after a database failure the store does not ask again for 60 seconds (`FAILURE_COOLDOWN_SECONDS`), so a down database never adds its connect timeout to a request. Reads are cached for 15 seconds. A missing table logs one warning naming the migration. The store never raises into a request.
 - **The watermark:** it is written in the same transaction as the observations it covers, so it never runs ahead of them. If that write fails, neither is stored in Postgres, the file carries both together, and nothing is counted twice.
 - **Turning the flag on does not import an existing JSON file.** Postgres starts empty, which reads as "nothing learned yet". Turning it off again serves whatever the files hold. A change made while only the file was in use stays invisible once Postgres is back (Postgres is the authority).
-- **Not done in Part 1, on purpose:** `chunk_size` (acts at ingestion) and `decay_rate` (acts in consolidation) are tuned and stored but still not applied per request. CAO, COO and CMO still call retrieval with no tuned arguments and write no retrieval record. There is no cited-ratio signal. Dr. Aqua and CSO outcome intake are untouched. `governance/routing_optimizer.py` (immune thresholds, section 7.2) stays a separate optimizer.
+- **Not done in Part 1, on purpose:** `chunk_size` (acts at ingestion) and `decay_rate` (acts in consolidation) are tuned and stored but still not applied per request. Dr. Aqua and CSO outcome intake are untouched. `governance/routing_optimizer.py` (immune thresholds, section 7.2) stays a separate optimizer.
 - **Rollback:** set the flag to `false` (or unset it). No deploy, no data change. The tables can stay.
-- **Tests:** `tests/test_gaussian_state_store.py` (88 tests, 5 of them on the real LOCAL database only), plus the existing `tests.test_gaussian_optimizer` and `tests.test_optimization_engine`.
+- **Tests (Part 1):** `tests/test_gaussian_state_store.py` (88 tests, 5 of them on the real LOCAL database only), plus the existing `tests.test_gaussian_optimizer` and `tests.test_optimization_engine`.
 
-Sources: `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/chief_of_staff.py`, `governance/gaussian_state_store.py`, `api/cto.py`, `frontend/prisma/schema.prisma`, `backend/.env.example`.
+**Part 2: the CAO, COO and CMO join (same flag, no new variable, no migration).**
+
+- **What changes with the flag ON:** the three agents' own library search (`_build_system_prompt` in `cao_agent.py`, `coo_agent.py`, `cmo_agent.py`) receives the plan's tuned `top_k` and `similarity_threshold`, and each answer leaves a retrieval record under `executionMeta.chief_of_staff.applied.retrieval`, which the daily harvest (`optimization_engine.retrieval_observation`) already knows how to read. All the logic is in one shared helper, `agents/exec_retrieval.py`, so the three cannot drift apart. It copies the CTO's logic and imports nothing from `cto_agent.py`; the CTO's own path is untouched.
+- **What stays exactly as it was with the flag OFF (or `ORCHESTRATION_OPTIMIZER` off):** the three agents call `retrieve_context_with_sources(query)` with no other argument, nothing is added to `executionMeta`, and `cited_ratio` is never computed. `exec_tools.cos_meta` and `plan_execution_meta` take a new optional `retrieval` argument, default `None`; with `None` the stored record is byte-identical to before (a test pins it).
+- **Tuned arguments:** only from a plan whose `status` is `ready`, re-checked in the helper: `top_k` a whole number from 1 to `MAX_TUNED_TOP_K` = 10 (one shared ceiling: the CTO's own, and the optimizer's widest tier cap; tests pin both), `similarity_threshold` above 0 and at most 1. Anything else is dropped and the call is the old one.
+- **Not tuned, on purpose:** `read_knowledge_base` (the model's own tool call, with its own query string, in `exec_tools.py`). Tuning a tool call's retrieval is a separate question (backlog B-072).
+- **When a record is written:** all of: the flag is on, a plan exists, its status is `ready`, its `user_tier` and `query_type` are known, the search returned excerpts, and a mean similarity could be computed. Otherwise no record, never a made-up one.
+- **What the record holds (numbers only):** `params` (the `top_k` and threshold really used, else the defaults 5 and 0.0), `relevance_score`, `token_cost` (prompt characters / 4), `mean_similarity` and `cited_ratio`. No query, answer, excerpt or `model_text`. The record builder is handed only the sources (their numeric scores), the prompt's character COUNT and the computed ratio; the helper has no logger.
+- **Relevance score:** the base is always the mean similarity of the excerpts returned. When `cited_ratio` is known the score is 0.5 x mean similarity + 0.5 x `cited_ratio` (`CITED_RATIO_WEIGHT`), clamped to 0..1. When it is `null` the score is the mean similarity alone. With no mean similarity there is no record: the ratio never replaces it.
+- **`cited_ratio`:** distinct `[n]` the answer cites, with n from 1 to the number of excerpts retrieved, divided by that number. `null`, not 0, when no valid citation is found or the text is not available: citations are optional in the prompts, so 0 would mix "retrieved and not cited" with "the model did not cite", "post-processing removed them" and "the extractor could not tell". Conservative on purpose: `[K1]`, `[M1]`, `[1](url)`, `a[1]`, `[1, 2]` and any number outside 1..N are not counted.
+- **Which text:** the model's own `model_text` (the same text `extract_sources` and `score_response` read), before the language guard and the strategic layer rewrite the answer. Never the polished text.
+- **Limits:** relevance still means how well the excerpts matched the question and, when cited, how many the answer used; it is not a measure of whether the answer was good (the engine blends a reviewer's verdict in later). The real model is only asked to cite as `[n]`; whether it does is not proven here. The token cost is an estimate. No real traffic has produced such a record yet: this is verified only on a scripted model, and the flag is off until Joe turns it on.
+- **Tests (Part 2):** `tests/test_exec_retrieval.py` (35 tests, no database, no network): extractor, blend, record, flag gating, the three agents end to end on a scripted model (flag off is the old call and the old audit row), and that the engine reads an agent's record back as an observation.
+
+Sources: `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/chief_of_staff.py`, `governance/gaussian_state_store.py`, `agents/exec_retrieval.py`, `agents/exec_tools.py`, `agents/cao_agent.py`, `agents/coo_agent.py`, `agents/cmo_agent.py`, `api/cto.py`, `frontend/prisma/schema.prisma`, `backend/.env.example`.
 
 ## 6. Memory System Operations
 
@@ -1011,17 +1025,17 @@ backend/app/
   agents/
     __init__.py  (0)  package marker
     base_constitution.py  (140)  Executive Constitution Clauses 0 to 15, Council Clause 17, build_system_prompt
-    cao_agent.py  (368)  AI_CAO answer function (reasoning, scenarios, predictions, memory, guard)
+    cao_agent.py  (371)  AI_CAO answer function (reasoning, scenarios, predictions, memory, guard)
     cao_reasoning.py  (272)  CAO structured output (reasoning chain, three scenarios) parsing
     ceo_agent.py  (30)  CEO tool surface approve_internal_document. Nothing imports it
     chat_reply.py  (91)  Vets the short conversational chat_reply so it cannot claim more than the audited response
-    cmo_agent.py  (497)  AI_CMO answer function (drafts, image tool loop, authorization request)
+    cmo_agent.py  (500)  AI_CMO answer function (drafts, image tool loop, authorization request)
     cmo_authorization.py  (325)  CMO authorization request (publish): shape and claim detection
     consult_context.py  (141)  Request-scoped context store for one consultation
     consult_quality_gate.py  (306)  COO quality gate of a consultation memo (code checks, then model verdict)
     consult_synthesis.py  (253)  Synthesis step of a consultation
     consultation.py  (288)  Tier 4 consultation pipeline (decompose, ask domains, synthesize, COO gate)
-    coo_agent.py  (372)  AI_COO answer function (operations, stress test of CAO plans)
+    coo_agent.py  (375)  AI_COO answer function (operations, stress test of CAO plans)
     coo_emergency_tools.py  (166)  coo_approve_hotfix: the COO's hotfix decision (audited, fails closed)
     coo_escalation.py  (133)  Rules for when a CTO task must go to the CEO
     coo_review.py  (174)  COO review of a Safe-to-Implement task (three CEO questions)
@@ -1047,7 +1061,8 @@ backend/app/
     exec_checks.py  (188)  Code-written self-checks and read-before-write for CAO, COO, CMO
     exec_diagnostics.py  (177)  Read-only self-diagnosis tools for CAO, COO, CMO
     exec_requests.py  (162)  CAO and COO recommendation request; CEO-only sensitivity rules
-    exec_tools.py  (538)  CAO, COO, CMO read-only tools and the shared tool loop
+    exec_retrieval.py  (166)  CAO, COO, CMO tuned retrieval arguments, cited ratio and numbers-only retrieval record (B-071 Part 2, flag-gated)
+    exec_tools.py  (543)  CAO, COO, CMO read-only tools and the shared tool loop
     execution_plan.py  (238)  Execution plan (branch, files, PR) validation; protected paths
     gatekeeper.py  (49)  Haiku YES or NO aquaculture topic check
     guard_rules.py  (106)  Patterns behind the language guard
@@ -1279,7 +1294,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Dr. Aqua through the Chief of Staff | `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` by decision | Enable after observing the internal endpoints |
 | Epistemic and predictive memory for end users | Policy rows have no end-user call site. The CEO can now upload outcomes (`POST /api/cso/upload_outcome`, section 6.5), but none has been uploaded and nothing sends them automatically | Wire the policy; upload real outcomes (B-010); IoT intake is B-052 |
 | Gaussian optimizer state, `rag_config`, `memory_config` | In Postgres only with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on (B-071, migration `20261219120000_add_gaussian_rag_state`, section 5.5). Flag off: JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy. `constraints` is still JSON only | Apply the migration, turn the flag on in staging first. `constraints` stays on B-020 |
-| Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded). Checked 2026-12-19 on `e8dcac3`: still true with the flag off. With `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on, `internal` is tuned too (section 5.5). CAO, COO and CMO still write no retrieval record | Part 2 of the Gaussian RAG sweep: wire CAO, COO and CMO, add a usage signal |
+| Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded). Checked 2026-12-19 on `e8dcac3`: still true with the flag off. With `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on, `internal` is tuned too and the CAO, COO and CMO use the tuned `top_k` and threshold and write a numbers-only retrieval record with a cited-ratio signal (section 5.5, Part 2, `agents/exec_retrieval.py`). Flag off, they write none, as before. `read_knowledge_base` is not tuned. Part 2 is proven only on a scripted model | Joe: apply the migration, turn the flag on in staging, check `GaussianState` fills from real traffic. Whether to tune model-initiated retrieval tools is B-072 |
 | Full test-suite failures | 58 failures and 4 errors in the last full run, not traced | Trace them; isolate the API key in the flaky tests |
 
 ### 14.3 📋 Backlog
@@ -1389,6 +1404,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.5 | `f0b4db1` | Backlog B-071, Part 2 of the Gaussian RAG sweep (same flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, no new variable, no migration): the CAO, COO and CMO pass the plan's tuned `top_k` and `similarity_threshold` to their own library search and leave a numbers-only retrieval record (`params`, `relevance_score`, `token_cost`, `mean_similarity`, `cited_ratio`) under `executionMeta.chief_of_staff.applied.retrieval`. New `agents/exec_retrieval.py` (shared helper; shared ceiling `MAX_TUNED_TOP_K` = 10; cited ratio is `null`, not 0, when no valid `[n]` is found; blended 0.5 / 0.5 with the mean similarity only when known; computed from the pre-rewrite `model_text`); `exec_tools.cos_meta` and `plan_execution_meta` gain an optional `retrieval` argument (default `None`, byte-identical when absent). `read_knowledge_base`, the CTO's path, Dr. Aqua, CSO and `routing_optimizer.py` are untouched. New section 5.5 Part 2 block; updated 13 and 14.2. New test file `tests/test_exec_retrieval.py` (35). Flag off, nothing changes. Verified on a scripted model only |
 | 2026-12-19 | 1.4 | `e8dcac3` | Backlog B-071, Part 1 of the Gaussian RAG sweep: new flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` (default off, an additional gate on `ORCHESTRATION_OPTIMIZER`); new tables `GaussianState` and `GaussianHarvestState` (migration `20261219120000_add_gaussian_rag_state`) and `governance/gaussian_state_store.py` holding the Gaussian optimizer's observations, harvest watermark, `rag_config` and `memory_config`, with the JSON files as fallback and a 60 s failure cooldown; `optimization_engine.effective_optimized_tiers()` adds the `internal` tier (the CTO's) with the flag on. New section 5.5; updated 7.2, 9.4, 13 and 14.2. New test file `tests/test_gaussian_state_store.py`. Flag off, nothing changes. `chunk_size` and `decay_rate` are still not applied per request; CAO, COO and CMO are not wired (Part 2). The migration is applied to the LOCAL database only |
 | 2026-12-19 | 1.3 | `fff6fac` | Backlog B-010 and B-011: new `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`) and the first writer of `FarmRecord` (`governance/farm_outcome_store.py`), so the 24 h job can settle predictions. Existing table, no migration. CEO key, one transaction with an `AdminAuditLog` row (`cso_upload_outcome`, on the `DETAIL_KEYS` allow-list). New section 6.5; updated 0.2, 6.1, 6.4, 9, 13, 14.2 and the audit action list. New test file `tests/test_cso_outcomes.py`. The loop itself (`optimization_engine._learn_memory`) is unchanged. No real outcome has been uploaded |
 | 2026-12-19 | 1.2 | `9a20d74` | Backlog B-005: `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services (was `shadow`); `tests/test_render_yaml.py` pins `enforce`; `backend/.env.example` explains the modes and keeps `shadow` for local runs. Updated sections 6.0, 8.1, 9, 11.6, 12.3, 13, 14.1 and 14.2 to match. The owner's statement that the migrations are applied and shadow was monitored is recorded as owner-stated, not verified. No application code changed |

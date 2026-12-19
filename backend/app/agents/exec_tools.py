@@ -433,11 +433,13 @@ def _slice_record(value: Any) -> dict[str, Any] | None:
             "max_tool_rounds": limits.get("max_tool_rounds"), "max_output_tokens": limits.get("max_output_tokens")}
 
 
-def cos_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str) -> dict[str, Any] | None:
+def cos_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str, retrieval: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """
     The Chief of Staff's side of the audit record, stored under AgentAuditLog.executionMeta["chief_of_staff"] in the CTO pilot's shape: WHAT IT DECIDED (the plan, summarised) next to
     WHAT THIS AGENT DID (the tools really offered and removed, the calls refused). None when no plan was given, so the stored telemetry stays exactly as it was. Plain JSON, bounded, no
     query text and no answer text. ``not_enforced`` says honestly which limits of the plan were only recorded: here only TOOL AVAILABILITY is enforced. NEVER RAISES.
+    ``retrieval`` (optional, default None; exec_retrieval.retrieval_for_audit builds it, and only with ENABLE_GAUSSIAN_RAG_OPTIMIZATION on): the numbers-only record the Gaussian Optimizer learns from, stored under
+    applied.retrieval exactly as the CTO's is. With None the record is byte-for-byte what it was before this parameter existed.
     """
     if not isinstance(execution_plan, dict):
         return None
@@ -446,7 +448,7 @@ def cos_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used
         gate = execution_plan.get("memory_gate") if isinstance(execution_plan.get("memory_gate"), dict) else {}
         split = execution_plan.get("decomposition") if isinstance(execution_plan.get("decomposition"), dict) else {}
         parallel = execution_plan.get("parallel_execution") if isinstance(execution_plan.get("parallel_execution"), dict) else {}
-        return {
+        record = {
             "enforced": execution_plan.get("status") == "ready",
             "role": role,
             "plan": {
@@ -466,14 +468,17 @@ def cos_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used
             "applied": {"tools_offered": list(outcome.plan_tools_offered), "tools_removed": list(outcome.plan_tools_removed), "refused_calls": list(outcome.plan_refused_calls),
                         "model": model_used, "model_switched": False, "not_enforced": ["max_tool_rounds", "max_output_tokens", "model_override"]},
         }
+        if retrieval is not None:  # only when the agent's own search was tuned and recorded (the flag on): with None the stored record is exactly what it was
+            record["applied"]["retrieval"] = retrieval
+        return record
     except Exception as exc:  # the audit row must never be lost to this
         logger.warning("exec_tools: the orchestration audit record could not be built (%s); the answer is recorded without it", type(exc).__name__)
         return None
 
 
-def plan_execution_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str) -> dict[str, Any] | None:
-    """The ``execution_meta`` an agent hands to audit.record_response: {"chief_of_staff": cos_meta(...)}, or None when no plan was given (the row is then recorded exactly as before)."""
-    meta = cos_meta(role, execution_plan, outcome, model_used=model_used)
+def plan_execution_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *, model_used: str, retrieval: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The ``execution_meta`` an agent hands to audit.record_response: {"chief_of_staff": cos_meta(...)}, or None when no plan was given (the row is then recorded exactly as before). ``retrieval`` as in cos_meta."""
+    meta = cos_meta(role, execution_plan, outcome, model_used=model_used, retrieval=retrieval)
     return {"chief_of_staff": meta} if meta is not None else None
 
 
