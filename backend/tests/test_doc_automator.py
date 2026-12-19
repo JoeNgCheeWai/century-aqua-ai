@@ -111,15 +111,50 @@ class ScriptedCto:
         return self.answer
 
 
+COO_REASONING = "The draft matches the diff: it adds only the new flag ENABLE_X and a backlog line. GITHUB_PAT is not touched. Approved."
+
+
+class ScriptedCoo:
+    """
+    The COO's model call (Part 2), scripted. It does what a real COO does: it CALLS the tool review_documentation_draft, through the REAL router (exec_tools.handle_block, the registry and the tool),
+    with the draft_id it was given in the prompt. ``call=False`` makes it talk without calling the tool (no decision); ``error`` makes it fail. It records every prompt and every tool result.
+    """
+
+    def __init__(self, action="approve", reasoning=COO_REASONING, call=True, error=None, draft_id=None):
+        self.action, self.reasoning, self.call, self.error, self.draft_id = action, reasoning, call, error, draft_id
+        self.prompts, self.results = [], []
+
+    async def __call__(self, prompt):
+        import re
+        from types import SimpleNamespace
+
+        from app.agents import exec_tools
+
+        self.prompts.append(prompt)
+        if self.error:
+            raise self.error
+        if not self.call:
+            return "I think this looks fine."
+        found = re.search(r'draft_id "([0-9a-f-]{36})"', prompt)
+        block = SimpleNamespace(type="tool_use", id="tu_doc", name="review_documentation_draft",
+                                input={"draft_id": self.draft_id or (found.group(1) if found else ""), "action": self.action, "reasoning": self.reasoning})
+        self.results.append(await exec_tools.handle_block("coo", block, exec_tools.ExecOutcome("coo")))
+        return "Decision recorded."
+
+
 class Env(unittest.TestCase):
-    """The flag ON, the secret set, a fake database, GitHub and CTO. Each test starts with an empty store, an empty run registry and no real network, database or model."""
+    """The flag ON, the secret set, a fake database, GitHub, CTO and COO. Each test starts with an empty store, an empty run registry and no real network, database or model."""
 
     def setUp(self):
-        self.audit_db, self.github, self.cto = FakeAuditDb(), FakeGitHub(), ScriptedCto()
+        from app.agents import memory_tools
+
+        self.audit_db, self.github, self.cto, self.coo = FakeAuditDb(), FakeGitHub(), ScriptedCto(), ScriptedCoo()
         env = {da.FLAG_ENV: "true", da.SECRET_ENV: SECRET, "INTERNAL_ADMIN_KEY": ADMIN_KEY, "GITHUB_OWNER": "", "GITHUB_REPO": ""}
         for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(db, "is_configured", self.audit_db.configured), mock.patch.object(db, "run", self.audit_db.run),
                         mock.patch.object(da, "fetch_changed_files", self.github.changed), mock.patch.object(da, "fetch_diff", self.github.diff_of),
-                        mock.patch.object(da, "ask_cto", self.cto), mock.patch("builtins.print")):
+                        mock.patch.object(da, "ask_cto", self.cto), mock.patch.object(da, "ask_coo", self.coo),
+                        mock.patch.object(memory_tools, "switched_off", mock.AsyncMock(return_value=None)),  # the COO's kill state: not switched off (the tool reads it)
+                        mock.patch("builtins.print")):
             patcher.start()
             self.addCleanup(patcher.stop)
         store.reset_store()
@@ -436,9 +471,9 @@ class DraftConstraintTests(unittest.TestCase):
 class PipelineTests(Env):
     def test_a_successful_run_writes_the_audit_rows_in_order_and_keeps_one_draft(self):
         result = self.run_pr(number=101, title="feat: add X", sha="c" * 40)
-        self.assertEqual(result["outcome"], "drafted")
-        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update"])  # the two rows a run writes; the webhook's own failure row is tested above
-        first, second = self.audit_db.rows
+        self.assertEqual(result["outcome"], "approved")  # Part 2: the run now ends with the COO's decision
+        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update"])  # the three rows a run writes; the webhook's own failure row is tested above
+        first, second, _coo_row = self.audit_db.rows
         self.assertTrue(first["id"] < second["id"] and result["triggered_audit_id"] == first["id"] and result["draft_audit_id"] == second["id"])
         self.assertEqual((first["actorId"], first["targetType"], first["targetId"]), ("doc_automator", "DocUpdate", "pr-101"))
         self.assertEqual(first["details"], {"pr_number": 101, "pr_title": "feat: add X", "commit_hash": "c" * 40, "files_changed": CODE_FILES})
@@ -446,7 +481,7 @@ class PipelineTests(Env):
         self.assertEqual((second["actorId"], second["targetId"]), ("ai_cto", "pr-101"))
         self.assertEqual(second["details"], {"pr_number": 101, "draft_id": draft["draft_id"], "target_files": ["SYSTEM_MANUAL.md", "docs/BACKLOG.md"],
                                               "summary": GOOD_DRAFT["summary"], "reasoning": GOOD_DRAFT["reasoning"]})
-        self.assertEqual((draft["status"], draft["pr_number"], len(draft["changes"])), ("pending_coo_review", 101, 2))
+        self.assertEqual((draft["status"], draft["pr_number"], len(draft["changes"])), ("approved", 101, 2))  # Part 1 stored it pending_coo_review; the COO then approved it
         self.assertEqual(self.github.calls, [("files", 101), ("diff", 101)])
         self.assertEqual(len(self.cto.prompts), 1)
 
@@ -503,7 +538,7 @@ class PipelineTests(Env):
             self.assertEqual(self.run_pr()["outcome"], "only_documentation")
         self.assertEqual((self.audit_db.rows, self.cto.prompts), ([], []))
         self.github.files = ["SYSTEM_MANUAL.md", "backend/app/x.py"]  # a mixed PR still gets a draft
-        self.assertEqual(self.run_pr()["outcome"], "drafted")
+        self.assertEqual(self.run_pr()["outcome"], "approved")
 
     def test_the_cto_saying_no_change_is_needed_stores_nothing_and_writes_no_draft_row(self):
         self.cto.answer = '{"changes": [], "summary": "no documentation change needed", "reasoning": "tests only"}'
@@ -547,7 +582,7 @@ class PipelineTests(Env):
 
         response = asyncio.run(scenario())
         self.assertEqual((response.status_code, response.json()["pr_number"]), (202, 55))
-        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update"])
+        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update"])
         self.assertEqual(len(store.list_drafts()), 1)
 
 
@@ -631,10 +666,10 @@ class AuditVisibilityTests(Env):
         self.run_pr(number=101, title="feat: add X")
         self.post(event_payload(), headers={"X-Hub-Signature-256": "sha256=" + "4" * 64})  # one auth failure too
         items = self.rows_through_the_endpoint(self.stored_as_the_database_returns_them())
-        self.assertEqual([i["action"] for i in items], ["doc_automator_triggered", "cto_draft_doc_update", "doc_automator_webhook_auth_failed"])
+        self.assertEqual([i["action"] for i in items], ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update", "doc_automator_webhook_auth_failed"])
         for item in items:
             self.assertFalse(item["details_redacted"], item["action"])
-        triggered, drafted, failed = items
+        triggered, drafted, _coo, failed = items
         self.assertEqual(triggered["details"], {"pr_number": 101, "pr_title": "feat: add X", "commit_hash": "a" * 40, "files_changed": CODE_FILES})
         self.assertEqual(set(drafted["details"]), {"pr_number", "draft_id", "target_files", "summary", "reasoning"})
         self.assertEqual(set(failed["details"]), {"ip_address", "signature_header"})
@@ -657,10 +692,13 @@ class ScopeTests(unittest.TestCase):
         names |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
         return names
 
-    def test_part_1_cannot_write_to_github_or_touch_the_internal_rag_or_the_review_tool(self):
+    def test_the_automator_cannot_write_to_github_or_touch_the_internal_rag_or_its_review_tool(self):
         names = self.imports(da.__file__) | self.imports(BACKEND_DIR / "app" / "api" / "webhooks.py")
-        for forbidden in ("internal_rag_approval", "internal_rag_ingestor", "internal_rag_tools", "coo_agent", "coo_tools", "proposal_automator", "cso_agent", "subprocess", "app.rag"):
+        for forbidden in ("internal_rag_approval", "internal_rag_ingestor", "internal_rag_tools", "coo_tools", "proposal_automator", "cso_agent", "subprocess", "app.rag"):
             self.assertFalse(any(forbidden in str(name) for name in names), forbidden)
+        # Part 2: the COO's own entry point is imported lazily, inside ask_coo only (so a problem in the model stack cannot stop the app from booting), and nowhere at module level.
+        top_level = {a.name for n in ast.parse(Path(da.__file__).read_text(encoding="utf-8")).body if isinstance(n, ast.ImportFrom) for a in n.names}
+        self.assertNotIn("coo_agent", top_level)
         source = Path(da.__file__).read_text(encoding="utf-8")
         for write_call in ("github_create_branch", "github_write_file", "github_open_pr", '"PUT"', '"POST"', '"PATCH"', '"DELETE"'):
             self.assertNotIn(write_call, source, write_call)  # the only GitHub method used is a GET

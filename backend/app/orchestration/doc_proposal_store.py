@@ -24,8 +24,10 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 PENDING_COO_REVIEW = "pending_coo_review"
-STATUSES = (PENDING_COO_REVIEW,)  # Part 2 adds the review outcomes
+APPROVED, REJECTED = "approved", "rejected"  # the COO's decision (Part 2: doc_review_tools.review_documentation_draft). A decision is final for that draft
+STATUSES = (PENDING_COO_REVIEW, APPROVED, REJECTED)
 MAX_DRAFTS = 200
+MAX_DECISION_REASONING_CHARS = 1500
 
 _DRAFTS: dict[str, dict[str, Any]] = {}
 _sequence = itertools.count(1)  # a strictly increasing number per draft: "oldest" and "newest" never depend on the clock (two drafts can share a timestamp)
@@ -92,6 +94,44 @@ def list_drafts(status: str | None = None) -> list[dict[str, Any]]:
     except Exception as exc:
         logger.error("doc_proposal_store: list_drafts failed (%s)", type(exc).__name__)
         return []
+
+
+def decide_draft(draft_id: str, decision: str, decided_by: str, reasoning: str) -> dict[str, Any] | None:
+    """
+    The COO's decision, in ONE step with no await in it: a draft that is ``pending_coo_review`` becomes ``approved`` or ``rejected`` (``decision`` is exactly one of those), with who decided, when and
+    why kept on it. Returns a COPY of the decided draft, or None when there is no such draft, it is not pending (a decision is final: it can never be decided twice) or ``decision`` is not allowed.
+    Nothing is ingested, indexed or written anywhere else. NEVER RAISES.
+    """
+    try:
+        draft = _DRAFTS.get(draft_id) if isinstance(draft_id, str) else None
+        if draft is None or draft["status"] != PENDING_COO_REVIEW or decision not in (APPROVED, REJECTED):
+            return None
+        stamp = _now()
+        draft.update(status=decision, decided_by=str(decided_by)[:40], decided_at=stamp, decision_reasoning=str(reasoning or "")[:MAX_DECISION_REASONING_CHARS])
+        draft["history"].append({"event": f"{decision}_by_coo", "status": decision, "timestamp": stamp})
+        return copy.deepcopy(draft)
+    except Exception as exc:  # only the TYPE: the draft text is never logged
+        logger.error("doc_proposal_store: decide_draft failed (%s)", type(exc).__name__)
+        return None
+
+
+def reopen_draft(draft_id: str) -> bool:
+    """
+    Put a just-decided draft back at ``pending_coo_review`` (used ONLY when the decision's audit row could not be written: no audit, no decision). The decision fields are removed and the history keeps a
+    note that it was undone. True when it was reopened. NEVER RAISES.
+    """
+    try:
+        draft = _DRAFTS.get(draft_id) if isinstance(draft_id, str) else None
+        if draft is None or draft["status"] == PENDING_COO_REVIEW:
+            return False
+        for key in ("decided_by", "decided_at", "decision_reasoning"):
+            draft.pop(key, None)
+        draft["status"] = PENDING_COO_REVIEW
+        draft["history"].append({"event": "decision_undone_no_audit", "status": PENDING_COO_REVIEW, "timestamp": _now()})
+        return True
+    except Exception as exc:
+        logger.error("doc_proposal_store: reopen_draft failed (%s)", type(exc).__name__)
+        return False
 
 
 def discard_draft(draft_id: str) -> bool:

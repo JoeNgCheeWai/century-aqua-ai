@@ -294,6 +294,10 @@ DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     "doc_automator_triggered": ("pr_number", "pr_title", "commit_hash", "files_changed"),
     "cto_draft_doc_update": ("pr_number", "draft_id", "target_files", "summary", "reasoning"),
     "doc_automator_webhook_auth_failed": ("ip_address", "signature_header"),
+    # Part 2 (B-073): the COO's decision on a documentation draft (agents/doc_review_tools.py). ``reasoning`` is the COO's own words about documentation (the second free-text pair, with
+    # cto_draft_doc_update, that tests/test_mission_control_admin_api.py allows on purpose): refused by the writer if it holds a real key, cut to MAX_DETAIL_TEXT here. No diff and no draft body.
+    "coo_approve_doc_update": ("pr_number", "draft_id", "reasoning"),
+    "coo_reject_doc_update": ("pr_number", "draft_id", "reasoning"),
 }
 MAX_DETAIL_TEXT = 200
 OPEN_NOTIFICATIONS = "(\"status\" IN ('unread', 'read'))"

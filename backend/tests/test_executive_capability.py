@@ -166,11 +166,13 @@ class ToolDispatchTests(WithDb):
         # The COO's knowledge queue (knowledge_queue.py) writes only to the queue and the knowledge base (never a repository); it is COO-only and
         # switched off by default. tests/test_knowledge_queue.py pins that.
         # The COO also holds the approval-authority tools (coo_tools.py); tests/test_coo_approval.py pins their behaviour and that no other role has them.
-        self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", "review_executive_task", "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report", "promote_memory", "consolidate_memories", "review_immune_flags", "recommend_immune_tuning", "coo_approve_hotfix", *memory])
+        self.assertEqual(exec_tools.tool_names("coo"), ["read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", "review_executive_task", "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report", "promote_memory", "consolidate_memories", "review_immune_flags", "recommend_immune_tuning", "coo_approve_hotfix", "review_documentation_draft", *memory])
         self.assertEqual(exec_tools.tool_names("cmo"), ["read_brand_file", "diagnose_asset_request", "submit_plan_for_approval", *memory])
         for role in ("cao", "coo", "cmo"):
             for name in exec_tools.tool_names(role):
-                if name == "coo_approve_hotfix":  # the ONE named exception: it writes a status file and an audit row, never code (tests/test_coo_emergency_tools.py pins that it is the COO's alone)
+                if name == "coo_approve_hotfix":  # a named exception: it writes a status file and an audit row, never code (tests/test_coo_emergency_tools.py pins that it is the COO's alone)
+                    continue
+                if name == "review_documentation_draft":  # the other named exception (B-073 Part 2): it records a decision on an in-memory draft and an audit row, never a file (tests/test_doc_automator.py pins that it is the COO's alone)
                     continue
                 self.assertNotRegex(name, r"write|create|delete|update|merge|open_pr|approve|publish|send|run_")
         self.assertFalse(any("github" in n for n in exec_tools.tool_names("cao") + exec_tools.tool_names("coo")))
