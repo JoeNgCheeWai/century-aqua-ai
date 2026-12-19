@@ -62,7 +62,7 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
         "coo", ("operations", "cost", "logistics", "compliance", "finance"), "haiku", "pro", 3,
         tools=("read_farm_records", "read_audit_log", "read_operations_summary", "diagnose_operational_routing", "manage_fetch_queue", "review_executive_task",
                "notify_ceo_of_critical_decision", "get_all_audit_logs", "generate_audit_report", "promote_memory", "consolidate_memories", "review_immune_flags",
-               "recommend_immune_tuning", "coo_approve_hotfix", *_MEMORY),
+               "recommend_immune_tuning", "coo_approve_hotfix", "review_documentation_draft", *_MEMORY),
     ),
     # Marketing, brand and media. generate_image costs money per call.
     RegisteredAgent(
