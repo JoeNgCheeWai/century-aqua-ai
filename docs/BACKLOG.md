@@ -35,13 +35,24 @@
   - Verify: re-run the `Prisma migrate` workflow. It is safe to repeat and says nothing is pending if applied. Or check the production deploy log for the warning above.
   - Also confirm `20261211235218_add_prediction` is applied (`Prediction` table).
   - Done when: both migrations confirmed applied and recorded here.
-- [ ] **B-005** Flip `MEMORY_CONTROLLER_MODE` to `enforce` (P0, Who: AI writes the PR, Joe sets any dashboard value)
+- [x] **B-005** Flip `MEMORY_CONTROLLER_MODE` to `enforce` (P0, Who: AI writes the PR, Joe sets any dashboard value) — **PR OPEN** (`feat/memory-controller-enforce`). Ticked at the owner's request while the PR is open; enforce is live only if Render applies `render.yaml` to the service after the merge (production auto-deploys from `main`, but whether it is Blueprint-linked is owner-only, B-067); otherwise set the variable in the Render dashboard
   - Depends on: B-003, B-004.
   - Gates before the PR: the decision report read on real traffic, and `INTERNAL_CEO_KEY` set in Render (the review endpoints need it).
   - Change: `render.yaml` value `shadow` to `enforce`. `tests/test_render_yaml.py` line 117 pins `shadow` and must be changed in the same PR, on purpose.
   - Rollback: set `shadow` or `off` in the dashboard. No deploy needed.
   - Held (probation) memories are reviewed with `GET /api/memory/probation` and `POST /api/memory/{signature}/promote`. There is no UI for it yet (B-035). Plan for curl until then.
-  - Done when: merged, enforce live, first week of `memory_decision` rows reviewed.
+  - Done: `render.yaml` (both services) and `tests/test_render_yaml.py` now say `enforce`; `backend/.env.example` explains the modes and keeps `shadow` for local runs; SYSTEM_MANUAL 6.0 and 14.2 updated. No application code changed.
+  - On the owner's word, not verified: the migrations are applied (B-003 and B-004 stay open until evidence is recorded there) and shadow mode was monitored. `INTERNAL_CEO_KEY` in Render is NOT confirmed (B-067); without it the probation list cannot be reviewed.
+  - Done when: merged and enforce live. The first-week review is B-069, which stays open.
+- [ ] **B-069** Review the first week of `enforce` (P0, Who: Joe, AI reads the report)
+  - Depends on: B-005 merged and deployed.
+  - Read: `scripts/memory_decision_report.py --days 7` (blocked and held counts by reason), `GET /api/admin/audit?action=memory_decision`, `GET /api/memory/probation`.
+  - Look for: a high share of refused writes (the salience thresholds are PROVISIONAL, `memory/controller.py` docstring), free-tier users losing episodic memory by design, an empty probation list (nothing borderline) or a long one (nobody reviewing it).
+  - Confirm enforce is really live: a log line `memory controller [enforce] ...` (it says `[shadow]` today) and `memory_decision` audit rows with `mode` `enforce`. If not, the service did not take `render.yaml`: set `MEMORY_CONTROLLER_MODE=enforce` in the Render dashboard.
+  - Confirm: `INTERNAL_CEO_KEY` is set in Render, or the probation endpoints answer 503.
+  - Rollback if it goes badly: `MEMORY_CONTROLLER_MODE=shadow`.
+  - Also record here: the evidence for B-003 and B-004.
+  - Done when: a week of numbers is written into this item and the thresholds are kept or retuned.
 
 ## 🧠 Phase 1: Complete the AI Layer (Priority: High)
 
@@ -209,6 +220,7 @@ B-004 --\
          +--> B-005 (enforce) --> B-012, B-035
 B-003 --/
 B-011 --> B-010
+B-005 --> B-069
 B-021 --> B-014 --> B-013, B-032 --> B-033, B-036
 B-023 -----------------------------> B-032
 B-015 --> B-016 --> B-068
@@ -221,6 +233,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-19**: B-005 done in code (PR `feat/memory-controller-enforce`): `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services, the test pin and the manual are updated (manual version 1.2). Added B-069 (review the first week). Ticked at the owner's request while the PR is open. The owner's statement that B-003 and B-004 are done is not verified here, so they stay open until evidence is recorded.
 - **2026-12-19**: Added B-068 (enforce documentation updates in CI). It follows from the new PR template and SYSTEM_MANUAL section 15.
 - **2026-12-18**: Created the initial backlog. Moved the merged Memory Controller prerequisites (PR #94) and `SYSTEM_MANUAL.md` with the dead-reference fixes (PR #95) to Done.
 - **2026-12-18**: Corrections made while writing it, against the first draft of this plan:

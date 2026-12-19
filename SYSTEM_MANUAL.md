@@ -3,8 +3,8 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.1
-- **Date:** December 18, 2026
+- **Version:** 1.2
+- **Date:** December 19, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
 - **Merged from:** DeepAqua Doctrine v1.0 (Dec 17, 2026), the Doctrine v1.0 Review (Dec 18, 2026), the Century Aqua AI SaaS Development Brief (Nov 17, 2026), and the code.
@@ -235,14 +235,15 @@ Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `
 
 | Item | Value | Where set |
 |---|---|---|
-| Executives' controller `backend/app/memory/controller.py` (`ctl`) | **SHADOW** in code default and in `render.yaml` (production and staging). Every read and write is judged and logged (`AdminAuditLog` action `memory_decision`); nothing is refused. `enforce` has never been set. A killed agent has no memory access in EVERY mode | `MEMORY_CONTROLLER_MODE` (`memory/controller.py::mode`; anything unrecognised means shadow) |
+| Executives' controller `backend/app/memory/controller.py` (`ctl`) | **ENFORCE** in `render.yaml` (production and staging), set by the B-005 pull request. It reaches a running service only if Render applies `render.yaml` to it (`TODO: verify`, owner-only: whether the services are Blueprint-linked); if not, set the variable in the Render dashboard. Staging follows a branch that is not on `origin` (section 11.4), so this merge does not change it. The code default is still **shadow** (an unset or unrecognised value means shadow, never enforce). The gates act (list below) and every decision is still logged (`AdminAuditLog` action `memory_decision`). A killed agent has no memory access in EVERY mode | `MEMORY_CONTROLLER_MODE` (`memory/controller.py::mode`; anything unrecognised means shadow) |
 | Orchestration policy layer `backend/app/orchestration/memory_controller.py` | Code default **`on`**; `render.yaml` does not set `ORCHESTRATION_MEMORY`, so the dashboard value is owner-only. Archiving raw episodes is a second switch, default off | `ORCHESTRATION_MEMORY` (off, shadow, on; a typo means off), `ORCHESTRATION_MEMORY_ARCHIVE` |
 | Which is definitive | `ctl` is the definitive controller (read and write gates on executives' memory). The orchestration module is its policy layer: it imports `ctl` and reuses its salience, clustering, tier table and soft archive. Do not merge them | `orchestration/memory_controller.py` docstring |
 | Learned state storage | Postgres tables `MemoryRule` and `SourceReliability` (PR #94), falling back to the JSON file `backend/var/orchestration_params.json` when no database, the migration is missing or the database fails. Migration `20261218100000_add_memory_rule_and_source_reliability` | `optimization_engine.PgParamStore`, `governance/learned_state_store.py` |
-| Production migration status | `TODO: verify` (owner-only). It was applied to the LOCAL database only. Apply with the manual workflow `.github/workflows/prisma-migrate.yml` | owner-only |
+| Production migration status | `TODO: verify` (owner-only). The owner states (2026-12-19) that the migrations are applied and shadow mode was monitored; the repository can show neither. Before that statement it was known to be applied to the LOCAL database only. Apply with the manual workflow `.github/workflows/prisma-migrate.yml` | owner-only |
 | Review path for held memories | `GET /api/memory/probation` and `POST /api/memory/{signature}/promote`, key `INTERNAL_CEO_KEY` plus `X-Admin-Id` | `api/memory.py`, `memory/controller.py::review_promote` |
-| Before `enforce` | Read the report first: `backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py` on real traffic | `render.yaml` comment, `scripts/memory_decision_report.py` |
+| While `enforce` is live | Read the report each week: `backend\venv\Scripts\python.exe backend\scripts\memory_decision_report.py` on real traffic | `render.yaml` comment, `scripts/memory_decision_report.py` |
 
+- What to expect now that `enforce` is set: refused or held writes (reasons `low_salience`, `near_duplicate`, `tier`, `unknown_role`), notes waiting on probation for the CEO (`GET /api/memory/probation`, which needs `INTERNAL_CEO_KEY`: `TODO: verify` it is set in Render), and no episodic memory for free-tier users (the gate judges the end user's tier when the request carries one). The salience thresholds are PROVISIONAL (`memory/controller.py` docstring). Roll back by setting `MEMORY_CONTROLLER_MODE=shadow` (sections 11.5 and 12.3). Follow-up: backlog B-069.
 - `enforce` effects (`memory/controller.py` docstring): a write below the salience floor or a near-duplicate is refused; a borderline write is saved on PROBATION (held back from readers); a read for an agent whose tier cannot use the store, or with too few words to search on, is not run; archived, probation, orphaned, stale or low-score notes are not served.
 - Doctrine 16.6 says `MEMORY_CONTROLLER_SHADOW_MODE=false` exits shadow mode. That variable does not exist. The variable is `MEMORY_CONTROLLER_MODE` (values `off`, `shadow`, `enforce`). Shadow mode never blocks, so it cannot be why writes are missing (section 12.3).
 
@@ -386,7 +387,7 @@ Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `gov
 | Kill or restore an agent | An admin | `POST /api/admin/agents/{agent}/kill` and `/restore`, `INTERNAL_ADMIN_KEY` plus `X-Admin-Id` | none | `api/admin/agents/kill.py` |
 | Budget change for the screen tiers | The CoS tool, which no model can call yet | `adjust_routing_budget`, `disable_routing_tier` | none | `agents/cos_cost_tools.py` |
 | Merge to `main` | A person, always | GitHub branch protection | none | repository settings (owner-only) |
-| Exit from shadow mode (`MEMORY_CONTROLLER_MODE=enforce`) | A person sets an environment variable in Render | owner-only | n/a | `render.yaml`, dashboard |
+| Change the memory controller mode (`MEMORY_CONTROLLER_MODE`: `off`, `shadow`, `enforce`; `enforce` since B-005) | A person merges the `render.yaml` change, or sets the variable in Render | owner-only | n/a | `render.yaml`, dashboard |
 
 ### 8.2 What requires COO approval (when `COO_AUTO_APPROVAL` is on)
 
@@ -562,7 +563,7 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `ORCHESTRATION_OPTIMIZER_SCHEDULE` | Starts the 24-hour learning job | off | `"true"` | YES | `orchestration/optimization_engine.py` |
 | `ORCHESTRATION_MEMORY` | `off`, `shadow`, `on`. A typo means off | `on` | not set | YES (`off`) | `orchestration/memory_controller.py` |
 | `ORCHESTRATION_MEMORY_ARCHIVE` | Lets consolidation archive raw episodes | off | not set | YES | `orchestration/memory_controller.py` |
-| `MEMORY_CONTROLLER_MODE` | `off`, `shadow`, `enforce`. Anything else is shadow | `shadow` | `shadow` | YES (`off`) | `memory/controller.py` |
+| `MEMORY_CONTROLLER_MODE` | `off`, `shadow`, `enforce`. Anything else is shadow | `shadow` | `enforce` (both services) | YES (`off`) | `memory/controller.py` |
 | `ORCHESTRATION_PARAMS_PATH`, `ORCHESTRATION_GAUSSIAN_PATH` | Where the JSON fallback and Gaussian state live | `backend/var/...` | not set | n/a | `optimization_engine.py`, `gaussian_optimizer.py` |
 | `FETCH_SOURCE_DELAY_SECONDS` | Seconds between searches. Max 60 | 5 | not set | n/a | `orchestration/fetch_orchestrator.py` |
 | `CONSCIOUS_COLLECT_TIMEOUT_SECONDS` | Wait for the tone | 6 | not set | n/a | `orchestration/conscious_layer.py` |
@@ -754,7 +755,7 @@ cd backend
 .\venv\Scripts\python.exe -m unittest tests.test_memory_user_tier      the PR #94 modules: tests.test_memory_endpoint_tiers,
                                                                        tests.test_memory_review_endpoints, tests.test_learned_state_store,
                                                                        tests.test_migrate_json_learned_state
-.\venv\Scripts\python.exe scripts\memory_decision_report.py --days 7   read-only shadow report
+.\venv\Scripts\python.exe scripts\memory_decision_report.py --days 7   read-only decision report
 .\venv\Scripts\python.exe scripts\red_team_immune_system.py            immune red team (calls real models; run by hand)
 .\venv\Scripts\python.exe scripts\audit_secrets.py                     secret and config audit
 ```
@@ -816,7 +817,7 @@ SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missi
 │  ├─ memory/controller.py (ctl) gates executives' save_memory and search_memory. Mode: MEMORY_CONTROLLER_MODE.
 │  └─ orchestration/memory_controller.py decides plan-level writes, rules and predictions. Mode: ORCHESTRATION_MEMORY.
 ├─ CHECK: MEMORY_CONTROLLER_MODE in the Render dashboard
-│  ├─ IF shadow (the shipped value): nothing is refused, by design. Look for "memory controller [shadow] ... WOULD-BLOCK" in the logs and for
+│  ├─ IF shadow (the code default; render.yaml ships enforce since B-005): nothing is refused, by design. Look for "memory controller [shadow] ... WOULD-BLOCK" in the logs and for
 │  │    GET /api/admin/audit?action=memory_decision. The Doctrine variable MEMORY_CONTROLLER_SHADOW_MODE does not exist.
 │  ├─ IF enforce and a write is refused: the log and the audit row give the reason (low_salience, near_duplicate, tier, unknown_role).
 │  └─ IF the value is a typo: any unrecognised value means shadow, never enforce.
@@ -834,7 +835,7 @@ SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missi
 │  │    Run the Prisma migrate workflow (section 11.2). Until then the JSON file on ephemeral disk is used.
 │  └─ IF it logs "the learned state could not be ... in Postgres (...); using the parameters file for 60 s": a database error; it retries after the cooldown.
 └─ CHECK: held memories you cannot see
-   ├─ IF GET /api/memory/probation returns an empty list: nothing is on probation (in shadow nothing ever is).
+   ├─ IF GET /api/memory/probation returns an empty list: nothing is on probation (in shadow nothing ever is; in enforce it fills as borderline writes are held).
    └─ IF it returns 503 "ExecutiveMemory.status does not exist": apply the add_executive_memory_status migration. This does NOT mean nothing is held.
 ```
 
@@ -1113,7 +1114,7 @@ backend/app/
     tone_polisher.py  (320)  Universal tone polisher (one Haiku call per answer, flag-gated)
   memory/
     __init__.py  (0)  package marker
-    controller.py  (1218)  DEFINITIVE executives' memory controller (shadow): read and write gates, salience, confidence, review
+    controller.py  (1218)  DEFINITIVE executives' memory controller (code default shadow, render.yaml enforce): read and write gates, salience, confidence, review
     handles.py  (52)  Citation handles [M#] for epistemic memory
   models/
     __init__.py  (0)  package marker
@@ -1190,7 +1191,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 
 | Feature | Reference | State |
 |---|---|---|
-| Memory Controller prerequisites: user-tier plumbing, CEO probation review path, learned state in Postgres, CTO event-loop protection | PR #94 (`4de48cb`, Dec 18) | Merged. Production still `MEMORY_CONTROLLER_MODE=shadow`. The `MemoryRule` and `SourceReliability` migration is NOT confirmed applied to production (`TODO: verify`) |
+| Memory Controller prerequisites: user-tier plumbing, CEO probation review path, learned state in Postgres, CTO event-loop protection | PR #94 (`4de48cb`, Dec 18) | Merged. Production ran `MEMORY_CONTROLLER_MODE=shadow` at merge time (see 14.2 for B-005). The `MemoryRule` and `SourceReliability` migration is NOT confirmed applied to production (`TODO: verify`) |
 | Orchestration ledger priced per million tokens (Haiku 0.10 / 0.50, Sonnet 2.00 / 10.00) | PR #93 (`ab1187e`, Dec 18) | Merged. `ENABLE_ORCHESTRATION_COST_TRACKING` off |
 | Orchestration cost tracking: per-run ledger, `orchestration_plan` audit row, CoS cost-report loop | PR #92 (`b439540`, Dec 18) | Merged. Off by default, not in `render.yaml` |
 | Proposal Automator, COO-only, with the decision logged | PR #83 (`3aaede0`), runtime fixes #84 to #87, tool instruction and decision log #89 to #91 (Dec 17) | Merged. `PROPOSAL_AUTOMATOR_ENABLED` is not in `render.yaml`; whether it runs in production: `TODO: verify` |
@@ -1205,14 +1206,14 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Dr. Aqua airlock (server tier, rate limit, Haiku only) | `f0d1ac2` (Dec 9) | Merged |
 | Boardroom execution path (dual key, COO quality gate, CEO approval) | `172dd06` (Dec 9) | Merged |
 | CSO agent | `08c3b12` (Dec 5) | Merged |
-| Memory controller in shadow mode, `promote_memory`, decision report | `d6a55d4` (Dec 3) | Merged. Shadow only |
+| Memory controller in shadow mode, `promote_memory`, decision report | `d6a55d4` (Dec 3) | Merged. Shadow only until B-005 (section 14.2) |
 | AI Executive Council protocol | `226f9ba` (Nov 10) | Merged |
 
 ### 14.2 🚧 In progress or built but gated off
 
 | Item | Why it is not live | Next step |
 |---|---|---|
-| `MEMORY_CONTROLLER_MODE=enforce` | Production runs shadow. No real traffic has been read through the report | Apply the PR #94 migration to a Neon branch, deploy, confirm the "tables do not exist" warning is gone, read `scripts/memory_decision_report.py` on real traffic, set `INTERNAL_CEO_KEY` where the review endpoints are used, then consider `enforce` |
+| `MEMORY_CONTROLLER_MODE=enforce` | Set to `enforce` in `render.yaml` (both services) by the B-005 pull request; reaches a running service only if Render applies `render.yaml` to it (`TODO: verify`, owner-only), otherwise set it in the dashboard. The owner states the migrations are applied and shadow was monitored (`TODO: verify`, owner-only). `INTERNAL_CEO_KEY` in Render is not confirmed | After the merge, run B-069: read `scripts/memory_decision_report.py --days 7` and `GET /api/memory/probation` for a week, confirm `INTERNAL_CEO_KEY` is set, keep or retune the thresholds. Roll back with `MEMORY_CONTROLLER_MODE=shadow` |
 | Immune system (all tiers) | `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING` off. Qwen base URL, model id and prices unverified. `EXPECTED_TOKENS` uncalibrated | Verify Qwen config, turn on in staging first |
 | Conflict detection, scenario modelling, conscious layer, strategic layer | Flags off | Turn on one at a time in one environment |
 | Orchestration cost tracking in production | Flag off. Opus is priced at Sonnet rates (understated by half) | Add `claude-opus-5-5` to `PRICING`, set the flag, run one query and check the `cost` key and the audit row |
@@ -1330,6 +1331,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.2 | `9a20d74` | Backlog B-005: `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services (was `shadow`); `tests/test_render_yaml.py` pins `enforce`; `backend/.env.example` explains the modes and keeps `shadow` for local runs. Updated sections 6.0, 8.1, 9, 11.6, 12.3, 13, 14.1 and 14.2 to match. The owner's statement that the migrations are applied and shadow was monitored is recorded as owner-stated, not verified. No application code changed |
 | 2026-12-19 | 1.1 | `d205e2a` | Added section 15, Documentation Governance (MANDATORY): the rule, what to update for each kind of change, the drift checks, and its limits. Added `.github/PULL_REQUEST_TEMPLATE.md` with the mandatory documentation checklist. Updated 11.3, 13, 14.3 and 14.5 to match. No code changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Dead references to `PROJECT_CONTEXT.md` updated in 20 files (code, tests, `render.yaml`, `backend/.env.example`, `frontend/src/proxy.ts`). Live lookups now name `SYSTEM_MANUAL.md` (the CMO's `read_brand_file` allow-list and brand-rules check in `agents/exec_tools.py`, the CMO prompt text, the hotfix sandbox copy list). Comments that cited a section of the OLD file now say so and point at git history (`4de48cb`). No logic changed |
 | 2026-12-18 | 1.0 | `4de48cb` | Created from `PROJECT_CONTEXT.md` (renamed with `git mv`), the DeepAqua Doctrine v1.0 with its Review, and the SaaS Brief. All 15 sections (0 to 14) rebuilt as tables, trees and lists, with every file and function reference checked against the repository. The 1,700-line phase history of the old file is not carried over: it stays in git at `4de48cb:PROJECT_CONTEXT.md` (see section 0). Code that named `PROJECT_CONTEXT.md` was fixed in the next commit (the second row below) |

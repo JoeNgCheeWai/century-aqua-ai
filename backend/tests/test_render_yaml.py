@@ -1,11 +1,11 @@
 """
-render.yaml: the production service, the STAGING service (caip-backend-staging) that watches the memory controller in shadow mode, and the
+render.yaml: the production service, the STAGING service (caip-backend-staging) that watches the memory controller (enforce mode, like production), and the
 caip-sustainable-fetcher Cron Job (backend/scripts/sustainable_fetcher.py).
 
     cd backend; python -m unittest tests.test_render_yaml
 
 What this proves: the file parses; the three services are what the design doc (section K) and the Sustainable Fetcher docs say; staging's
-environment variables are an exact copy of production's (so none can be forgotten or drift), with MEMORY_CONTROLLER_MODE=shadow and
+environment variables are an exact copy of production's (so none can be forgotten or drift), with MEMORY_CONTROLLER_MODE=enforce and
 COO_AUTO_APPROVAL off on BOTH; no secret has a literal value; production's definition was not pointed at the feature branch; the cron job is a
 real Cron Job (not a web service a schedule could not run on) with a valid cron expression and no literal secret value.
 
@@ -112,9 +112,9 @@ class RenderYamlTests(unittest.TestCase):
 
         self.assertEqual(self.env(self.main)["PINECONE_NAMESPACE"]["value"], vector_db.DEFAULT_MEMORY_NAMESPACE)
 
-    def test_the_memory_controller_is_in_shadow_mode_on_both_explicitly(self):
+    def test_the_memory_controller_is_in_enforce_mode_on_both_explicitly(self):
         for service in (self.main, self.staging):
-            self.assertEqual(self.env(service)["MEMORY_CONTROLLER_MODE"]["value"], "shadow", service["name"])
+            self.assertEqual(self.env(service)["MEMORY_CONTROLLER_MODE"]["value"], "enforce", service["name"])
 
     def test_coo_auto_approval_is_off_on_both(self):
         for service in (self.main, self.staging):
