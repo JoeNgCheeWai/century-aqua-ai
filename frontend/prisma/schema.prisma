@@ -517,6 +517,34 @@ model SourceReliability {
   updatedAt          DateTime @updatedAt
 }
 
+// GAUSSIAN OPTIMIZER STATE (backend/app/governance/gaussian_state_store.py): what the RAG and memory tuner (backend/app/orchestration/gaussian_optimizer.py) has learned, one row per
+// (tier, query type). Replaces backend/var/gaussian_optimizer.json (observations) and the "rag_config" and "memory_config" sections of backend/var/orchestration_params.json, which did
+// not survive a Render redeploy. Read and written ONLY when ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on; the JSON files stay as the fallback. No query text, answer text or excerpt is stored:
+// observations hold only {params, relevance, cost, at}; the two config columns hold the entry the daily job adopted ({status, adopted_at, renewed_at, confidence, predicted, params, ...}).
+model GaussianState {
+  id           String   @id @default(uuid())
+  // A tier the optimizer tunes: pro, enterprise, consultation, or internal (internal only while the flag is on). A plain string checked in code, like the agent fields above.
+  tier         String
+  // One of the Chief of Staff's labels: factual, analytical, strategic, routine_code, chitchat, scientific.
+  queryType    String
+  // The newest runs (at most MAX_OBSERVATIONS) as a JSON list of {params, relevance, cost, at}.
+  observations Json     @default("[]")
+  ragConfig    Json?
+  memoryConfig Json?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@unique([tier, queryType])
+}
+
+// GAUSSIAN HARVEST WATERMARK: the newest AgentAuditLog row time the daily job has already turned into observations, so a cycle never reads the same rows twice. One row (key "audit_log").
+// Written in the same transaction as the observations it covers, so the marker can never run ahead of them. Text, not a timestamp: the optimizer keeps it as the ISO string it was given.
+model GaussianHarvestState {
+  key            String   @id
+  harvestedUntil String?
+  updatedAt      DateTime @updatedAt
+}
+
 // EXECUTIVE EPISODIC MEMORY: a lesson, operational rule or critical insight the executives chose to keep, found again by meaning in later chats.
 // The row is the record; the vector that finds it lives in Pinecone under vectorId (a hash of role + title + insight, so the same lesson is
 // stored once). role is CAO, CTO, COO, CMO or CEO, a plain string checked in code like the other agent fields above.

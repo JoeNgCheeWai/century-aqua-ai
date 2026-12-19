@@ -577,7 +577,7 @@ def _gaussian_config(query_type: str, tier: str, agents: list[str], refused: boo
         record["mode"] = optimizer.mode()
         if record["mode"] == "off":
             record["reason"] = "the optimizer is switched off"
-        elif tier not in optimizer.gauss.OPTIMIZED_TIERS:
+        elif tier not in optimizer.effective_optimized_tiers():
             record["reason"] = f"the Gaussian Optimizer does not tune the {tier} tier"
         elif refused or not agents:
             record["reason"] = "the request was refused, so there is nothing to tune"

@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.3
+- **Version:** 1.4
 - **Date:** December 19, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -30,7 +30,7 @@
 | Frontend | Next.js with Prisma 7 and Clerk, hosted on Vercel | `frontend/next.config.ts`, `frontend/prisma/schema.prisma` |
 | Backend host | Render web service `caip-backend` (production), `caip-backend-staging`, cron `caip-sustainable-fetcher` | `render.yaml` |
 | Models (code defaults) | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | `backend/app/agents/model_tiers.py` |
-| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (161 `test_*.py` files) |
+| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (162 `test_*.py` files) |
 | Entry point | `uvicorn app.main:app` | `backend/Dockerfile`, `backend/app/main.py` |
 
 ### 0.3 Operating rules for any agent that edits this repository
@@ -229,6 +229,33 @@ Master switches (all read on every request): `ENABLE_CHIEF_OF_STAFF` plus the en
 
 Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `orchestration/parallel_executor.py`, `orchestration/synthesizer.py`, `orchestration/conscious_layer.py`, `orchestration/orchestration_ledger.py`, `api/cos_gateway.py`, `api/cto.py`, `api/boardroom.py`, `governance/immune_guardrails.py`, `render.yaml`, `backend/docs` capability notes.
 
+### 5.5 Gaussian RAG optimization (`ENABLE_GAUSSIAN_RAG_OPTIMIZATION`, Part 1 of the sweep, B-071)
+
+- **What exists already (unchanged):** `orchestration/gaussian_optimizer.py` tunes `top_k`, `chunk_size`, `similarity_threshold`, `salience_threshold` and `decay_rate` per tier and query type. `chief_of_staff._gaussian_config` reads the tuned values into the plan (`rag_config`, `memory_config`) and only the CTO applies them (`cto_agent.tuned_retrieval`). Section 5.1, step 7.
+- **What Part 1 adds:** a durable Postgres home for that state, and a way for the CTO's own `internal` tier to be learned from. Both sit behind one new flag. Nothing else changes.
+- **The flag:** `ENABLE_GAUSSIAN_RAG_OPTIMIZATION`. Default off. Truthy values are exactly `on`, `true`, `1`, `yes` (case and spaces ignored); anything else, unset included, is off. Read on every call.
+- **It is an additional gate on top of `ORCHESTRATION_OPTIMIZER`, never a replacement:**
+  - `ORCHESTRATION_OPTIMIZER` off (or a typo, which means off): everything stays off, whatever the new flag says.
+  - `ORCHESTRATION_OPTIMIZER` on or shadow, new flag off: behaviour is exactly what it was. The JSON files are the state and the tuned tiers are pro, enterprise and consultation.
+  - `ORCHESTRATION_OPTIMIZER` on or shadow, new flag on: the state moves to Postgres and `internal` is tuned too. In `shadow` nothing is recorded, saved or applied, as before.
+- **Effective optimized tiers:** `optimization_engine.effective_optimized_tiers()` (which is `gaussian_optimizer.active_tiers()`). Flag off: `pro`, `enterprise`, `consultation`. Flag on: those plus `internal`. The module constants `OPTIMIZED_TIERS` and `TIER_POLICY` are NOT changed, so the flag-off tiers cannot drift. `OPTIMIZATION_TIERS` (the tiers whose constraints are tightened, enterprise and consultation) is a different list and is untouched.
+- **Why `internal`:** the CTO is internal-only (`api/cto.py::COS_PILOT_TIER = "internal"`) and is the only agent that writes retrieval records. Before this, its records were discarded at the harvest (`retrieval_observation`) and its plan was skipped at `_gaussian_config`, so nothing could ever be learned from real traffic. No tier is mapped to another: `internal` is `internal`.
+- **The `internal` policy (`INTERNAL_TIER_POLICY`, used only with the flag on):** cost weight 0.20 and `top_k` cap 8 as for enterprise, but `may_spend_more` is false, so it can only tighten until real data says otherwise.
+- **New Postgres tables (migration `20261219120000_add_gaussian_rag_state`):**
+  - `GaussianState`: one row per tier and query type, unique on the pair. Columns: the newest observations (JSON), `ragConfig` and `memoryConfig` (JSON, the entry the daily job adopted), timestamps.
+  - `GaussianHarvestState`: one row, key `audit_log`, holding the harvest watermark (the newest `AgentAuditLog` time already turned into observations).
+- **What goes through them (`governance/gaussian_state_store.py`):** the optimizer's observations and watermark (`GaussianOptimizer(durable=...)`), and `rag_config` and `memory_config` (`PgParamStore`). `constraints`, `last_run`, predictions, rules and sources are unchanged.
+- **No text is stored.** Every observation and every config entry goes through an allow-list on the way in and the way out: numbers, short status words and ISO timestamps only. No query, answer or excerpt can reach the tables.
+- **Fallback to the JSON files:** `backend/var/gaussian_optimizer.json` and `backend/var/orchestration_params.json` stay as the fallback. With no database, the migration not applied, or the database failing, every read and write uses them exactly as before. A write Postgres refuses goes to the file, so nothing is dropped.
+- **Failure cooldown:** after a database failure the store does not ask again for 60 seconds (`FAILURE_COOLDOWN_SECONDS`), so a down database never adds its connect timeout to a request. Reads are cached for 15 seconds. A missing table logs one warning naming the migration. The store never raises into a request.
+- **The watermark:** it is written in the same transaction as the observations it covers, so it never runs ahead of them. If that write fails, neither is stored in Postgres, the file carries both together, and nothing is counted twice.
+- **Turning the flag on does not import an existing JSON file.** Postgres starts empty, which reads as "nothing learned yet". Turning it off again serves whatever the files hold. A change made while only the file was in use stays invisible once Postgres is back (Postgres is the authority).
+- **Not done in Part 1, on purpose:** `chunk_size` (acts at ingestion) and `decay_rate` (acts in consolidation) are tuned and stored but still not applied per request. CAO, COO and CMO still call retrieval with no tuned arguments and write no retrieval record. There is no cited-ratio signal. Dr. Aqua and CSO outcome intake are untouched. `governance/routing_optimizer.py` (immune thresholds, section 7.2) stays a separate optimizer.
+- **Rollback:** set the flag to `false` (or unset it). No deploy, no data change. The tables can stay.
+- **Tests:** `tests/test_gaussian_state_store.py` (88 tests, 5 of them on the real LOCAL database only), plus the existing `tests.test_gaussian_optimizer` and `tests.test_optimization_engine`.
+
+Sources: `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/chief_of_staff.py`, `governance/gaussian_state_store.py`, `api/cto.py`, `frontend/prisma/schema.prisma`, `backend/.env.example`.
+
 ## 6. Memory System Operations
 
 ### 6.0 Current state (read this first)
@@ -365,7 +392,7 @@ query
 | Limits | In memory, per process: a restart resets to the defaults. No ground truth (a later MODEL agreeing is not a human). "Gaussian" is only the running mean and variance kept per tier; the adjustment is a fixed step |
 
 - Doctrine 16.8 advice to lower the thresholds to cure false positives is wrong for this code. A tier's ATTACK verdict becomes final once confidence is above the bar, so LOWERING the bar blocks more. To send borderline cases onward, raise the bar, or fix the regex rule that fired (read the audit row's `tier`).
-- The second "Gaussian optimizer", `orchestration/gaussian_optimizer.py`, is a different thing: it tunes RAG and memory parameters (`top_k`, `similarity_threshold`, `salience_threshold`) per tier and query type, with `MIN_OBSERVATIONS` 20 and a 0.90 confidence bar, for pro, enterprise and consultation. State file `backend/var/gaussian_optimizer.json` (ephemeral on Render).
+- The second "Gaussian optimizer", `orchestration/gaussian_optimizer.py`, is a different thing: it tunes RAG and memory parameters (`top_k`, `similarity_threshold`, `salience_threshold`) per tier and query type, with `MIN_OBSERVATIONS` 20 and a 0.90 confidence bar, for pro, enterprise and consultation. State file `backend/var/gaussian_optimizer.json` (ephemeral on Render), or Postgres when `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` is on (section 5.5). It is still a different optimizer from `routing_optimizer.py`: they share nothing.
 
 ### 7.3 Circuit breakers and budget caps
 
@@ -598,6 +625,7 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 
 - The Doctrine's `ENABLE_CHIEF_OF_STAFF_COS=false # Kill switch` is a different variable from the one in code only by suffix: `ENABLE_CHIEF_OF_STAFF` is the master and `ENABLE_CHIEF_OF_STAFF_COS` is the CoS endpoint's own flag.
 - `MEMORY_CONTROLLER_SHADOW_MODE` (Doctrine 16.6) does not exist.
+- `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` (`orchestration/gaussian_optimizer.py`): moves the Gaussian optimizer's state to Postgres (`GaussianState`, `GaussianHarvestState`) and lets the `internal` tier be tuned. Default off, kill switch YES (set it to `false`), not in `render.yaml`, listed in `backend/.env.example`. An additional gate on top of `ORCHESTRATION_OPTIMIZER`: if that is off, this does nothing. Section 5.5.
 
 ### 9.5 Budgets and limits
 
@@ -974,7 +1002,7 @@ Differences from Doctrine Appendix B (current reality):
 | `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
 | `agents/cto_emergency_tools.py` is async functions `propose_hotfix`, `run_sandbox_tests` | Yes, plus the git half in `hotfix_git.py`, the file and process half in `hotfix_io.py`, the pure half in `hotfix_support.py`, and the child in `sandbox_runner.py` |
 
-Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (161 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 24 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
+Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (162 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 25 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
 
 ```
 backend/app/
@@ -1114,6 +1142,7 @@ backend/app/
     farm_outcome_store.py  (116)  The one WRITER of FarmRecord: outcome rows plus their audit row in one transaction
     farm_records.py  (89)  Read-only role-scoped access to FarmRecord
     fetch_queue.py  (218)  The COO's fetch queue
+    gaussian_state_store.py  (307)  GaussianState and GaussianHarvestState reads and writes, safe wrapper with cache and failure cooldown (B-071)
     graphify_safeguards.py  (158)  Egress safeguard: checks Graphify commands so company code never leaves the machine
     immune_guardrails.py  (245)  Immune system: injection check, output validation, spend meter
     immune_normalize.py  (163)  Text normalisation (look-alikes, leetspeak, base64) and extra strong rules
@@ -1166,11 +1195,11 @@ backend/app/
     feedback_tracker.py  (61)  Detects thanks or wrong in the next message (phrases, no model)
     fetch_orchestrator.py  (467)  Fetch orchestrator (daily cycle, full sweep)
     fetch_scheduler.py  (124)  48-hour fetch job started from main.py
-    gaussian_optimizer.py  (378)  Tunes RAG and memory parameters per tier and query type (state in backend/var)
+    gaussian_optimizer.py  (441)  Tunes RAG and memory parameters per tier and query type (state in backend/var, or Postgres with ENABLE_GAUSSIAN_RAG_OPTIMIZATION)
     internal_knowledge.py  (91)  Internal RAG context for tier-4 agents
     llm_executor.py  (442)  Orchestrator LLM loop, kill-switch read, THINKING_BY_TIER
     memory_controller.py  (863)  Policy layer over memory/controller.py: write gate, rules, predictions, source weights
-    optimization_engine.py  (1112)  24-hour learning job, ParamStore, PgParamStore, constraint tightening
+    optimization_engine.py  (1173)  24-hour learning job, ParamStore, PgParamStore, constraint tightening, effective_optimized_tiers
     orchestration_ledger.py  (266)  Per-run cost ledger and PRICING table
     orchestrator_agent.py  (497)  Orchestrator V1.1 (keyword classifier) used by consultation and executor; TIER_HIERARCHY
     parallel_executor.py  (410)  Parallel execution of decomposed sub-tasks
@@ -1249,8 +1278,8 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | `COO_AUTO_APPROVAL` | Shipped `off`. While off the COO cannot approve or reject a task or a hotfix | Owner decision |
 | Dr. Aqua through the Chief of Staff | `ENABLE_CHIEF_OF_STAFF_DR_AQUA=false` by decision | Enable after observing the internal endpoints |
 | Epistemic and predictive memory for end users | Policy rows have no end-user call site. The CEO can now upload outcomes (`POST /api/cso/upload_outcome`, section 6.5), but none has been uploaded and nothing sends them automatically | Wire the policy; upload real outcomes (B-010); IoT intake is B-052 |
-| Gaussian optimizer state, `constraints`, `rag_config`, `memory_config` | JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy | Move off the ephemeral disk |
-| Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded) | `TODO: verify` against current code before acting |
+| Gaussian optimizer state, `rag_config`, `memory_config` | In Postgres only with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on (B-071, migration `20261219120000_add_gaussian_rag_state`, section 5.5). Flag off: JSON on ephemeral disk (`backend/var/`), lost on a free-plan redeploy. `constraints` is still JSON only | Apply the migration, turn the flag on in staging first. `constraints` stays on B-020 |
+| Optimizer learning | `chief_of_staff._optimize` applies learned limits only for Enterprise and Consultation (`optimization_engine.OPTIMIZATION_TIERS`); the 2026-12-16 audit found no tuned entry can be created from real traffic yet (it said only the CTO writes tuning and its tier is excluded). Checked 2026-12-19 on `e8dcac3`: still true with the flag off. With `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` on, `internal` is tuned too (section 5.5). CAO, COO and CMO still write no retrieval record | Part 2 of the Gaussian RAG sweep: wire CAO, COO and CMO, add a usage signal |
 | Full test-suite failures | 58 failures and 4 errors in the last full run, not traced | Trace them; isolate the API key in the flaky tests |
 
 ### 14.3 📋 Backlog
@@ -1360,6 +1389,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-19 | 1.4 | `e8dcac3` | Backlog B-071, Part 1 of the Gaussian RAG sweep: new flag `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` (default off, an additional gate on `ORCHESTRATION_OPTIMIZER`); new tables `GaussianState` and `GaussianHarvestState` (migration `20261219120000_add_gaussian_rag_state`) and `governance/gaussian_state_store.py` holding the Gaussian optimizer's observations, harvest watermark, `rag_config` and `memory_config`, with the JSON files as fallback and a 60 s failure cooldown; `optimization_engine.effective_optimized_tiers()` adds the `internal` tier (the CTO's) with the flag on. New section 5.5; updated 7.2, 9.4, 13 and 14.2. New test file `tests/test_gaussian_state_store.py`. Flag off, nothing changes. `chunk_size` and `decay_rate` are still not applied per request; CAO, COO and CMO are not wired (Part 2). The migration is applied to the LOCAL database only |
 | 2026-12-19 | 1.3 | `fff6fac` | Backlog B-010 and B-011: new `POST /api/cso/upload_outcome` (`api/cso_outcomes.py`) and the first writer of `FarmRecord` (`governance/farm_outcome_store.py`), so the 24 h job can settle predictions. Existing table, no migration. CEO key, one transaction with an `AdminAuditLog` row (`cso_upload_outcome`, on the `DETAIL_KEYS` allow-list). New section 6.5; updated 0.2, 6.1, 6.4, 9, 13, 14.2 and the audit action list. New test file `tests/test_cso_outcomes.py`. The loop itself (`optimization_engine._learn_memory`) is unchanged. No real outcome has been uploaded |
 | 2026-12-19 | 1.2 | `9a20d74` | Backlog B-005: `MEMORY_CONTROLLER_MODE` is `enforce` in `render.yaml` on both services (was `shadow`); `tests/test_render_yaml.py` pins `enforce`; `backend/.env.example` explains the modes and keeps `shadow` for local runs. Updated sections 6.0, 8.1, 9, 11.6, 12.3, 13, 14.1 and 14.2 to match. The owner's statement that the migrations are applied and shadow was monitored is recorded as owner-stated, not verified. No application code changed |
 | 2026-12-19 | 1.1 | `d205e2a` | Added section 15, Documentation Governance (MANDATORY): the rule, what to update for each kind of change, the drift checks, and its limits. Added `.github/PULL_REQUEST_TEMPLATE.md` with the mandatory documentation checklist. Updated 11.3, 13, 14.3 and 14.5 to match. No code changed |
