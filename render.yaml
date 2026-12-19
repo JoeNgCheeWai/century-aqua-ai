@@ -117,6 +117,12 @@ services:
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
         sync: false          # secret; Contents and Pull requests read/write on the one repository
+      # The Audited Documentation Automator (B-073 Part 1): a merged pull request makes the CTO DRAFT a documentation update (nothing is committed in Part 1). OFF by default; while it is "false" the
+      # endpoint POST /api/webhooks/github answers 200 and does nothing. GITHUB_WEBHOOK_SECRET is the secret you type into the GitHub webhook settings (it signs every delivery); with the flag on and no secret it answers 503.
+      - key: ENABLE_DOC_AUTOMATOR
+        value: "false"
+      - key: GITHUB_WEBHOOK_SECRET
+        sync: false          # secret; the GitHub webhook's own signing secret (random, 32+ characters). Never put a value in this file
       # Phase 6 Mission Control: ADMIN_PIN and ADMIN_SESSION_SECRET are read by the Next.js FRONTEND (Vercel), not by this
       # backend. They are listed here as the project's record of every secret; set the same two on the frontend host.
       # The backend's Mission Control endpoints (/api/audit-logs, /api/authorization/*, /api/council/sessions) use
@@ -242,6 +248,10 @@ services:
       - key: ORCHESTRATION_OPTIMIZER_SCHEDULE
         value: "true"
       - key: GITHUB_PAT
+        sync: false
+      - key: ENABLE_DOC_AUTOMATOR
+        value: "false"
+      - key: GITHUB_WEBHOOK_SECRET
         sync: false
       - key: ADMIN_PIN
         sync: false
