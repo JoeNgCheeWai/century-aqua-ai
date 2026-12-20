@@ -3,7 +3,7 @@ THE AUDITED DOCUMENTATION AUTOMATOR, PART 3 (backlog B-073): the GitOps step (or
 
     cd backend; python -m unittest tests.test_doc_gitops
 
-Groups: (1) ensure_crlf and the other newline helpers, pure; (2) the branch rule and the size limit in tools.py: docs/auto-sync-pr-<n> is allowed ONLY with doc_sync=True, everything else stays refused;
+Groups: (1) the newline helpers, pure (ensure_crlf is a normalization utility only: the commit path preserves each file's own line ending, LF on main); (2) the branch rule and the size limit in tools.py: docs/auto-sync-pr-<n> is allowed ONLY with doc_sync=True, everything else stays refused;
 (3) applying the CTO's additions to the real text: anchors checked, additions only; (4) the whole GitHub sequence against a fake GitHub, including the exact BYTES of every committed file;
 (5) every failure step; (6) the background step: success, failure, the audit row, the draft's status; (7) audit visibility and scope pins.
 
@@ -123,7 +123,8 @@ class DocCase(unittest.TestCase):
 
 # ================================================================================================ 1. LINE ENDINGS (pure)
 class NewlineTests(unittest.TestCase):
-    def test_ensure_crlf_turns_lf_crlf_and_a_mix_into_strict_crlf(self):
+    # ensure_crlf is a normalization utility: these tests cover the utility itself. The GitOps commit path does NOT call it; it preserves the native LF line endings (see group 4).
+    def test_ensure_crlf_utility_normalizes_lf_crlf_and_a_mix_to_strict_crlf(self):
         for text in ("a\nb\nc\n", "a\r\nb\r\nc\r\n", "a\nb\r\nc\n", "a\rb\rc\r", "a\r\n\nb\n\r\nc\r"):
             out = gitops.ensure_crlf(text)
             self.assertNotRegex(out, r"(?<!\r)\n|\r(?!\n)", repr(text))  # no bare LF and no bare CR is left
@@ -133,7 +134,7 @@ class NewlineTests(unittest.TestCase):
         self.assertEqual((once, gitops.ensure_crlf(once)), ("x\r\ny\r\n", "x\r\ny\r\n"))  # idempotent: CRLF is never doubled into CRCRLF
         self.assertNotIn("\r\r", gitops.ensure_crlf("a\r\r\nb"))
 
-    def test_ensure_crlf_keeps_the_text_and_the_empty_string(self):
+    def test_ensure_crlf_utility_keeps_the_text_and_the_empty_string(self):
         self.assertEqual((gitops.ensure_crlf(""), gitops.ensure_crlf("no newline")), ("", "no newline"))
         text = "héllo ✓ 🚀\n`code`\n"
         self.assertEqual(gitops.ensure_crlf(text).replace("\r\n", "\n"), text)  # only the line endings change
@@ -323,7 +324,7 @@ class SequenceTests(DocCase):
             self.assertTrue(payload.endswith(b"\n"))
         self.assertEqual(len(manual.split(b"\n")) - len(MANUAL.split("\n")), 2)  # exactly the two new lines (a blank and the bullet)
 
-    def test_a_crlf_file_is_committed_as_strict_crlf_with_the_new_lines_in_crlf_too(self):
+    def test_a_crlf_file_preserves_its_own_crlf_ending_with_the_new_lines_in_crlf_too(self):  # preserved, not forced: the same rule that keeps LF files LF
         self.gh.put_main("SYSTEM_MANUAL.md", MANUAL.replace("\n", "\r\n"))
         self.gh.put_main("docs/BACKLOG.md", BACKLOG.replace("\n", "\r\n"))
         gitops.run_gitops(make_draft(101))
@@ -332,7 +333,7 @@ class SequenceTests(DocCase):
             self.assertEqual(payload.count(b"\r\n"), payload.count(b"\n"), path)  # every LF is the end of a CRLF
             self.assertNotRegex(payload, rb"\r(?!\n)")
         self.assertIn(b"- `ENABLE_X`: switches X on.\r\n", self.gh.sent("SYSTEM_MANUAL.md"))
-        self.assertEqual(gitops.ensure_crlf(gitops.apply_changes(MANUAL, [CHANGES[0]])).encode(), self.gh.sent("SYSTEM_MANUAL.md"))  # the same bytes ensure_crlf would make
+        self.assertEqual(gitops.ensure_crlf(gitops.apply_changes(MANUAL, [CHANGES[0]])).encode(), self.gh.sent("SYSTEM_MANUAL.md"))  # equals what the normalization utility makes from the LF text, but the commit path did not call it: it kept the file's own CRLF
 
     def test_a_file_the_draft_does_not_touch_is_not_committed(self):
         gitops.run_gitops(make_draft(101, changes=[CHANGES[0]]))

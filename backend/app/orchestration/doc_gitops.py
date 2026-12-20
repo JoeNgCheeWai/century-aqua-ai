@@ -18,8 +18,8 @@ the server, the branch must be exactly docs/auto-sync-pr-<digits> (``doc_sync=Tr
 secret-looking text are refused, and there is no merge, delete or force-push call at all.
 
 LINE ENDINGS. The files are committed with the line endings they ALREADY have (LF on main), detected per file: a Windows checkout shows CRLF only because of core.autocrlf, and forcing CRLF into the commit
-would rewrite every line of both files. A file that mixes the two, or has a lone CR, is refused. ``ensure_crlf`` is the tested conversion for a repository that does keep CRLF in the index;
-``to_newline`` is the general form, and the commit path never changes a file's own newline.
+would rewrite every line of both files. A file that mixes the two, or has a lone CR, is refused. ``ensure_crlf`` is a tested normalization utility only: it exists for normalization, but the GitOps
+commit path preserves the native LF line endings of the repository (and a CRLF file keeps its CRLF). ``to_newline`` is the general form, and the commit path never changes a file's own newline.
 """
 
 from __future__ import annotations
@@ -63,7 +63,10 @@ def to_newline(text: str, newline: str) -> str:
 
 
 def ensure_crlf(text: str) -> str:
-    """Normalize every line ending (LF, CRLF, a lone CR, any mix) to strict CRLF. Empty text is returned as it is."""
+    """Normalize every line ending (LF, CRLF, a lone CR, any mix) to strict CRLF. Empty text is returned as it is.
+
+    Utility exists for normalization, but the GitOps commit path preserves the native LF line endings of the repository: nothing on that path calls this function.
+    """
     return to_newline(text, "\r\n")
 
 
