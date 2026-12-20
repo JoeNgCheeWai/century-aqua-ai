@@ -559,8 +559,8 @@ class TimeoutTests(OrchestrationCase):
         for tier, expected in (("enterprise", "enterprise"), ("consultation", "consultation"), ("pro", "pro"), ("free", "free"), (None, "pro"), ("platinum", "free")):
             with mock.patch.object(cos_api.cos_gateway, "prepare", fake_prepare):
                 self.assertEqual(self.ask(tier=tier).response.status_code, 200, tier)
-            self.assertEqual(seen[expected], 30.0 if expected in ("enterprise", "consultation") else 10.0, tier)
-        self.assertEqual((cos_api.PLAN_TIMEOUT_DECOMPOSING_SECONDS, cos_api.PLAN_TIMEOUT_DEFAULT_SECONDS), (30.0, 10.0))
+            self.assertEqual(seen[expected], 90.0 if expected in ("enterprise", "consultation") else 10.0, tier)
+        self.assertEqual((cos_api.PLAN_TIMEOUT_DECOMPOSING_SECONDS, cos_api.PLAN_TIMEOUT_DEFAULT_SECONDS), (90.0, 10.0))
 
     def test_the_gateways_own_limit_follows_the_value_it_is_given_and_never_exceeds_the_ceiling(self):
         with mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "COS_TIMEOUT_SECONDS"}, clear=True):
