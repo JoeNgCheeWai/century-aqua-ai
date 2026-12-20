@@ -196,7 +196,6 @@ async def cos(
         # THE CHIEF OF STAFF'S ORCHESTRATION (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_COS on, else nothing is called): a plan-only plan first. A failure or a timeout is logged as a warning and
         # the CoS answers solo, as before. The plan is made from the question as the CoS will be asked it (with the caller's context block, when there is one) and the whole history sent.
         prepared = await _plan(asked, cos_gateway.effective_tier(request.user_tier), history, user_id)
-        print(f"[DIAG] _plan result: requested_tier={request.user_tier!r}, tier={cos_gateway.effective_tier(request.user_tier)!r}, status={(prepared.plan if isinstance(prepared.plan, dict) else {}).get('status')!r}, mode={(prepared.plan if isinstance(prepared.plan, dict) else {}).get('execution_mode')!r}, sub_tasks={_sub_task_count(prepared.plan)}, note={prepared.note!r}", flush=True)
         if _should_escalate(prepared):
             orchestrated = await _orchestrated(query, asked, prepared.tier, history, user_id, started, context_supplied=bool(context_text))
             if orchestrated is not None:
