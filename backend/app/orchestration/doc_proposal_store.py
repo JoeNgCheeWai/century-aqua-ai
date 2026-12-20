@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 
 PENDING_COO_REVIEW = "pending_coo_review"
 APPROVED, REJECTED = "approved", "rejected"  # the COO's decision (Part 2: doc_review_tools.review_documentation_draft). A decision is final for that draft
-STATUSES = (PENDING_COO_REVIEW, APPROVED, REJECTED)
+COMMITTED, FAILED = "committed", "failed"  # Part 3: only an APPROVED draft can reach either (doc_gitops opened the documentation PR, or a GitOps step failed). Both are final
+STATUSES = (PENDING_COO_REVIEW, APPROVED, REJECTED, COMMITTED, FAILED)
 MAX_DRAFTS = 200
 MAX_DECISION_REASONING_CHARS = 1500
+MAX_FAILURE_CHARS = 300
 
 _DRAFTS: dict[str, dict[str, Any]] = {}
 _sequence = itertools.count(1)  # a strictly increasing number per draft: "oldest" and "newest" never depend on the clock (two drafts can share a timestamp)
@@ -112,6 +114,35 @@ def decide_draft(draft_id: str, decision: str, decided_by: str, reasoning: str) 
         return copy.deepcopy(draft)
     except Exception as exc:  # only the TYPE: the draft text is never logged
         logger.error("doc_proposal_store: decide_draft failed (%s)", type(exc).__name__)
+        return None
+
+
+def _finish(draft_id: str, status: str, event: str, **fields: Any) -> dict[str, Any] | None:
+    """ONE step with no await: an ``approved`` draft becomes ``status`` with ``fields`` kept on it. None when there is no such draft or it is not approved (so it can never be finished twice)."""
+    draft = _DRAFTS.get(draft_id) if isinstance(draft_id, str) else None
+    if draft is None or draft["status"] != APPROVED:
+        return None
+    stamp = _now()
+    draft.update(status=status, finished_at=stamp, **fields)
+    draft["history"].append({"event": event, "status": status, "timestamp": stamp})
+    return copy.deepcopy(draft)
+
+
+def mark_committed(draft_id: str, *, doc_pr_url: str, commit_hash: str, branch: str) -> dict[str, Any] | None:
+    """Part 3: the documentation PR was opened. An approved draft becomes ``committed`` (the PR address, the last commit and the branch are kept on it). A COPY, or None. NEVER RAISES."""
+    try:
+        return _finish(draft_id, COMMITTED, "committed_by_doc_automator", doc_pr_url=str(doc_pr_url)[:300], commit_hash=str(commit_hash)[:64], branch=str(branch)[:100])
+    except Exception as exc:
+        logger.error("doc_proposal_store: mark_committed failed (%s)", type(exc).__name__)
+        return None
+
+
+def mark_failed(draft_id: str, *, step: str, error: str) -> dict[str, Any] | None:
+    """Part 3: a GitOps step failed. An approved draft becomes ``failed`` (the step and a short, safe message are kept, never draft text). A COPY, or None. NEVER RAISES."""
+    try:
+        return _finish(draft_id, FAILED, "failed_in_gitops", failed_step=str(step)[:40], failure=str(error)[:MAX_FAILURE_CHARS])
+    except Exception as exc:
+        logger.error("doc_proposal_store: mark_failed failed (%s)", type(exc).__name__)
         return None
 
 

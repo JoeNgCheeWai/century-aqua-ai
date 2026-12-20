@@ -142,17 +142,35 @@ class ScriptedCoo:
         return "Decision recorded."
 
 
+class ScriptedGitOps:
+    """
+    Part 3's GitHub sequence (doc_gitops.run_gitops), scripted: records every draft it was given and returns what a successful run returns, or raises ``error``. The real sequence is tested against a
+    fake GitHub in tests/test_doc_gitops.py; here it is replaced so that NO test can reach GitHub, whatever GITHUB_PAT is set to on the machine that runs them.
+    """
+
+    def __init__(self, error=None):
+        self.error, self.drafts = error, []
+
+    def __call__(self, draft):
+        self.drafts.append(draft)
+        if self.error:
+            raise self.error
+        number = draft["pr_number"]
+        return {"branch": f"docs/auto-sync-pr-{number}", "doc_pr_url": f"https://github.com/example/repo/pull/{number + 1000}", "doc_pr_number": number + 1000,
+                "commit_hash": "d" * 40, "files": list(draft["target_files"])}
+
+
 class Env(unittest.TestCase):
-    """The flag ON, the secret set, a fake database, GitHub, CTO and COO. Each test starts with an empty store, an empty run registry and no real network, database or model."""
+    """The flag ON, the secret set, a fake database, GitHub, CTO, COO and GitOps. Each test starts with an empty store, an empty run registry and no real network, database or model."""
 
     def setUp(self):
         from app.agents import memory_tools
 
-        self.audit_db, self.github, self.cto, self.coo = FakeAuditDb(), FakeGitHub(), ScriptedCto(), ScriptedCoo()
+        self.audit_db, self.github, self.cto, self.coo, self.gitops = FakeAuditDb(), FakeGitHub(), ScriptedCto(), ScriptedCoo(), ScriptedGitOps()
         env = {da.FLAG_ENV: "true", da.SECRET_ENV: SECRET, "INTERNAL_ADMIN_KEY": ADMIN_KEY, "GITHUB_OWNER": "", "GITHUB_REPO": ""}
         for patcher in (mock.patch.dict(os.environ, env), mock.patch.object(db, "is_configured", self.audit_db.configured), mock.patch.object(db, "run", self.audit_db.run),
                         mock.patch.object(da, "fetch_changed_files", self.github.changed), mock.patch.object(da, "fetch_diff", self.github.diff_of),
-                        mock.patch.object(da, "ask_cto", self.cto), mock.patch.object(da, "ask_coo", self.coo),
+                        mock.patch.object(da, "ask_cto", self.cto), mock.patch.object(da, "ask_coo", self.coo), mock.patch.object(da.doc_gitops, "run_gitops", self.gitops),
                         mock.patch.object(memory_tools, "switched_off", mock.AsyncMock(return_value=None)),  # the COO's kill state: not switched off (the tool reads it)
                         mock.patch("builtins.print")):
             patcher.start()
@@ -471,9 +489,9 @@ class DraftConstraintTests(unittest.TestCase):
 class PipelineTests(Env):
     def test_a_successful_run_writes_the_audit_rows_in_order_and_keeps_one_draft(self):
         result = self.run_pr(number=101, title="feat: add X", sha="c" * 40)
-        self.assertEqual(result["outcome"], "approved")  # Part 2: the run now ends with the COO's decision
-        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update"])  # the three rows a run writes; the webhook's own failure row is tested above
-        first, second, _coo_row = self.audit_db.rows
+        self.assertEqual(result["outcome"], "committed")  # Part 3: an approved draft goes on to the documentation PR
+        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update", "doc_update_committed"])  # the four rows a run writes; the webhook's own failure row is tested above
+        first, second, _coo_row, _committed_row = self.audit_db.rows
         self.assertTrue(first["id"] < second["id"] and result["triggered_audit_id"] == first["id"] and result["draft_audit_id"] == second["id"])
         self.assertEqual((first["actorId"], first["targetType"], first["targetId"]), ("doc_automator", "DocUpdate", "pr-101"))
         self.assertEqual(first["details"], {"pr_number": 101, "pr_title": "feat: add X", "commit_hash": "c" * 40, "files_changed": CODE_FILES})
@@ -481,7 +499,7 @@ class PipelineTests(Env):
         self.assertEqual((second["actorId"], second["targetId"]), ("ai_cto", "pr-101"))
         self.assertEqual(second["details"], {"pr_number": 101, "draft_id": draft["draft_id"], "target_files": ["SYSTEM_MANUAL.md", "docs/BACKLOG.md"],
                                               "summary": GOOD_DRAFT["summary"], "reasoning": GOOD_DRAFT["reasoning"]})
-        self.assertEqual((draft["status"], draft["pr_number"], len(draft["changes"])), ("approved", 101, 2))  # Part 1 stored it pending_coo_review; the COO then approved it
+        self.assertEqual((draft["status"], draft["pr_number"], len(draft["changes"])), ("committed", 101, 2))  # Part 1 stored it pending_coo_review; the COO approved it; Part 3 opened the documentation PR
         self.assertEqual(self.github.calls, [("files", 101), ("diff", 101)])
         self.assertEqual(len(self.cto.prompts), 1)
 
@@ -538,7 +556,7 @@ class PipelineTests(Env):
             self.assertEqual(self.run_pr()["outcome"], "only_documentation")
         self.assertEqual((self.audit_db.rows, self.cto.prompts), ([], []))
         self.github.files = ["SYSTEM_MANUAL.md", "backend/app/x.py"]  # a mixed PR still gets a draft
-        self.assertEqual(self.run_pr()["outcome"], "approved")
+        self.assertEqual(self.run_pr()["outcome"], "committed")
 
     def test_the_cto_saying_no_change_is_needed_stores_nothing_and_writes_no_draft_row(self):
         self.cto.answer = '{"changes": [], "summary": "no documentation change needed", "reasoning": "tests only"}'
@@ -582,7 +600,7 @@ class PipelineTests(Env):
 
         response = asyncio.run(scenario())
         self.assertEqual((response.status_code, response.json()["pr_number"]), (202, 55))
-        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update"])
+        self.assertEqual(self.audit_db.actions(), ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update", "doc_update_committed"])
         self.assertEqual(len(store.list_drafts()), 1)
 
 
@@ -666,10 +684,10 @@ class AuditVisibilityTests(Env):
         self.run_pr(number=101, title="feat: add X")
         self.post(event_payload(), headers={"X-Hub-Signature-256": "sha256=" + "4" * 64})  # one auth failure too
         items = self.rows_through_the_endpoint(self.stored_as_the_database_returns_them())
-        self.assertEqual([i["action"] for i in items], ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update", "doc_automator_webhook_auth_failed"])
+        self.assertEqual([i["action"] for i in items], ["doc_automator_triggered", "cto_draft_doc_update", "coo_approve_doc_update", "doc_update_committed", "doc_automator_webhook_auth_failed"])
         for item in items:
             self.assertFalse(item["details_redacted"], item["action"])
-        triggered, drafted, _coo, failed = items
+        triggered, drafted, _coo, _committed, failed = items
         self.assertEqual(triggered["details"], {"pr_number": 101, "pr_title": "feat: add X", "commit_hash": "a" * 40, "files_changed": CODE_FILES})
         self.assertEqual(set(drafted["details"]), {"pr_number", "draft_id", "target_files", "summary", "reasoning"})
         self.assertEqual(set(failed["details"]), {"ip_address", "signature_header"})
@@ -701,7 +719,12 @@ class ScopeTests(unittest.TestCase):
         self.assertNotIn("coo_agent", top_level)
         source = Path(da.__file__).read_text(encoding="utf-8")
         for write_call in ("github_create_branch", "github_write_file", "github_open_pr", '"PUT"', '"POST"', '"PATCH"', '"DELETE"'):
-            self.assertNotIn(write_call, source, write_call)  # the only GitHub method used is a GET
+            self.assertNotIn(write_call, source, write_call)  # doc_automator itself makes no GitHub write: its only method is a GET. Part 3's writes live in doc_gitops, through agents/tools.py only
+        gitops = Path(da.doc_gitops.__file__).read_text(encoding="utf-8")
+        for raw_write in ('"PUT"', '"POST"', '"PATCH"', '"DELETE"', "requests.put", "requests.post", "requests.patch", "requests.delete", "subprocess"):
+            self.assertNotIn(raw_write, gitops, raw_write)  # doc_gitops reads with a GET and writes ONLY through tools.github_create_branch, github_write_file and github_open_pr
+        for verb in ("merge", "force", "delete"):
+            self.assertNotRegex(gitops, rf"(?i)\b{verb}\w*\(")  # no function call whose name merges, forces or deletes (the words in prose carry no parenthesis)
 
     def test_no_secret_value_is_in_the_code_or_the_config_files(self):
         root = BACKEND_DIR.parent

@@ -1,7 +1,7 @@
 """
-THE AUDITED DOCUMENTATION AUTOMATOR, PARTS 1 AND 2 (backlog B-073): a merged pull request makes the AI_CTO DRAFT an update to the two living documents (Part 1), and the AI_COO decides the draft
-with its own tool, review_documentation_draft (Part 2, agents/doc_review_tools.py). The run STOPS at the COO's decision. Part 3 (the branch, the commit and the documentation PR) is NOT built:
-nothing here changes a file, a branch or a pull request, so an approved draft only waits, recorded.
+THE AUDITED DOCUMENTATION AUTOMATOR, PARTS 1 TO 3 (backlog B-073): a merged pull request makes the AI_CTO DRAFT an update to the two living documents (Part 1), the AI_COO decides the draft with its
+own tool, review_documentation_draft (Part 2, agents/doc_review_tools.py), and an APPROVED draft becomes a branch docs/auto-sync-pr-<n>, a commit per document and a pull request (Part 3,
+orchestration/doc_gitops.py, through agents/tools.py and the token GITHUB_PAT). A person reviews and merges that pull request: nothing here merges, deletes or force-pushes.
 
     POST /api/webhooks/github (api/webhooks.py)  ->  202 at once  ->  a background asyncio task (``start_pipeline``) runs ``run_pipeline``:
       1. read the PR's file list (read-only), then write  doc_automator_triggered      (AdminAuditLog: PR number, title, merge commit, files changed)
@@ -11,7 +11,10 @@ nothing here changes a file, a branch or a pull request, so an approved draft on
       5. keep it in the in-memory doc_proposal_store and write  cto_draft_doc_update  (PR number, draft_id, target files, summary, reasoning)
       6. PART 2: ask the COO (``ask_coo``: its normal path with its tools, NO user tier so review_internal_document is not offered, no library, no memory) to decide the draft by CALLING
          review_documentation_draft. The tool writes  coo_approve_doc_update  or  coo_reject_doc_update  (PR number, draft_id, the COO's reasoning). The decision is read from the STORE, never from
-         the COO's reply text: a COO that does not call the tool leaves the draft pending (``coo_no_decision``). A rejection ends the run cleanly; an approval also ends it (Part 3 is not built)
+         the COO's reply text: a COO that does not call the tool leaves the draft pending (``coo_no_decision``). A rejection ends the run cleanly
+      7. PART 3, ONLY for a draft whose store status is exactly ``approved`` (``commit_draft``): read both documents from the default branch, apply the additions after checking every anchor against the
+         real file, create docs/auto-sync-pr-<n>, commit the changed documents ("docs: auto-sync documentation for PR #<n>") and open a pull request that links the original PR and quotes the COO's
+         reasoning. Then write  doc_update_committed  (original PR number, the documentation PR's address, the last commit) and mark the draft ``committed``. Any failure: logged, the draft is marked ``failed``, the run ends
 
 THE RULES, ALL IN CODE
   * OFF BY DEFAULT. ENABLE_DOC_AUTOMATOR (exactly on, true, 1 or yes, read on every call). Off: the endpoint answers 200 and does nothing at all: no task, no audit row, not even a signature check.
@@ -21,13 +24,13 @@ THE RULES, ALL IN CODE
   * THE CTO CAN ONLY DRAFT TEXT FOR TWO FILES. It is given no tool. Its answer is a JSON list of ADDITIONS (``append_to_section`` or ``insert_after_heading``) to SYSTEM_MANUAL.md (repository root) and
     docs/BACKLOG.md, and anything else is refused here. Nothing is applied in Part 1, so a draft that passes is still only text in memory.
   * UNTRUSTED INPUT. The PR title, description and diff are DATA (fenced, secrets masked, the fence words defused) and the prompt says so. The only thing they can influence is a draft that a later step must review.
-  * NO LOOP. A PR from a ``docs/auto-sync-pr-`` branch (the one Part 3 will open) and a PR that changed only the two documents never start a draft.
+  * NO LOOP. A PR from a ``docs/auto-sync-pr-`` branch (the one Part 3 opens) and a PR that changed only the two documents never start a draft.
   * ONE REPOSITORY. The event must come from the repository tools.allowed_repo() names (GITHUB_OWNER / GITHUB_REPO), and the PR must have been merged into that repository's default branch.
   * SECRETS: GITHUB_WEBHOOK_SECRET and GITHUB_PAT are read from the environment at call time and never logged, stored or returned. Of the received signature only its scheme and 8 characters are stored.
 
 LIMITS. The CTO's output cap (cto_agent.CTO_MAX_TOKENS, at most 4000) bounds the draft: a draft cut off by it is not valid JSON and is refused whole, never completed. In-memory state (the drafts, the
-run counters) is lost on a restart and not shared between workers (Render runs one). The draft's section anchors are NOT checked against the real files in
-Part 1 (Part 3 must check them before it writes, and refuse a missing anchor). An aborted or empty draft leaves the ``doc_automator_triggered`` row and a log line, not a row of its own. GitHub does
+run counters) is lost on a restart and not shared between workers (Render runs one). The draft's section anchors are checked against the real files only in Part 3 (doc_gitops.apply_changes), at the
+moment it writes, and a missing or ambiguous anchor refuses the whole draft. An aborted or empty draft leaves the ``doc_automator_triggered`` row and a log line, not a row of its own. GitHub does
 not retry a failed delivery by itself. Behind Render's proxy request.client.host may be the proxy's address (backlog B-060), so the IP in the auth-failure row can be that.
 """
 
@@ -51,6 +54,7 @@ import requests
 from app.agents import execution_plan as plan_rules
 from app.agents import tools
 from app.governance import db
+from app.orchestration import doc_gitops
 from app.orchestration import doc_proposal_store as store
 
 logger = logging.getLogger(__name__)
@@ -67,6 +71,7 @@ CTO_TIMEOUT_SECONDS, GITHUB_TIMEOUT_SECONDS, AUDIT_TIMEOUT_SECONDS = 180.0, 20.0
 MAX_AUTH_FAILURE_ROWS_PER_MINUTE = 20
 ACTOR, CTO_ACTOR, TARGET_PR, TARGET_HOOK = "doc_automator", "ai_cto", "DocUpdate", "Webhook"
 ACTION_TRIGGERED, ACTION_DRAFT, ACTION_AUTH_FAILED = "doc_automator_triggered", "cto_draft_doc_update", "doc_automator_webhook_auth_failed"
+ACTION_COMMITTED = "doc_update_committed"  # Part 3: the documentation PR was opened (actor doc_automator: original_pr_number, doc_pr_url, commit_hash)
 TRUTHY = ("on", "true", "1", "yes")
 FENCE_OPEN, FENCE_CLOSE = "<<<PR_DATA", "PR_DATA>>>"
 
@@ -440,13 +445,49 @@ async def review_draft(pr: PullRequest, diff: str, draft: dict[str, Any]) -> dic
     return {"outcome": "coo_no_decision", "draft_id": draft_id}
 
 
+# ----------------------------------------------------------------------------------------------------------------------- the GitOps step (Part 3)
+async def commit_draft(pr: PullRequest, draft_id: str) -> dict[str, Any]:
+    """
+    PART 3. Turn ONE draft the COO APPROVED into a branch, a commit per document and a documentation pull request (orchestration/doc_gitops.py, through the helpers in agents/tools.py and the token
+    GITHUB_PAT), then write ``doc_update_committed`` and mark the draft ``committed``. Returns {"outcome": committed | committed_unaudited | gitops_failed | not_approved, ...}. NEVER RAISES.
+      * ONLY an ``approved`` draft is touched: any other status (pending, rejected, already committed or failed) is refused here and nothing is read or written.
+      * ANY GitOps failure is logged (the step and a short, safe message), the draft is marked ``failed`` and the run ends. Nothing is retried and nothing is rolled back: a branch that was created
+        before the failure is left for a person (it is named in the log).
+      * The pull request is the side effect GitHub keeps, so the audit row comes AFTER it. If that row cannot be written the draft is still marked committed (the PR exists) and the outcome says
+        ``committed_unaudited``, with an error in the log: a person must record it.
+    """
+    draft = store.get_draft(draft_id)
+    if draft is None or draft["status"] != store.APPROVED:
+        logger.error("doc_automator: PR #%s: draft %s is not approved, so nothing is committed", pr.number, draft_id)
+        return {"outcome": "not_approved", "draft_id": draft_id}
+    try:
+        done = await asyncio.to_thread(doc_gitops.run_gitops, draft)
+    except doc_gitops.GitOpsError as exc:
+        logger.error("doc_automator: PR #%s: GitOps failed at step '%s' (%s); the draft is marked failed and the run stops", pr.number, exc.step, str(exc)[:300])
+        store.mark_failed(draft_id, step=exc.step, error=str(exc))
+        return {"outcome": "gitops_failed", "draft_id": draft_id, "failed_step": exc.step}
+    except Exception as exc:  # only the TYPE is logged: a library error could carry a header
+        logger.error("doc_automator: PR #%s: GitOps failed unexpectedly (%s); the draft is marked failed and the run stops", pr.number, type(exc).__name__)
+        store.mark_failed(draft_id, step="unexpected", error=type(exc).__name__)
+        return {"outcome": "gitops_failed", "draft_id": draft_id, "failed_step": "unexpected"}
+    store.mark_committed(draft_id, doc_pr_url=done["doc_pr_url"], commit_hash=done["commit_hash"], branch=done["branch"])
+    row = await audit(ACTION_COMMITTED, ACTOR, TARGET_PR, f"pr-{pr.number}", {"original_pr_number": pr.number, "doc_pr_url": done["doc_pr_url"], "commit_hash": done["commit_hash"]})
+    result = {"outcome": "committed" if row is not None else "committed_unaudited", "draft_id": draft_id, "doc_pr_url": done["doc_pr_url"], "commit_hash": done["commit_hash"],
+              "branch": done["branch"], "committed_audit_id": row}
+    if row is None:
+        logger.error("doc_automator: PR #%s: the documentation PR %s WAS opened but the %s row could not be written: a person must record it", pr.number, done["doc_pr_url"], ACTION_COMMITTED)
+    else:
+        logger.info("doc_automator: PR #%s: the documentation PR %s was opened on %s (a person reviews and merges it)", pr.number, done["doc_pr_url"], done["branch"])
+    return result
+
+
 # ----------------------------------------------------------------------------------------------------------------------- the pipeline (one merged PR)
 async def run_pipeline(pr: PullRequest) -> dict[str, Any]:
     """
     Draft the documentation update for ONE merged pull request. Returns a small result dict (``outcome`` plus ids) for the tests and the log; the audit rows are the record. NEVER RAISES: every
     failure ends the run with a log line (the error TYPE only: no diff, draft or token text), and a run that stops early has written exactly the rows it got to.
-    outcomes: approved | rejected | coo_no_decision | coo_unavailable (the COO's review of a stored draft, Part 2) | no_database | github_read_failed | only_documentation | audit_unavailable |
-    cto_unavailable | draft_refused | no_change_needed | draft_not_stored | already_running | failed
+    outcomes: committed | committed_unaudited | gitops_failed | not_approved (an approved draft's GitOps step, Part 3) | rejected | coo_no_decision | coo_unavailable (the COO's review, Part 2) |
+    no_database | github_read_failed | only_documentation | audit_unavailable | cto_unavailable | draft_refused | no_change_needed | draft_not_stored | already_running | failed
     """
     if pr.number in _in_flight:
         logger.warning("doc_automator: PR #%s is already being drafted in this process; this delivery is ignored", pr.number)
@@ -503,8 +544,9 @@ async def run_pipeline(pr: PullRequest) -> dict[str, Any]:
         base = {**reviewed, "draft_id": stored["draft_id"], "triggered_audit_id": triggered, "draft_audit_id": written}
         if reviewed["outcome"] == "rejected":
             logger.info("doc_automator: PR #%s: the COO REJECTED the draft (%s); the run stops here, nothing is committed or opened", pr.number, reviewed.get("reasoning", "")[:200])
-        elif reviewed["outcome"] == "approved":
-            logger.info("doc_automator: PR #%s: the COO APPROVED the draft; the commit and the documentation PR are Part 3 and are not built, so nothing is written", pr.number)
+        elif reviewed["outcome"] == "approved":  # PART 3: ONLY an approved draft goes on to the branch, the commit and the documentation PR
+            logger.info("doc_automator: PR #%s: the COO APPROVED the draft; opening the documentation pull request", pr.number)
+            return {**base, **await commit_draft(pr, stored["draft_id"]), "coo_outcome": "approved"}
         return base
     except Exception as exc:  # the belt over the braces: a background task must never die with an unhandled error
         logger.error("doc_automator: PR #%s: the pipeline failed unexpectedly (%s)", pr.number, type(exc).__name__)

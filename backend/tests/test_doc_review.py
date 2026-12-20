@@ -244,13 +244,19 @@ class BackgroundRunTests(Env):
         self.assertEqual(self.github.calls, [("files", 101), ("diff", 101)])  # no other GitHub call: nothing after the rejection reads or writes anything
         self.assertEqual(da._in_flight, set())  # and the run is over: the in-flight registry is clean
 
-    def test_an_approval_ends_the_run_too_because_part_3_is_not_built(self):
+    def test_an_approval_goes_on_to_the_gitops_step_and_a_rejection_never_does(self):
         with self.assertLogs("app.orchestration.doc_automator", level="INFO") as logs:
             result = self.run_pr()
-        self.assertEqual(result["outcome"], "approved")
-        self.assertEqual(self.audit_db.actions(), [*self.ROWS, "coo_approve_doc_update"])
-        self.assertTrue(any("Part 3" in line for line in logs.output))
-        self.assertEqual(self.github.calls, [("files", 101), ("diff", 101)])  # nothing is committed, branched or opened
+        self.assertEqual((result["outcome"], result["coo_outcome"]), ("committed", "approved"))  # Part 3: an approved draft is committed
+        self.assertEqual(self.audit_db.actions(), [*self.ROWS, "coo_approve_doc_update", "doc_update_committed"])
+        self.assertEqual(len(self.gitops.drafts), 1)
+        self.assertTrue(any("opening the documentation pull request" in line for line in logs.output))
+        store.reset_store()
+        self.audit_db.rows.clear()
+        self.gitops.drafts.clear()
+        self.coo.action = "reject"
+        self.assertEqual(self.run_pr()["outcome"], "rejected")
+        self.assertEqual(self.gitops.drafts, [])  # a rejected draft never reaches GitHub
 
     def test_a_coo_that_does_not_call_the_tool_leaves_the_draft_pending_and_decides_nothing(self):
         self.coo.call = False
