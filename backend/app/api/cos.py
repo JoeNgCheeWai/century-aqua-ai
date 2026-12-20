@@ -19,7 +19,7 @@ AgentAuditLog as agent 'cos'. Phase 1 has no document search, no memory and no t
 (with no answer function, so it can never be run as a specialist), so the admin kill endpoint can switch it off.
 
 THE CHIEF OF STAFF'S ORCHESTRATION (app/api/cos_gateway.py; ships OFF). Only when BOTH ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_COS are on (read on every request) does this endpoint ask the
-Chief of Staff for a PLAN ONLY first (``cos_gateway.prepare``), waiting at most PLAN_TIMEOUT_DECOMPOSING_SECONDS (30) for an ENTERPRISE or CONSULTATION caller, the only tiers that are decomposed, and
+Chief of Staff for a PLAN ONLY first (``cos_gateway.prepare``), waiting at most PLAN_TIMEOUT_DECOMPOSING_SECONDS (90) for an ENTERPRISE or CONSULTATION caller, the only tiers that are decomposed, and
 PLAN_TIMEOUT_DEFAULT_SECONDS (10) for any other. The caller's tier is the optional body field ``user_tier``; left out it is "pro", so a request that does not state a tier is answered solo.
   * The plan is a decomposition (two or more sub-tasks) AND the tier is enterprise or consultation: the request is ESCALATED to a full run, ``orchestrate_request(..., execute=True)``, the call
     POST /api/boardroom makes: the specialists in parallel on a Shared Context, then the synthesis. The synthesis is the answer. It is recorded as ONE AgentAuditLog row for agent 'cos'
@@ -60,7 +60,7 @@ MAX_TIER_CHARS = 32  # the same bound as the other executives' user_tier
 
 ESCALATION_TIERS = frozenset({"enterprise", "consultation"})  # the tiers that are decomposed (chief_of_staff.DECOMPOSE_TIERS) and synthesized (synthesizer.SYNTHESIS_TIERS)
 MIN_SUB_TASKS = 2  # a plan with fewer is one job: nothing to orchestrate
-PLAN_TIMEOUT_DECOMPOSING_SECONDS = 30.0  # the decomposer is a Sonnet call, often slower than the gateway's 10 s default (COS_TIMEOUT_SECONDS, which is not set in render.yaml)
+PLAN_TIMEOUT_DECOMPOSING_SECONDS = 90.0  # the decomposer is a Sonnet call, often slower than the gateway's 10 s default (COS_TIMEOUT_SECONDS, which is not set in render.yaml)
 PLAN_TIMEOUT_DEFAULT_SECONDS = 10.0
 PLAN_GRACE_SECONDS = cos_gateway.AUDIT_TIMEOUT_SECONDS + 2.0  # the outer bound on prepare(): its own wait plus the degradation audit row it may write
 RUN_TIMEOUT_SECONDS = 150.0  # a full run, under the console proxy's 170 s, so the caller gets this endpoint's 502 and not a dropped connection
