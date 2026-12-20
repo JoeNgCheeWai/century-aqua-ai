@@ -298,6 +298,8 @@ DETAIL_KEYS: dict[str, tuple[str, ...]] = {
     # cto_draft_doc_update, that tests/test_mission_control_admin_api.py allows on purpose): refused by the writer if it holds a real key, cut to MAX_DETAIL_TEXT here. No diff and no draft body.
     "coo_approve_doc_update": ("pr_number", "draft_id", "reasoning"),
     "coo_reject_doc_update": ("pr_number", "draft_id", "reasoning"),
+    # Part 3 (B-073): the documentation pull request was opened (orchestration/doc_automator.py::commit_draft). Identifiers and a link only: no free text, so no new guard exemption.
+    "doc_update_committed": ("original_pr_number", "doc_pr_url", "commit_hash"),
 }
 MAX_DETAIL_TEXT = 200
 OPEN_NOTIFICATIONS = "(\"status\" IN ('unread', 'read'))"

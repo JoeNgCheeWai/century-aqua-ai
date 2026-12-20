@@ -140,14 +140,14 @@ def redact_secrets(text: str) -> str:
     return _SECRET.sub(REDACTED, text) if isinstance(text, str) else ""
 
 
-def check_content(path: str, content: Any) -> str:
-    """The file text, or PlanError (not text, too big, binary, or it looks like a secret)."""
+def check_content(path: str, content: Any, max_bytes: int = MAX_FILE_BYTES) -> str:
+    """The file text, or PlanError (not text, too big, binary, or it looks like a secret). ``max_bytes`` is MAX_FILE_BYTES unless tools.github_write_file passes a larger one for its documentation branch."""
     if not isinstance(content, str):
         raise PlanError(f"{path}: content must be the file's text")
     if "\x00" in content:
         raise PlanError(f"{path}: binary content is not allowed")
-    if len(content.encode("utf-8")) > MAX_FILE_BYTES:
-        raise PlanError(f"{path}: larger than {MAX_FILE_BYTES // 1000} KB")
+    if len(content.encode("utf-8")) > max_bytes:
+        raise PlanError(f"{path}: larger than {max_bytes // 1000} KB")
     if _SECRET.search(content):
         raise PlanError(f"{path}: the content looks like it contains a secret or a key")
     return content

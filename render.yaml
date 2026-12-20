@@ -117,7 +117,8 @@ services:
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
         sync: false          # secret; Contents and Pull requests read/write on the one repository
-      # The Audited Documentation Automator (B-073 Part 1): a merged pull request makes the CTO DRAFT a documentation update (nothing is committed in Part 1). OFF by default; while it is "false" the
+      # The Audited Documentation Automator (B-073, Parts 1 to 3): a merged pull request makes the CTO DRAFT a documentation update, the COO approves or rejects it, and an APPROVED draft becomes a branch
+      # docs/auto-sync-pr-<n> and a pull request (a person merges it) through GITHUB_PAT above, which then needs Contents and Pull requests read/write. OFF by default; while it is "false" the
       # endpoint POST /api/webhooks/github answers 200 and does nothing. GITHUB_WEBHOOK_SECRET is the secret you type into the GitHub webhook settings (it signs every delivery); with the flag on and no secret it answers 503.
       - key: ENABLE_DOC_AUTOMATOR
         value: "false"

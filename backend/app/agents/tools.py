@@ -14,7 +14,9 @@ shell and no way to write to the default branch. A pull request is a proposal: a
 THE SAFETY RULES LIVE HERE, in code, whatever an agent or a caller passes in:
   * THE REPOSITORY IS FIXED BY THE SERVER. Every tool refuses any owner/repo other than ``ALLOWED_REPO`` (GITHUB_OWNER and
     GITHUB_REPO, defaulting to this project), so a prompt-injected plan cannot point the token at someone else's repository.
-  * Branches must start with ``agent/`` and may not be the default branch (checked again here, not only in the plan).
+  * Branches must start with ``agent/`` and may not be the default branch (checked again here, not only in the plan). ONE narrow, opt-in exception (B-073 Part 3, ``doc_sync=True``): the
+    documentation automator's branch ``docs/auto-sync-pr-<number>`` (digits only, exact match), which may then carry ONLY the two documentation files (DOC_SYNC_FILES) and, for those two files
+    alone, a larger size limit (DOC_SYNC_MAX_FILE_BYTES). Without ``doc_sync=True`` nothing changes: such a branch is refused like any other that is not under ``agent/``.
   * Paths go through the same protected-file rules as the plan validator (execution_plan.check_path), and content through
     its secret and size checks.
   * The token is read from GITHUB_PAT at call time and never logged, returned or put in an error message.
@@ -118,7 +120,22 @@ def _repo_problem(owner: Any, repo: Any) -> str | None:
     return None
 
 
-def _branch_problem(branch: Any, default_branch: str = "main") -> str | None:
+DOC_SYNC_PREFIX = "docs/auto-sync-pr-"  # the documentation automator's branch (doc_automator.OWN_BRANCH_PREFIX): this prefix plus the original PR number
+DOC_SYNC_FILES = ("SYSTEM_MANUAL.md", "docs/BACKLOG.md")  # the ONLY files a doc_sync write may name (an exact match, after check_path's protected-file rules)
+DOC_SYNC_MAX_FILE_BYTES = 400_000  # the largest a doc_sync file may be (SYSTEM_MANUAL.md is about 190 KB). Every other write keeps plan_rules.MAX_FILE_BYTES
+_DOC_SYNC_NUMBER = re.compile(r"[0-9]{1,9}")  # ASCII digits only, at most nine, matched with fullmatch (so no trailing newline, no suffix, no Unicode digit)
+
+
+def is_doc_sync_branch(branch: Any) -> bool:
+    """True only for exactly ``docs/auto-sync-pr-<1 to 9 ASCII digits>``. ``docs/auto-sync-pr-12-x``, ``docs/auto-sync-pr-`` and ``main`` are all False. Pure."""
+    return isinstance(branch, str) and branch.startswith(DOC_SYNC_PREFIX) and _DOC_SYNC_NUMBER.fullmatch(branch[len(DOC_SYNC_PREFIX):]) is not None
+
+
+def _branch_problem(branch: Any, default_branch: str = "main", doc_sync: bool = False) -> str | None:
+    if doc_sync:  # the one opt-in exception: ONLY the documentation branch is allowed, and an agent/ branch is not (the two rule sets never mix)
+        if not is_doc_sync_branch(branch) or branch.lower() == default_branch.lower():
+            return "that branch name is not allowed"
+        return None
     if not isinstance(branch, str) or not branch.startswith(plan_rules.BRANCH_PREFIX):
         return f"the branch must start with {plan_rules.BRANCH_PREFIX}"
     try:
@@ -343,10 +360,10 @@ def _default_branch(tool: str, owner: str, repo: str) -> tuple[str | None, ToolR
 
 
 # ------------------------------------------------------------------------------------------------ tool 2: branch
-def github_create_branch(repo_owner: str, repo_name: str, branch_name: str) -> ToolResult:
-    """Create ``branch_name`` (must start with agent/) from the tip of the default branch."""
+def github_create_branch(repo_owner: str, repo_name: str, branch_name: str, *, doc_sync: bool = False) -> ToolResult:
+    """Create ``branch_name`` (must start with agent/, or with ``doc_sync=True`` be exactly docs/auto-sync-pr-<n>) from the tip of the default branch."""
     tool = "github_create_branch"
-    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch_name)
+    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch_name, doc_sync=doc_sync)
     if problem:
         return _fail(tool, problem)
     default, failure = _default_branch(tool, repo_owner, repo_name)
@@ -372,19 +389,29 @@ def github_create_branch(repo_owner: str, repo_name: str, branch_name: str) -> T
 
 
 # ------------------------------------------------------------------------------------------------ tool 3: write a file
-def github_write_file(repo_owner: str, repo_name: str, branch: str, file_path: str, content: str, commit_message: str) -> ToolResult:
+def github_write_file(repo_owner: str, repo_name: str, branch: str, file_path: str, content: str, commit_message: str, *, doc_sync: bool = False, max_bytes: int | None = None) -> ToolResult:
     """
     Create or overwrite ONE file on ``branch`` with ``content`` (the COMPLETE new text) as one commit. It overwrites: it
     does not merge with what is there. Protected files, secrets, oversized content and any branch not under agent/ are
     refused here, whatever the caller says.
+
+    ``doc_sync=True`` (the documentation automator only) swaps the branch rule for docs/auto-sync-pr-<n> and allows ONLY SYSTEM_MANUAL.md and docs/BACKLOG.md, after the protected-file rules.
+    ``max_bytes`` raises the size limit above plan_rules.MAX_FILE_BYTES ONLY for such a write (never above DOC_SYNC_MAX_FILE_BYTES); anywhere else a larger value is refused, not honoured.
     """
     tool = "github_write_file"
-    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch)
+    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch, doc_sync=doc_sync)
     if problem:
         return _fail(tool, problem)
+    limit = plan_rules.MAX_FILE_BYTES if max_bytes is None else max_bytes
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or (limit > plan_rules.MAX_FILE_BYTES and not doc_sync) or limit > DOC_SYNC_MAX_FILE_BYTES:
+        return _fail(tool, "that size limit is not allowed here")
     try:
         path = plan_rules.check_path(file_path)
-        text = plan_rules.check_content(path, content)
+        if doc_sync and path not in DOC_SYNC_FILES:
+            raise plan_rules.PlanError(f"{path}: only {' and '.join(DOC_SYNC_FILES)} may be written on a documentation branch")
+        if limit > plan_rules.MAX_FILE_BYTES and path not in DOC_SYNC_FILES:
+            raise plan_rules.PlanError(f"{path}: a larger size limit is only for the two documentation files")
+        text = plan_rules.check_content(path, content, limit)
     except plan_rules.PlanError as exc:
         return _fail(tool, str(exc))
     message = " ".join(str(commit_message or "").split())[: plan_rules.MAX_COMMIT_CHARS] or f"Update {path}"
@@ -415,10 +442,10 @@ def github_write_file(repo_owner: str, repo_name: str, branch: str, file_path: s
 
 
 # ------------------------------------------------------------------------------------------------ tool 4: open a PR
-def github_open_pr(repo_owner: str, repo_name: str, branch: str, title: str, body: str) -> ToolResult:
-    """Open a pull request from ``branch`` into the default branch. It is never merged by this code."""
+def github_open_pr(repo_owner: str, repo_name: str, branch: str, title: str, body: str, *, doc_sync: bool = False) -> ToolResult:
+    """Open a pull request from ``branch`` into the default branch (``doc_sync=True``: from a docs/auto-sync-pr-<n> branch). It is never merged by this code."""
     tool = "github_open_pr"
-    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch)
+    problem = _repo_problem(repo_owner, repo_name) or _branch_problem(branch, doc_sync=doc_sync)
     if problem:
         return _fail(tool, problem)
     clean_title = " ".join(str(title or "").split())[: plan_rules.MAX_TITLE_CHARS]
