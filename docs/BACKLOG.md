@@ -267,6 +267,7 @@ B-015 --> B-016 --> B-068
 B-030 --> B-036
 Phase 1 gate (B-010..B-013) --> Phase 2
 B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
+   - [ ] B-074: Test item for doc automator validation (Joe)
 ```
 
 ## 📜 Changelog
