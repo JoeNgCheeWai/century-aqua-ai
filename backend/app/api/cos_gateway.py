@@ -188,7 +188,6 @@ async def prepare(agent_id: str, message: str, user_tier: Any, history: list[dic
     prepared = Prepared(message=message, tier=tier)
     try:
         if not enabled(agent_id):
-            print(f"[DIAG] cos flags: agent={agent_id!r}, CHIEF_OF_STAFF={os.environ.get('ENABLE_CHIEF_OF_STAFF')!r}, CHIEF_OF_STAFF_COS={os.environ.get('ENABLE_CHIEF_OF_STAFF_COS')!r}, enabled={enabled(agent_id)}", flush=True)
             return prepared
         plan = await _ask_chief_of_staff(agent_id, message, tier, history, user_id, timeout)
         if plan is None:
