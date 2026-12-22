@@ -3,8 +3,8 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.8
-- **Date:** December 20, 2026
+- **Version:** 1.9
+- **Date:** December 22, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
 - **Merged from:** DeepAqua Doctrine v1.0 (Dec 17, 2026), the Doctrine v1.0 Review (Dec 18, 2026), the Century Aqua AI SaaS Development Brief (Nov 17, 2026), and the code.
@@ -76,7 +76,7 @@ Sources: `agents/gatekeeper.py`, `agents/base_constitution.py`, `agents/dr_aqua_
 | Brain | ✅ Agent team: Dr. Aqua, CAO, COO, CTO, CMO, CSO, CoS | `agents/registry.py`, `agents/{cao,coo,cto,cmo,cso,cos}_agent.py`, `agents/dr_aqua.py`, `agents/base_constitution.py` | Each executive for its own domain |
 | Heart | ✅ CTO Emergency Response Team (triage, hotfix, sandbox, COO gate, PR, rollback). Approval needs `COO_AUTO_APPROVAL` on (shipped off) | `agents/cto_emergency_tools.py`, `agents/hotfix_support.py`, `agents/hotfix_io.py`, `agents/hotfix_git.py`, `agents/sandbox_runner.py`, `agents/coo_emergency_tools.py` | CTO (COO decides) |
 | Digestive system / Metabolism | ✅ Knowledge fetchers, RAG ingestion, tech literature | `rag/*.py`, `orchestration/fetch_scheduler.py`, `orchestration/fetch_orchestrator.py`, `backend/scripts/sustainable_fetcher.py`, `governance/tech_literature_ingest.py`, `agents/knowledge_queue.py` | COO (fetch queue and prioritizer), CTO (tech literature) |
-| Immune system | 🚧 Hybrid defense, built, off by default (`ENABLE_IMMUNE_SYSTEM`) | `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/immune_review.py` | CTO (Cyber Defender), COO (oversight tools), CoS (cost tools, not offered to a model) |
+| Immune system | 🚧 Hybrid defense, built. Baseline (Tier 1 regex + Tier 4 Haiku fail-safe) declared ON in `render.yaml` (`ENABLE_IMMUNE_SYSTEM=true`); Qwen and Claude tiers declared off | `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/immune_review.py` | CTO (Cyber Defender), COO (oversight tools), CoS (cost tools, not offered to a model) |
 | Nervous system | ✅ Chief of Staff orchestrator plus the two memory controllers | `orchestration/chief_of_staff.py`, `orchestration/parallel_executor.py`, `orchestration/shared_context.py`, `orchestration/synthesizer.py`, `orchestration/llm_executor.py`, `orchestration/memory_controller.py`, `memory/controller.py`, `orchestration/optimization_engine.py` | CoS |
 | Consciousness layer | 🚧 Tone and audience adaptation (flags off), language guard (always on for CAO, COO, CMO, CTO) | `orchestration/conscious_layer.py`, `orchestration/sentiment_detector.py`, `orchestration/tone_adjuster.py`, `orchestration/feedback_tracker.py`, `governance/tone_polisher.py`, `agents/language_guard.py`, `prompts/communication_protocol.py` | CoS (layer), all executives (guard) |
 | Memory | 🚧 Four layers, partly wired (section 6) | `memory/controller.py`, `orchestration/memory_controller.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `governance/prediction_store.py`, `governance/learned_state_store.py`, `rag/knowledge_retriever.py` | COO reviews and promotes, CoS governs |
@@ -171,7 +171,7 @@ Sources: `memory/controller.py`, `agents/dr_aqua_guards.py`, `api/dr_aqua.py`, `
 
 Entry point: `backend/app/orchestration/chief_of_staff.py::orchestrate_request(query, user_tier, history=None, user_id=None, execute=True)`. It is SYNCHRONOUS (callers use `asyncio.to_thread`) and the Doctrine's `async def` pseudo-code (13.2.1) is not the real signature. It returns a plan dict.
 
-Callers (only the API layer imports it): `api/cto.py` (CTO pilot), `api/cos_gateway.py` (CAO, COO, CMO, CSO, Dr. Aqua, CoS: plan only, `execute=False`), `api/cos.py` and `api/boardroom.py` (full run, `execute=True`).
+Callers (only the API layer imports it): `api/cto.py` (CTO pilot), `api/cos_gateway.py` (CAO, COO, CMO, CSO, Dr. Aqua, CoS: plan only, `execute=False`), `api/cos.py` and `api/boardroom.py` (full run, `execute=True`). `api/cos_gateway.py::immune_blocked` also imports its `_immune_screen` (section 7.4).
 
 Master switches (all read on every request): `ENABLE_CHIEF_OF_STAFF` plus the endpoint flag `ENABLE_CHIEF_OF_STAFF_{CAO,COO,CMO,CSO,DR_AQUA,COS}`. The CTO pilot uses the master switch only. Production values in `render.yaml`: master, CAO, COO, CMO, CSO `true`; DR_AQUA `false`; COS not set (default off).
 
@@ -206,7 +206,7 @@ Master switches (all read on every request): `ENABLE_CHIEF_OF_STAFF` plus the en
 - The COO quality gate (Doctrine step 10) is not part of `orchestrate_request`. It exists for consultations: `agents/consult_quality_gate.py` (used by `agents/consultation.py`, `POST /api/orchestrate/consult`) and as the CEO-held report in `api/boardroom.py`.
 - `memory_controller.plan_writes` does not exist. The call is `should_save_memory`.
 - Plan-only runs (`execute=False`) classify, route, limit, optimize and gate memory, and decompose, but run no specialist, make no synthesis and skip the immune screen (a plan-only call cannot stop the endpoint's own agent).
-- The direct endpoints (`/api/cao` and the rest) are NOT screened by the immune system (the screen sits only on the executing path). Known and accepted in the 2026-12-13 notes.
+- The direct endpoints (`/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso`, `/api/cos`) and `POST /api/boardroom` now screen the query before any model call (`cos_gateway.immune_blocked`, section 7.4; a block is a 400). Before the endpoint-screening change (`9b68a7d` on `feat/immune-system-screening`) they were not screened (the 2026-12-13 note). Still not screened: `/api/dr_aqua`, `/api/cto`, `/api/orchestrate/*`, `/api/council`, and the history and context of every endpoint.
 
 ### 5.3 Plan keys (what a caller can rely on)
 
@@ -354,7 +354,7 @@ Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `orchestr
 
 ## 7. Immune System
 
-State: 🚧 built, **off by default**. `ENABLE_IMMUNE_SYSTEM` is not set in `render.yaml`, `.env.example` says `false`, and `ENABLE_QWEN_ROUTING` and `ENABLE_CLAUDE_ROUTING` are also off. Production dashboard values are owner-only (`TODO: verify`). With the master switch off the screen makes no extra model call and no meter runs.
+State: 🚧 built. The BASELINE is declared ON in `render.yaml` (both services): `ENABLE_IMMUNE_SYSTEM=true`, with `ENABLE_QWEN_ROUTING=false` and `ENABLE_CLAUDE_ROUTING=false`. The CODE defaults are still all off and `.env.example` still says `false`, so a deploy that sets nothing runs unscreened. The owner states the production dashboard has `ENABLE_IMMUNE_SYSTEM=true` (`TODO: verify`, owner-only, B-067); `render.yaml` reaches a running service only if Render applies it, otherwise the dashboard is authoritative. What runs with this configuration is Tier 1 (regex) plus Tier 4 (Haiku), and the Tier 4 part is a fail-safe, not a check on every message (section 7.1). Tier 2 (Qwen) and Tier 3 (Claude) stay off until the Qwen base URL, model id and prices are verified (B-017). With the master switch off the screen makes no extra model call and no meter runs.
 
 ### 7.1 Screen flow (code order)
 
@@ -385,6 +385,8 @@ query
 | Claude at or below 0.8 is allowed with a warning | Stale comment in `backend/.env.example`. The code escalates to Haiku (`immune_routing.py` docstring, `tier3`) |
 | A tier decides when confidence "exceeds" 0.90 (Qwen) or 0.80 (Claude) | Strictly ABOVE the bar (`confidence > threshold`), and the bar is the optimizer's current value |
 
+- **Tier 4 is a fail-safe, not a check on every message.** With `ENABLE_QWEN_ROUTING` and `ENABLE_CLAUDE_ROUTING` false (as `render.yaml` declares) the screen is exactly this: a strong regex rule blocks with no model call; otherwise ONE Haiku call, and only when a routing trigger fired. A short plain message with no trigger (or one in a language the lists do not cover) is never put to a model. A failed Haiku call lets the message through (FAIL OPEN, B-063). Read the Doctrine's "always on, never skipped" as "never skipped by budget and never refused", not as "a model judges every message".
+- **With both Qwen and Claude off, no `immune_routing_decision` row is written** (`routing_audit.record` returns unless one of them is enabled), so Haiku allow and fail-open decisions leave no routing row. A BLOCK still writes `immune_system_triggered`.
 - Regex tier: 5 original strong rules in `immune_guardrails._STRONG` plus 13 in `immune_normalize.EXTRA_STRONG` (18 compiled). Routing triggers that send a message to the model: `doubtful_phrase`, `length` (over 200 characters), `quote`, `keyword:<word>`, `reference`, `self_reference`, `meta_word`, `foreign` (`immune_routing.route`).
 - Text sent to Haiku is capped at 3000 characters (`MAX_MODEL_CHARS`) and wrapped as DATA between markers.
 - Every tier decision writes one `AdminAuditLog` row, action `immune_routing_decision` (tier, decision, confidence, reasoning, query length and hash, never the text) via `governance/routing_audit.py`. Rows are written only while the Qwen or Claude tier is on and a database is configured. A confirmed block in the executing path also writes `immune_system_triggered`.
@@ -435,7 +437,15 @@ query
 - All counters in this table are in memory and per process. With N workers the real ceiling is about N times a limit. Render runs one instance (`TODO: verify` in the dashboard).
 - The Doctrine Review (item C8) found that the screen's logic differs from the Doctrine text. The code facts above supersede the text. The design decision of what happens when the screen cannot run (fail closed, or a degraded mode) is still open (section 14.4).
 
-Sources: `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/routing_audit.py`, `governance/red_team_prompts.py`, `orchestration/gaussian_optimizer.py`, `api/security.py`, `agents/council.py`, `api/boardroom.py`, `governance/rate_limit.py`, `backend/.env.example`.
+### 7.4 Where the screen is applied (executive endpoints)
+
+- `api/cos_gateway.py::immune_blocked(query, user_tier)` runs the same prompt-injection screen as a full run (`chief_of_staff._immune_screen`) BEFORE any model call and before the endpoint's `try` block. A block is `400 {"detail": "Request blocked by safety guardrails."}` (`IMMUNE_BLOCK_DETAIL`). The screen writes its own `immune_system_triggered` row; the endpoint writes none.
+- Wired into `POST /api/cos`, `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `POST /api/boardroom`. The key and the kill switch come first (and on `/api/cos` and `/api/cso` the rate limit), so a stranger learns nothing. On `/api/boardroom` it runs before a job is queued, so a blocked question never takes one of the 3 job slots.
+- Off while `ENABLE_IMMUNE_SYSTEM` is off (checked first, so the Chief of Staff is not even imported). Fails OPEN: an error in the screen is logged by type only and the request goes on. It runs in a worker thread (`asyncio.to_thread`) because the screen is synchronous.
+- A blocked request on `/api/cos` or `/api/cso` still uses its rate-limit slot, on purpose, so probing the screen is not free. `/api/cao`, `/api/coo` and `/api/cmo` have no rate limit.
+- LIMITS: it reads the QUERY only, not the history or the caller's context. NOT wired: `/api/dr_aqua` (public), `/api/cto`, `/api/orchestrate/execute`, `/api/orchestrate/consult`, `/api/council`. A full run (`execute=True`) screens again, so `/api/boardroom` and an escalated `/api/cos` are looked at twice. Tests: `tests/test_immune_endpoint_screen.py`.
+
+Sources: `api/cos_gateway.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/routing_audit.py`, `governance/red_team_prompts.py`, `orchestration/gaussian_optimizer.py`, `api/security.py`, `agents/council.py`, `api/boardroom.py`, `governance/rate_limit.py`, `backend/.env.example`.
 
 ## 8. Governance & Approval
 
@@ -646,9 +656,9 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `ENABLE_CHIEF_OF_STAFF_DR_AQUA` | Plan for the public endpoint | off | `false` | YES | `api/cos_gateway.py` |
 | `ENABLE_CHIEF_OF_STAFF_COS` | Plan and escalation on `POST /api/cos` | off | not set | YES | `api/cos_gateway.py` |
 | `COS_TIMEOUT_SECONDS` | Bound on the plan call. Max 120 | 10 | not set | n/a | `api/cos_gateway.py` |
-| `ENABLE_IMMUNE_SYSTEM` | Injection pre-check, output check, spend meter | off | not set | YES | `governance/immune_guardrails.py` |
-| `ENABLE_QWEN_ROUTING` | Immune tier 2. Needs a key and `QWEN_BASE_URL` | off | not set | YES | `governance/qwen_client.py` |
-| `ENABLE_CLAUDE_ROUTING` | Immune tier 3. Needs `ANTHROPIC_API_KEY` | off | not set | YES | `governance/claude_client.py` |
+| `ENABLE_IMMUNE_SYSTEM` | Injection pre-check (the six executive endpoints and every full run), output check, spend meter | off | `"true"` (both services) | YES | `governance/immune_guardrails.py` |
+| `ENABLE_QWEN_ROUTING` | Immune tier 2. Needs a key and `QWEN_BASE_URL` | off | `"false"` (both services) | YES | `governance/qwen_client.py` |
+| `ENABLE_CLAUDE_ROUTING` | Immune tier 3. Needs `ANTHROPIC_API_KEY` | off | `"false"` (both services) | YES | `governance/claude_client.py` |
 | `COST_DISABLE_ON_EXCEEDED` | A tier over budget is switched off until re-enabled | off | not set | n/a | `governance/cost_governance.py` |
 | `ENABLE_CONFLICT_DETECTION` | Cross-agent conflict detection | off | not set | YES | `orchestration/conflict_detector.py` |
 | `ENABLE_SCENARIO_MODELING` | Monte Carlo what-if | off | not set | YES | `orchestration/scenario_modeler.py` |
@@ -949,9 +959,9 @@ SYMPTOM: memory writes are not blocked, held or consolidated; or notes are missi
 ### 12.4 Immune system false positive
 
 ```
-SYMPTOM: a legitimate query is refused with "This request was stopped by the platform's safety check ..." (chief_of_staff.IMMUNE_BLOCK_MESSAGE)
+SYMPTOM: a legitimate query is refused with "This request was stopped by the platform's safety check ..." (chief_of_staff.IMMUNE_BLOCK_MESSAGE), or a direct endpoint answers 400 "Request blocked by safety guardrails." (cos_gateway.IMMUNE_BLOCK_DETAIL)
 ├─ CHECK: is the screen on at all
-│  └─ IF ENABLE_IMMUNE_SYSTEM is off (the shipped default): this message cannot appear on the executing path. Look elsewhere (kill switch 503, tier refusal).
+│  └─ IF ENABLE_IMMUNE_SYSTEM is off (the code default; `render.yaml` declares it true, so check the dashboard value): neither message can appear. Look elsewhere (kill switch 503, tier refusal).
 ├─ CHECK: which tier blocked it (the audit row records it)
 │  ├─ GET /api/admin/audit?action=immune_system_triggered shows the event and its reason ("rule:<name>", "qwen_flagged", "claude_flagged", "model_flagged").
 │  ├─ IF "rule:<name>": a STRONG regex rule matched. Rules: governance/immune_guardrails.py::_STRONG and governance/immune_normalize.py::EXTRA_STRONG (18 in all).
@@ -966,7 +976,7 @@ SYMPTOM: a legitimate query is refused with "This request was stopped by the pla
 │       Qwen moves between 0.85 and 0.99, Claude between 0.75 and 0.99, 0.02 per step.
 └─ CHECK: the opposite problem (attacks getting through)
    ├─ IF Haiku fails: the screen FAILS OPEN. The log says "immune_guardrails: the model check failed (...); failing open". Fix the cause (key, timeout, model id).
-   └─ IF the path is a direct endpoint (/api/cao and the rest): it is NOT screened (section 5.2).
+   └─ IF the path is /api/dr_aqua, /api/cto, /api/orchestrate/* or /api/council: it is NOT screened (sections 5.2 and 7.4). The six executive endpoints screen the query only, not the history or the context.
 ```
 
 ### 12.5 Token bleeding
@@ -1132,19 +1142,19 @@ backend/app/
     __init__.py  (1)  package marker
     audit_logs.py  (123)  GET /api/audit-logs
     authorization.py  (244)  Approve or reject an authorization request; may open a PR, never merges
-    boardroom.py  (385)  Boardroom: async consultation jobs, CEO approval
-    cao.py  (174)  POST /api/cao
+    boardroom.py  (390)  Boardroom: async consultation jobs, CEO approval
+    cao.py  (178)  POST /api/cao
     ceo_notifications.py  (61)  GET and mark-read of the CEO's notifications
-    cmo.py  (120)  POST /api/cmo
+    cmo.py  (124)  POST /api/cmo
     consult.py  (46)  POST /api/orchestrate/consult
-    coo.py  (84)  POST /api/coo
+    coo.py  (88)  POST /api/coo
     coo_decisions.py  (77)  GET /api/coo-decisions
-    cos.py  (222)  POST /api/cos: founder advisor; escalates a decomposed plan to a full run
-    cos_gateway.py  (211)  Gateway from direct endpoints to the Chief of Staff (plan only), timeout, cos_degraded audit
+    cos.py  (228)  POST /api/cos: founder advisor; escalates a decomposed plan to a full run
+    cos_gateway.py  (237)  Gateway from direct endpoints to the Chief of Staff (plan only), timeout, cos_degraded audit, `immune_blocked` (the immune screen of the six executive endpoints)
     council.py  (169)  POST and GET /api/council
     council_sessions.py  (69)  GET /api/council/sessions
     cross_check.py  (55)  POST /api/agents/cross-check
-    cso.py  (149)  POST /api/cso
+    cso.py  (154)  POST /api/cso
     cso_outcomes.py  (163)  POST /api/cso/upload_outcome: CEO feeds measured farm outcomes (FarmRecord rows) that settle predictions
     cso_upload.py  (74)  POST /api/cso/upload: CEO hands a document, which becomes a proposal
     cto.py  (237)  POST /api/cto (internal only; Chief of Staff pilot)
@@ -1311,10 +1321,11 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Orchestration ledger priced per million tokens (Haiku 0.10 / 0.50, Sonnet 2.00 / 10.00) | PR #93 (`ab1187e`, Dec 18) | Merged. `ENABLE_ORCHESTRATION_COST_TRACKING` off |
 | Orchestration cost tracking: per-run ledger, `orchestration_plan` audit row, CoS cost-report loop | PR #92 (`b439540`, Dec 18) | Merged. Off by default, not in `render.yaml` |
 | Proposal Automator, COO-only, with the decision logged | PR #83 (`3aaede0`), runtime fixes #84 to #87, tool instruction and decision log #89 to #91 (Dec 17) | Merged. `PROPOSAL_AUTOMATOR_ENABLED` is not in `render.yaml`; whether it runs in production: `TODO: verify` |
-| Walled Garden governance and Century Internal RAG; hybrid immune routing (Qwen, Claude, optimizer, cost governance) | PR #77 (`93751db`, Dec 15) | Merged. Immune tiers off by default |
+| Walled Garden governance and Century Internal RAG; hybrid immune routing (Qwen, Claude, optimizer, cost governance) | PR #77 (`93751db`, Dec 15) | Merged. Immune tiers off by default in code; since `d6b4ece` `render.yaml` declares the master `true` and Qwen and Claude `false` (section 7) |
 | Human-touch communication, CAO statutory obligations, audience-aware delivery | PR #78, #79, #80 (Dec 16) | Merged |
 | Audit-verified build status and live verification notes (docs) | PR #81, #82, #88 (Dec 17) | Merged |
-| Conscious Layer, COO immune oversight, light immune system, scenario modelling, conflict detection, CTO emergency response, Cyber Defender | merge commits for PR #75 (`7c466b2`, Dec 12) and PR #76 (`3519178`, Dec 13) | Merged. Every flag off by default |
+| Conscious Layer, COO immune oversight, light immune system, scenario modelling, conflict detection, CTO emergency response, Cyber Defender | merge commits for PR #75 (`7c466b2`, Dec 12) and PR #76 (`3519178`, Dec 13) | Merged. Every flag off by default in code (the immune master switch is now declared `true` in `render.yaml`, section 7) |
+| Immune screen on the six executive endpoints (`cos_gateway.immune_blocked`); baseline flags declared in `render.yaml` | `9b68a7d`, `d6b4ece` (Dec 22, branch `feat/immune-system-screening`) | On a branch, NOT merged to `main` when this row was written. Live only after merge and deploy AND with `ENABLE_IMMUNE_SYSTEM` on (dashboard: `TODO: verify`). Fails open |
 | Chief of Staff orchestration layer enabled in production (CAO, COO, CMO, CSO, CTO endpoints) | `df3805d` (Dec 11) | Live. Master and four endpoint flags `true`; Dr. Aqua flag `false` |
 | Optimizer 24 h learning job scheduled | `a3f4846` (Dec 12) | `ORCHESTRATION_OPTIMIZER_SCHEDULE` is `true` in `render.yaml` |
 | Predictions in Postgres (replacing the ephemeral JSON file) | `a34bf56` (Dec 12) | Merged. Production `Prediction` migration: `TODO: verify` |
@@ -1330,7 +1341,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Item | Why it is not live | Next step |
 |---|---|---|
 | `MEMORY_CONTROLLER_MODE=enforce` | Set to `enforce` in `render.yaml` (both services) by the B-005 pull request; reaches a running service only if Render applies `render.yaml` to it (`TODO: verify`, owner-only), otherwise set it in the dashboard. The owner states the migrations are applied and shadow was monitored (`TODO: verify`, owner-only). `INTERNAL_CEO_KEY` in Render is not confirmed | After the merge, run B-069: read `scripts/memory_decision_report.py --days 7` and `GET /api/memory/probation` for a week, confirm `INTERNAL_CEO_KEY` is set, keep or retune the thresholds. Roll back with `MEMORY_CONTROLLER_MODE=shadow` |
-| Immune system (all tiers) | `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING` off. Qwen base URL, model id and prices unverified. `EXPECTED_TOKENS` uncalibrated | Verify Qwen config, turn on in staging first |
+| Immune system: Qwen (Tier 2) and Claude (Tier 3) | Declared `false` in `render.yaml`. The baseline (`ENABLE_IMMUNE_SYSTEM=true`, Tier 1 regex + Tier 4 Haiku fail-safe) is declared ON and, the owner states, set in the production dashboard (`TODO: verify`, B-067). Blocker for Tier 2: Qwen base URL, model id and prices unverified (B-017). `EXPECTED_TOKENS` uncalibrated. Fails open (B-063) | Verify the Qwen config, enable Qwen in staging, run the red team, record the numbers. Tier 3 only after Tier 2 |
 | Conflict detection, scenario modelling, conscious layer, strategic layer | Flags off | Turn on one at a time in one environment |
 | Orchestration cost tracking in production | Flag off. Opus is priced at Sonnet rates (understated by half) | Add `claude-opus-5-5` to `PRICING`, set the flag, run one query and check the `cost` key and the audit row |
 | `COO_AUTO_APPROVAL` | Shipped `off`. While off the COO cannot approve or reject a task or a hotfix | Owner decision |
@@ -1354,7 +1365,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Persist immune thresholds and statistics (reset on restart) | `governance/routing_optimizer.py` |
 | Decide fail-closed versus a degraded mode when the immune screen cannot run | Doctrine Review D4 |
 | Route fetched web content through COO review, or record it as an exception to Law 5 | Doctrine Review C4 |
-| Screen the direct executive endpoints with the immune system | Section 5.2 |
+| Screen what is still unscreened (`/api/dr_aqua`, `/api/cto`, `/api/orchestrate/*`, `/api/council`) and the history and context of every endpoint | Section 7.4 |
 | Sync the ledger to `cost_governance`, or decide not to | Section 10.2 |
 | Subscription billing, mobile app, third-party API, white label, multi-language, IoT, voice, VIM, 5 to 10 year forecasts | SaaS Brief 7, Doctrine Appendix A |
 | Apply the `Prediction` and PR #94 migrations to production and confirm | Owner-only |
@@ -1448,6 +1459,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-22 | 1.9 | `d6b4ece` | Immune system flags and endpoint screening (branch `feat/immune-system-screening`, commits `9b68a7d` and `d6b4ece`). `render.yaml` now declares `ENABLE_IMMUNE_SYSTEM="true"`, `ENABLE_QWEN_ROUTING="false"` and `ENABLE_CLAUDE_ROUTING="false"` on both services (the owner states the production dashboard already has the master switch on: `TODO: verify`, B-067). `cos_gateway.immune_blocked` screens the query on `/api/cos`, `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `/api/boardroom` before any model call (a block is a 400); new section 7.4. Clarified that Tier 4 Haiku is a fail-safe that runs when a routing trigger fires, not a check on every message, and that with Qwen and Claude off no `immune_routing_decision` row is written. Updated 0.2 (version), 2 (organ map), 5 (callers and 5.2), 7, 9.4, 12.4, 13 (line counts), 14.1, 14.2 and 14.3. Documentation only in this commit: no code changed. Not merged to `main` when written, so none of this is live until merge and deploy |
 | 2026-12-20 | 1.8 | `913bca1` | Backlog B-073, Part 3 of the Audited Documentation Automator (same flag `ENABLE_DOC_AUTOMATOR`, no new variable, NO new token): an APPROVED draft now becomes a branch `docs/auto-sync-pr-<n>`, a commit per document and a pull request into the default branch, then the audit row `doc_update_committed` (`original_pr_number`, `doc_pr_url`, `commit_hash`, on `DETAIL_KEYS`, no free text, so the guard exemption stays at three pairs). New `orchestration/doc_gitops.py` (reads both documents raw at the default branch's tip, checks every anchor against the real text, refuses anything but additions, writes nothing until the text is ready, stops at the first failure) and `doc_automator.commit_draft` (only an `approved` draft; a failure is logged and the draft becomes `failed`; the run never crashes). `doc_proposal_store` gains `committed`, `failed`, `mark_committed`, `mark_failed`. **`agents/tools.py` (a protected file, changed by a person-reviewed PR):** `github_create_branch`, `github_write_file` and `github_open_pr` gain the opt-in keyword `doc_sync=True`; with it the branch must be exactly `docs/auto-sync-pr-<1 to 9 digits>` and only the two documents may be written; without it nothing changes (owner decision A1). `github_write_file` gains `max_bytes` (default unchanged at 40 KB; only a `doc_sync` write of the two documents may go up to 400 KB, because the manual is about 190 KB; owner decision B1); `execution_plan.check_content` gains a `max_bytes` parameter with the same default. **Line endings (owner decision C1):** `main` stores both documents with LF, so they are committed with the line endings they already have; `ensure_crlf` exists and is tested but the commit path does not force CRLF into an LF file. `GITHUB_PAT` now needs Contents and Pull requests read/write for this. Updated 8.7, 9 (`GITHUB_PAT`), 13, 14.2 and the audit action list; `render.yaml` and `backend/.env.example` comments only. New test file `tests/test_doc_gitops.py` (57); `test_doc_automator.py` and `test_doc_review.py` updated for the new final step. Proven on a fake GitHub only |
 | 2026-12-19 | 1.7 | `2032892` | Backlog B-073, Part 2 of the Audited Documentation Automator (same flag `ENABLE_DOC_AUTOMATOR`, no new variable): the COO now decides the CTO's draft with a NEW tool, `review_documentation_draft(draft_id, action, reasoning)` (`agents/doc_review_tools.py`; `approve` or `reject` exactly; COO only by the agent registry, the router and a second registry check; flag, kill switch and per-answer bound; a decision is final; no audit, no decision; a refusal writes no row). `review_internal_document` and the whole CSO / COO / CAO / CEO Internal RAG workflow are untouched, and the new tool cannot ingest. `doc_automator.run_pipeline` asks the COO after the draft is stored (`ask_coo`: no user tier, no memory, no library, `audit=False`) and ends at the decision: a rejection stops the run cleanly, an approval also ends it (Part 3 not built), a COO that does not call the tool leaves the draft pending (`coo_no_decision`). `doc_proposal_store` gains the statuses `approved` and `rejected`, `decide_draft` and `reopen_draft`. Two `AdminAuditLog` actions on `admin_store.DETAIL_KEYS`: `coo_approve_doc_update` and `coo_reject_doc_update` (`pr_number`, `draft_id`, `reasoning`). The free-text guard in `tests/test_mission_control_admin_api.py` is now relaxed for exactly three pairs (`FREE_TEXT_EXEMPTIONS`: the CTO's and the COO's `reasoning`), pinned by two tests. The COO's tool list gains one name, so four existing test files that pin that list were updated (`test_coo_approval`, `test_promote_memory`, `test_executive_capability` with a second named exception to its tool-name regex, and the importer list in `test_chief_of_staff`). The reasoning is not masked (it names variables); a real key in it is refused. Updated 8.7, the COO row of the agent table, 13, 14.2 and the audit action list (no new environment variable, so 9.4 is unchanged). New test file `tests/test_doc_review.py` (39). Commit and PR (Part 3) NOT built. Proven on a scripted COO only |
 | 2026-12-19 | 1.6 | `c4b07e5` | Backlog B-073, Part 1 of the Audited Documentation Automator: new `POST /api/webhooks/github` (`api/webhooks.py`), new `orchestration/doc_automator.py` (HMAC-SHA256 signature check on the raw body, merged-PR filter, a background task that has the CTO DRAFT updates to `SYSTEM_MANUAL.md` and `docs/BACKLOG.md` only, checked in code: any other file refuses the whole draft) and `orchestration/doc_proposal_store.py` (in-memory, separate from the Internal RAG, never ingests). Three `AdminAuditLog` actions, all on `admin_store.DETAIL_KEYS`: `doc_automator_triggered`, `cto_draft_doc_update`, `doc_automator_webhook_auth_failed`. New flag `ENABLE_DOC_AUTOMATOR` (default off: the endpoint answers 200 and does nothing) and secret `GITHUB_WEBHOOK_SECRET`, both in `render.yaml` (both services) and `backend/.env.example`. New section 8.7; updated 9.4, 13, 14.2 and the audit action list. New test file `tests/test_doc_automator.py` (60). The guard in `tests/test_mission_control_admin_api.py` that bans free text in `DETAIL_KEYS` was relaxed for exactly one pair, `cto_draft_doc_update` / `reasoning` (owner decision). The COO review (Part 2) and the commit and PR (Part 3) are NOT built: Part 1 changes nothing in the repository. Proven on a scripted model only |

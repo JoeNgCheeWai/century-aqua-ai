@@ -1,6 +1,6 @@
 # Century Aqua AI - Project Backlog
 
-- **Last Updated:** December 19, 2026
+- **Last Updated:** December 22, 2026
 - **Owner:** Joe Ng (CEO)
 - **Executor:** AI CTO (Cline)
 - **Status:** Active Development
@@ -119,10 +119,11 @@ Gate for Phase 2: B-010 to B-013 done and validated.
 ### Phase 1b: Hardening of what already exists (found in the audit)
 
 - [ ] **B-017** Immune system rollout plan (P2, Who: AI plus Joe)
-  - Flags off: `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `ENABLE_CLAUDE_ROUTING`.
-  - Unverified: Qwen base URL, model id and prices. `EXPECTED_TOKENS` is a guess.
-  - Open decision: what happens when the screen cannot run (today it fails open). See SYSTEM_MANUAL 14.4, D4.
-  - Done when: enabled in staging, red team run (`scripts/red_team_immune_system.py`), numbers recorded.
+  - DONE (flag declaration): `render.yaml` declares `ENABLE_IMMUNE_SYSTEM=true`, `ENABLE_QWEN_ROUTING=false` and `ENABLE_CLAUDE_ROUTING=false` on both services (`d6b4ece`), and the six executive endpoints screen the query (`9b68a7d`, SYSTEM_MANUAL 7.4). The owner states the production dashboard has the master switch on: verify under B-067. Not merged to `main` when this was written.
+  - Running today (once merged and deployed): Tier 1 regex plus the Tier 4 Haiku fail-safe. Tier 4 is asked only when a routing trigger fires, it fails open, and with Qwen and Claude off no `immune_routing_decision` row is written.
+  - REMAINING BLOCKER for Tier 2: the Qwen base URL, model id and prices are unverified. Tier 3 (Claude) is reached only after a Qwen escalation, so it waits for Tier 2. `EXPECTED_TOKENS` is still a guess.
+  - Open decision: what happens when the screen cannot run (today it fails open). See B-063 and SYSTEM_MANUAL 14.4, D4.
+  - Done when: Qwen config verified and Qwen enabled in staging, red team run (`scripts/red_team_immune_system.py`) against the baseline and against Qwen, numbers recorded.
 - [ ] **B-018** Proposal automator hardening (P2, Who: AI)
   - Atomic claim of a proposal (two instances can double-route). Persist `_PROPOSALS` (in memory today). A status for proposals that hit the attempt cap. Phase 2: the CAO step.
   - Verify first (Joe): is `PROPOSAL_AUTOMATOR_ENABLED` set in production? It is not in `render.yaml`.
@@ -240,7 +241,7 @@ Each item says who decides and what the options are. An item leaves this list wh
 - [ ] **B-062** Who signs off deploys (P2, Decider: Joe)
   - Law 5 says the COO. In code a person always merges and `COO_AUTO_APPROVAL` is `off`. Doctrine Review D1. Decide whether to turn the COO's authority on.
 - [ ] **B-063** What happens when the immune screen cannot run (P2, Decider: Joe)
-  - Fail closed, or a degraded mode (no tools, no internal knowledge, no writes). Today: fails open. Doctrine Review D4. Needed before B-017.
+  - Fail closed, or a degraded mode (no tools, no internal knowledge, no writes). Today: fails open, and the Tier 1 + Tier 4 baseline is now declared on (B-017), so this is a live risk and no longer only a rollout prerequisite. Doctrine Review D4.
 - [ ] **B-064** Cross-farm learning and per-customer isolation (P2, Decider: Joe)
   - Doctrine Review D5. Needed before B-054.
 - [ ] **B-065** When a vet or biologist must step in (P2, Decider: Joe)
@@ -248,7 +249,7 @@ Each item says who decides and what the options are. An item leaves this list wh
 - [ ] **B-066** Should orchestration spend count against the immune screen budgets (P3, Decider: Joe)
   - Today the ledger is not synced to `cost_governance` on purpose, so a busy day cannot switch off Qwen and Claude screening. Syncing changes that.
 - [ ] **B-067** Production dashboard values the repo cannot show (P1, Who: Joe)
-  - Record here: `PROPOSAL_AUTOMATOR_ENABLED`, `ORCHESTRATION_MEMORY`, `ENABLE_IMMUNE_SYSTEM`, `ENABLE_QWEN_ROUTING`, `COO_AUTO_APPROVAL`, `INTERNAL_CEO_KEY` set or not, whether branch protection requires 1 approval and the PR check, and whether the staging service exists.
+  - Record here: `PROPOSAL_AUTOMATOR_ENABLED`, `ORCHESTRATION_MEMORY`, `ENABLE_IMMUNE_SYSTEM` (owner states `true`), `ENABLE_QWEN_ROUTING` and `ENABLE_CLAUDE_ROUTING` (expected `false`), `COO_AUTO_APPROVAL`, `INTERNAL_CEO_KEY` set or not, whether branch protection requires 1 approval and the PR check, and whether the staging service exists.
   - These are the 20 `TODO: verify` marks in `SYSTEM_MANUAL.md`. Closing them makes the manual and this file trustworthy.
 
 ## 🔗 Dependency map
@@ -274,6 +275,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-22**: B-017 updated (branch `feat/immune-system-screening`, not ticked: it stays open until Qwen is verified and enabled in staging and the red team is recorded). The flag declaration is done: `render.yaml` declares `ENABLE_IMMUNE_SYSTEM=true`, `ENABLE_QWEN_ROUTING=false`, `ENABLE_CLAUDE_ROUTING=false` on both services (`d6b4ece`), and the six executive endpoints screen the query (`9b68a7d`). The remaining blocker is the Qwen base URL, model id and prices. B-063 now notes that the fail-open baseline is declared on, and B-067 records the owner's statement that the dashboard has the master switch on.
 - **2026-12-20**: B-073 Part 3 (PR `feat/doc-automator-part3`, B-073 stays open until a real merged PR produced a reviewed documentation PR in staging). Parts 1 and 2 are recorded as merged (#102, #103). The open question about a separate `GITHUB_DOC_PAT` is closed: the existing `GITHUB_PAT` is used and needs write scope (Contents and Pull requests read/write). Owner decisions A1, B1 and C1 recorded; the PR edits the protected files `agents/tools.py` and `agents/execution_plan.py`.
 - **2026-12-19**: B-073 Part 2 (PR `feat/doc-automator-part2`, B-073 stays open until Part 3 is merged and a real PR produced a reviewed documentation PR). Part 1 is recorded as merged (PR #102, `2032892`). The owner chose a NEW COO tool, `review_documentation_draft`, so `review_internal_document` and the Internal RAG workflow are untouched. The `DETAIL_KEYS` free-text guard is now relaxed for exactly three pairs (the CTO's and the COO's `reasoning`, owner decision).
 - **2026-12-19**: Added B-073 (Audited Documentation Automator) and built its Part 1 (PR `feat/doc-automator`, not ticked: the item closes only when Parts 1 to 3 are merged and a real PR produced a reviewed documentation PR). Recorded why Part 2 needs a decision: `review_internal_document` cannot review a documentation draft. Recorded the one-pair relaxation of the `DETAIL_KEYS` free-text guard (owner decision).
