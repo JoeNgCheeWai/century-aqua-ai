@@ -80,6 +80,10 @@ async def cmo(
     user_id = require_actor(x_user_id, "X-User-Id", required=False)
     # Kill switch: a switched-off CMO answers nothing. Before the try below, which would turn this 503 into a 502.
     await require_agent_active("cmo")
+    # IMMUNE SYSTEM (Doctrine Part 5.2): the prompt-injection screen, before ANY model call and before the try below (a 400 raised inside it would become a 502).
+    # A no-op while ENABLE_IMMUNE_SYSTEM is off (cos_gateway.immune_blocked).
+    if await cos_gateway.immune_blocked(request.message, request.user_tier):
+        raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
 
     try:
         history_dicts = [{"role": m.role, "content": m.content} for m in request.history]
