@@ -117,6 +117,11 @@ async def cso(
         retry = max(1, int(wait + 0.999))
         raise HTTPException(status_code=429, detail=f"Rate limit exceeded: at most {cso_limiter.max_calls} requests per {int(cso_limiter.window)} seconds. Retry in {retry}s.",
                             headers={"Retry-After": str(retry)})
+    # The slot taken above is NOT given back for a blocked request: refunding it would let a probing caller test the screen without limit.
+    # IMMUNE SYSTEM (Doctrine Part 5.2): the prompt-injection screen, before ANY model call and before the try below (a 400 raised inside it would become a 502).
+    # A no-op while ENABLE_IMMUNE_SYSTEM is off (cos_gateway.immune_blocked).
+    if await cos_gateway.immune_blocked(request.query, request.user_tier):
+        raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
 
     try:
         history = [{"role": m.role, "content": m.content} for m in request.history]
