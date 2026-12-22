@@ -117,6 +117,17 @@ services:
       # Phase 6.6: the fine-grained GitHub token the tool router uses to open pull requests (never to merge). Backend only.
       - key: GITHUB_PAT
         sync: false          # secret; Contents and Pull requests read/write on the one repository
+      # IMMUNE SYSTEM (DeepAqua Doctrine Part 5.2), read on every call. ENABLE_IMMUNE_SYSTEM is the master switch: on, every executive endpoint (POST /api/cos, /api/cao, /api/coo, /api/cmo,
+      # /api/cso, /api/boardroom) screens the query for prompt injection BEFORE any model call and answers 400 when it is blocked (api/cos_gateway.py immune_blocked), and a full orchestrated run
+      # screens again. Tier 1 (regex) blocks with no model call; a message that no rule blocks goes to Tier 4 (Haiku) when a routing check fires (length, quotes, keywords ...), so a short plain
+      # message with none is not put to a model. Haiku FAILS OPEN: a failed check lets the message through. Matches the production dashboard value (set there by the owner, TODO: verify).
+      # Tier 2 (Qwen) and Tier 3 (Claude) stay OFF until the Qwen base URL, model id and prices are verified (backlog B-017); with them off the screen is exactly Tier 1 + Tier 4.
+      - key: ENABLE_IMMUNE_SYSTEM
+        value: "true"
+      - key: ENABLE_QWEN_ROUTING
+        value: "false"
+      - key: ENABLE_CLAUDE_ROUTING
+        value: "false"
       # The Audited Documentation Automator (B-073, Parts 1 to 3): a merged pull request makes the CTO DRAFT a documentation update, the COO approves or rejects it, and an APPROVED draft becomes a branch
       # docs/auto-sync-pr-<n> and a pull request (a person merges it) through GITHUB_PAT above, which then needs Contents and Pull requests read/write. OFF by default; while it is "false" the
       # endpoint POST /api/webhooks/github answers 200 and does nothing. GITHUB_WEBHOOK_SECRET is the secret you type into the GitHub webhook settings (it signs every delivery); with the flag on and no secret it answers 503.
@@ -250,6 +261,12 @@ services:
         value: "true"
       - key: GITHUB_PAT
         sync: false
+      - key: ENABLE_IMMUNE_SYSTEM
+        value: "true"
+      - key: ENABLE_QWEN_ROUTING
+        value: "false"
+      - key: ENABLE_CLAUDE_ROUTING
+        value: "false"
       - key: ENABLE_DOC_AUTOMATOR
         value: "false"
       - key: GITHUB_WEBHOOK_SECRET
