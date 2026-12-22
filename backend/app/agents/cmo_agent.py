@@ -196,7 +196,7 @@ async def _create_with_image_tool(client, *, model: str, system: str, messages: 
     return response, produced
 
 
-async def _create_with_tools(client, *, model: str, system: str, messages: list[dict], execution_plan: dict | None = None, user_tier: str | None = None):
+async def _create_with_tools(client, *, model: str, system: str, messages: list[dict], execution_plan: dict | None = None, user_tier: str | None = None, user_id: str = ""):
     """
     ONE answer with ALL the CMO's tools: generate_image (as before, at most MAX_IMAGES_PER_ANSWER) and the new READ-ONLY file reader and
     diagnostic (exec_tools). One bounded loop. Returns (the final response, the set of Blob addresses the image tool returned, an ExecOutcome).
@@ -220,6 +220,7 @@ async def _create_with_tools(client, *, model: str, system: str, messages: list[
 
     response, outcome = await exec_tools.tool_loop(client, AGENT_ID, model=model, max_tokens=CMO_MAX_TOKENS, system=system, messages=messages,
                                                    extra_tools=[image_tool.IMAGE_TOOL_SPEC], extra_handler=image_handler, execution_plan=execution_plan, user_tier=user_tier,
+                                                   user_id=user_id,  # B-054: the outcome carries the user, so the memory tools save and search under THIS user (memory_tools.handle)
                                                    log_suffix=" (openai_key set: {openai_key}, blob_token set: {blob_token})".format(**image_tool.readiness()))
     return response, produced, outcome
 
@@ -333,7 +334,7 @@ async def get_cmo_result(
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if images:  # the CMO's tools: generate_image plus the read-only brand-file reader and diagnostic (exec_tools)
         response, produced_images, outcome = await _create_with_tools(_get_client(), model=model_id, system=system, messages=messages, execution_plan=execution_plan,
-                                                                      **({"user_tier": user_tier} if user_tier else {}))
+                                                                      user_id=user_id, **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await llm_cache.create(

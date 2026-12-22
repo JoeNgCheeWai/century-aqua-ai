@@ -29,7 +29,7 @@ from app.agents import memory_tools  # noqa: E402
 from app.governance import db  # noqa: E402
 from app.memory import controller as ctl  # noqa: E402
 from app.rag import embeddings, vector_db  # noqa: E402
-from tests.test_executive_memory import DIMENSIONS, DO_INSIGHT, DO_TITLE, FakeIndex, FakeOpenAI, embed_text, fake_world  # noqa: E402
+from tests.test_executive_memory import DIMENSIONS, DO_INSIGHT, DO_TITLE, FakeIndex, FakeOpenAI, embed_text, fake_world, pool_filter  # noqa: E402
 
 ENV = "PINECONE_NAMESPACE"
 
@@ -196,7 +196,7 @@ class NamespaceEndToEndTests(EndToEndBase):
     def test_the_filter_sent_with_a_search_is_unchanged_whatever_the_namespace(self):
         with with_ns("executive_memory_staging"):
             self.search(role="CTO")
-        self.assertEqual(self.index.queries[-1]["filter"], {"type": {"$eq": "executive_memory"}, "role": {"$eq": "CTO"}})
+        self.assertEqual(self.index.queries[-1]["filter"], pool_filter("CTO"))
 
     def test_the_same_lesson_has_the_same_vector_id_in_both_namespaces(self):
         with without_ns():

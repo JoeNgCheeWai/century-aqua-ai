@@ -583,8 +583,12 @@ model ExecutiveMemory {
   recallCount    Int       @default(0)
   citationCount  Int       @default(0)
   createdAt    DateTime @default(now())
+  // PER-USER ISOLATION (backlog B-054; Doctrine 7.3: episodic memory is filtered by user id). The user a memory belongs to. NULL means the shared executive pool,
+  // which every user may read (the same rule as user_id "pool" on the Pinecone vector). Every row that existed before this column is NULL, so it stays in the pool.
+  ownerId      String?
 
   @@index([role, status])
+  @@index([ownerId])
 }
 
 // A notification for the CEO about a CRITICAL decision the COO escalated (the COO decides everything else). One row per task that needs the CEO.

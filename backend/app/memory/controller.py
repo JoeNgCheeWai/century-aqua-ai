@@ -197,6 +197,7 @@ class WriteDecision:
 class ReadDecision:
     action: str  # allow | block
     reasons: list[str] = field(default_factory=list)
+    scope: str = ""  # whose notes an ALLOWED read may see (B-054): "user+pool" (the caller's own and the shared pool) or "pool" (the shared pool only); "" when blocked
 
     @property
     def would_block(self) -> bool:
@@ -209,6 +210,7 @@ _PLAIN = {
     "unknown_role": "that role may not write memory",
     "tier": "this agent's tier does not include that memory",
     "no_query_words": "the question has too little to search on",
+    "no_user": "there is no signed-in user, and on this tier memory is kept per user (a lesson saved now would be shared with every user)",
 }
 
 
@@ -239,14 +241,18 @@ def _tier_ok(role: str, kind: str = "episodic", user_tier: Any = None) -> tuple[
     return (have is not None and have >= needed), "tier"
 
 
-def decide_read(role: str, query: Any, kind: str = "episodic", *, user_tier: Any = None) -> ReadDecision:
-    """The pre-search read gate: tier (the user's, else the agent's), then relevance (enough meaningful words to search on). Pure, no IO."""
+def decide_read(role: str, query: Any, kind: str = "episodic", *, user_tier: Any = None, user_id: str | None = None) -> ReadDecision:
+    """
+    The pre-search read gate: tier (the user's, else the agent's), then relevance (enough meaningful words to search on). Pure, no IO.
+    ``user_id`` (B-054) decides the SCOPE of an allowed read, it never blocks one: a known user reads their own notes plus the shared pool ("user+pool"); no user (None, blank,
+    'unknown', 'pool') reads the pool only ("pool"). Refusing such a caller would take the shared executive memory away from every anonymous call, so the safe default is the pool.
+    """
     ok, reason = _tier_ok(role, kind, user_tier)
     if not ok:
         return ReadDecision("block", [reason])
     if len(strategy_store.words(query if isinstance(query, str) else "")) < POLICY["read"]["min_query_words"]:
         return ReadDecision("block", ["no_query_words"])
-    return ReadDecision("allow", [])
+    return ReadDecision("allow", [], "user+pool" if memory_tools.owner_for(user_id, user_tier) else "pool")
 
 
 _TOKEN = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?")
@@ -267,37 +273,54 @@ def _undefined_column(exc: BaseException) -> bool:
     return isinstance(first, dict) and first.get("C") == "42703"
 
 
-def _recent_sync(limit: int) -> list[dict[str, Any]]:
-    """The most recent memories that are not archived, any role. Works before the status migration is applied (then every row counts as live)."""
-    live = 'SELECT "id","vectorId","title","insight" FROM "ExecutiveMemory" WHERE "status" <> \'archived\' ORDER BY "createdAt" DESC LIMIT %s'
-    old = 'SELECT "id","vectorId","title","insight" FROM "ExecutiveMemory" ORDER BY "createdAt" DESC LIMIT %s'
-    try:
-        with db.transaction() as conn:
-            cur = conn.cursor()
-            cur.execute(live, (limit,))
-            return db.fetch_all(cur)
-    except Exception as exc:
-        if not _undefined_column(exc):
-            raise
-    with db.transaction() as conn:
-        cur = conn.cursor()
-        cur.execute(old, (limit,))
-        return db.fetch_all(cur)
-
-
-async def decide_write(role: str, title: Any, insight: Any, context: Any = "", *, check_duplicates: bool = True, user_tier: Any = None) -> WriteDecision:
+def _recent_sync(limit: int, owner_id: str | None = None) -> list[dict[str, Any]]:
     """
-    The write gate: who may write, the tier (the end user's, else the agent's), the salience score, then near-duplicates. NEVER raises (a gate that fails is logged and the write
-    is accepted: a memory is never lost to the gate's own fault). An EXACT repeat is not a rejection here: memory_tools already answers it 'duplicate' by its unique vector id.
+    The most recent memories that are not archived, any role, of ONE owner (B-054): ``owner_id`` is a user's id, or None for the shared pool (ownerId NULL). The duplicate check reads
+    only the rows its own save could collide with, so one user's lesson is never a 'near-duplicate' of another user's (a false positive that would also tell the second user
+    that a lesson they cannot see exists). Works before the status migration is applied (then every row counts as live). Before the ownerId migration every row is the pool's, so
+    a pool read falls back to the unscoped queries; a USER read cannot be scoped there and raises (the caller treats that as 'duplicate check unavailable' and the save itself
+    fails on the missing column).
+    """
+    scope, scope_args = ('AND "ownerId" = %s', (owner_id,)) if owner_id else ('AND "ownerId" IS NULL', ())
+    live = f'SELECT "id","vectorId","title","insight" FROM "ExecutiveMemory" WHERE "status" <> \'archived\' {scope} ORDER BY "createdAt" DESC LIMIT %s'
+    plain = 'SELECT "id","vectorId","title","insight" FROM "ExecutiveMemory" WHERE "status" <> \'archived\' ORDER BY "createdAt" DESC LIMIT %s'
+    old = 'SELECT "id","vectorId","title","insight" FROM "ExecutiveMemory" ORDER BY "createdAt" DESC LIMIT %s'
+    attempts = [(live, (*scope_args, limit))]
+    if not owner_id:
+        attempts += [(plain, (limit,)), (old, (limit,))]
+    missing: Exception | None = None
+    for sql, params in attempts:
+        try:
+            with db.transaction() as conn:
+                cur = conn.cursor()
+                cur.execute(sql, params)
+                return db.fetch_all(cur)
+        except Exception as exc:
+            if not _undefined_column(exc):
+                raise
+            missing = exc
+    raise missing  # type: ignore[misc]  # attempts is never empty, so a column error was seen
+
+
+async def decide_write(role: str, title: Any, insight: Any, context: Any = "", *, check_duplicates: bool = True, user_tier: Any = None, user_id: str | None = None) -> WriteDecision:
+    """
+    The write gate: who may write, the tier (the end user's, else the agent's), whose memory it is, the salience score, then near-duplicates. NEVER raises (a gate that fails is
+    logged and the write is accepted: a memory is never lost to the gate's own fault). An EXACT repeat is not a rejection here: memory_tools already answers it 'duplicate' by its
+    unique vector id.
+    ``user_id`` (B-054): the user the memory would belong to. On a tier that keeps memory per user (memory_tools.isolates) a write with no signed-in user is refused ('no_user'):
+    it would land in the shared pool and be read by every user. The near-duplicate check looks only at this owner's own rows (the pool's, with no user).
     """
     who = str(role or "").strip().upper()
     policy = POLICY["roles"].get(who)
     if policy is None:
         return WriteDecision("reject", None, ["unknown_role"])
+    owner = memory_tools.owner_for(user_id, user_tier)
     if who != "CEO":
         ok, reason = _tier_ok(who.lower(), "episodic", user_tier)
         if not ok:
             return WriteDecision("reject", None, [reason])
+        if owner is None and memory_tools.isolates(user_tier):
+            return WriteDecision("reject", None, ["no_user"])
     title_text, insight_text, context_text = (memory_tools._clean(x) for x in (title, insight, context))
     sal = salience(title_text, insight_text, context_text)
     action, reasons = "accept", []
@@ -309,9 +332,9 @@ async def decide_write(role: str, title: Any, insight: Any, context: Any = "", *
     duplicate_of = None
     if check_duplicates and db.is_configured():
         try:
-            own_id = memory_tools.vector_id(who, title_text, insight_text)
+            own_id = memory_tools.vector_id(who, title_text, insight_text, owner)
             candidate = f"{title_text} {insight_text}"
-            for row in await asyncio.wait_for(db.run(_recent_sync, POLICY["write"]["dedup_window"]), timeout=3.0):
+            for row in await asyncio.wait_for(db.run(_recent_sync, POLICY["write"]["dedup_window"], owner), timeout=3.0):
                 if row["vectorId"] == own_id:
                     reasons.append("exact_duplicate_handled_by_claim")  # memory_tools answers this one itself
                     continue
@@ -630,6 +653,13 @@ def _tier_of(outcome: Any = None) -> Any:
     return own if own is not None else _user_tier.get()
 
 
+def _user_of(outcome: Any = None) -> str | None:
+    """The end user's id for this call (B-054): the outcome's own ``user_id`` (set by code from the request, never by the model), else None (the shared pool). Like the tier, it
+    is read from the outcome the tool loop already carries, so ``handle`` and ``with_memory`` keep the signatures they stand in front of."""
+    own = getattr(outcome, "user_id", None) if outcome is not None else None
+    return own if isinstance(own, str) else None
+
+
 def _kill_entry(m: str, op: str, store: str, off: str) -> dict[str, Any]:
     reason = "kill_switch" if off == memory_tools.SWITCHED_OFF else "kill_state_unreadable"
     return {"mode": m, "op": op, "store": store, "decision": "block", "reasons": [reason], "would_block": True, "enforced": True, "blocked": True}
@@ -698,10 +728,10 @@ async def save_approved_strategy(audit_id: int, actor: str | None = None) -> str
 
 
 # ------------------------------------------------------------------------------------------------ call sites 5-6: the two memory tools
-def _read_gate(role: str, args: dict[str, Any], user_tier: Any = None) -> tuple[dict[str, Any], str]:
-    """The pure part of the read gate for the search tool: (entry fields, the message an enforced block would give)."""
-    read = decide_read(role, args.get("query"), user_tier=user_tier)
-    return ({"decision": read.action, "reasons": read.reasons, "would_block": read.would_block},
+def _read_gate(role: str, args: dict[str, Any], user_tier: Any = None, user_id: str | None = None) -> tuple[dict[str, Any], str]:
+    """The pure part of the read gate for the search tool: (entry fields, the message an enforced block would give). ``scope`` (B-054) says whose notes the search may see."""
+    read = decide_read(role, args.get("query"), user_tier=user_tier, user_id=user_id)
+    return ({"decision": read.action, "reasons": read.reasons, "would_block": read.would_block, "scope": read.scope or None},
             "Memory was not searched: " + "; ".join(_PLAIN.get(r, r) for r in read.reasons) + ".")
 
 
@@ -722,13 +752,13 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
     gate_message = ""
     try:
         if saving:
-            write = await decide_write(role, args.get("title"), args.get("insight"), args.get("context") or "", user_tier=_tier_of(outcome))
+            write = await decide_write(role, args.get("title"), args.get("insight"), args.get("context") or "", user_tier=_tier_of(outcome), user_id=_user_of(outcome))
             entry.update(decision=write.action, reasons=write.reasons, would_block=write.would_block, review_by=write.review_by,
                          salience=write.salience.score if write.salience else None, band=write.salience.band if write.salience else None,
                          duplicate_of=write.duplicate_of)
             gate_message = "Memory not saved: " + "; ".join(_PLAIN.get(r, r) for r in write.reasons) + ". Only a lasting rule, lesson or insight is kept."
         else:
-            fields, gate_message = _read_gate(role, args, _tier_of(outcome))
+            fields, gate_message = _read_gate(role, args, _tier_of(outcome), _user_of(outcome))
             entry.update(fields)
     except Exception as exc:  # a broken gate never stops a memory tool
         logger.error("memory controller: the %s gate failed (%s); allowing", op, type(exc).__name__)

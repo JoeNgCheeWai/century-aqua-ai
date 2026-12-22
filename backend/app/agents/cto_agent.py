@@ -423,7 +423,7 @@ def apply_cos_enforcement(all_tools: list[dict], enforcement: dict, default_roun
     return offered, {t["name"] for t in all_tools} - kept, rounds
 
 
-async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None, user_tier: str | None = None):
+async def _create_with_reader(client, *, model: str, system: str, messages: list[dict], enforcement: dict | None = None, user_tier: str | None = None, user_id: str = ""):
     """
     ONE answer with the CTO's two READ-ONLY tools on offer: github_read_file and diagnose_boardroom_session. Returns (the final response,
     a ToolOutcome: the files read in full, their text, and the diagnostic report if one ran).
@@ -458,7 +458,7 @@ async def _create_with_reader(client, *, model: str, system: str, messages: list
     if offered:  # an answer with no tool on offer sends no "tools" key at all, exactly as the no-tools review path does
         common["tools"] = offered
     log_tools_available(offered)
-    memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0)
+    memory_counts = SimpleNamespace(memory_saves=0, memory_searches=0, user_tier=user_tier, user_id=user_id)  # B-054: the controller and memory_tools read the user and tier from here, set by code, never by the model
     internal_counts = internal_rag_tools.ToolCounts()  # the Century Internal RAG tool's per-answer counters
     convo = list(messages)
     outcome = ToolOutcome()
@@ -1060,7 +1060,7 @@ async def get_cto_result(
         print(f"CoS recommended model: {recommended}, using: {used} (current)", flush=True)
         logger.info("CoS recommended model: %s, using: %s (current); enforcing: %s", recommended, used, bool(enforcement))
     if reader:
-        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement, **({"user_tier": user_tier} if user_tier else {}))
+        response, outcome = await _create_with_reader(_get_client(), model=model_id, system=system, messages=messages, enforcement=enforcement, user_id=user_id, **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
         response = await _logged_create(

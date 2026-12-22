@@ -222,7 +222,7 @@ None has any code today, except where stated.
 - [ ] **B-052** IoT: live sensor webhooks for dissolved oxygen, pH, temperature, salinity (P3). No code. Would feed B-011.
 - [ ] **B-053** Subscription billing, Stripe (P2 once a paid tier launches). No billing code. The frontend has a `Role` enum that nothing upgrades (`role` is changed by hand).
   - Must also add a `consultation` plan: there is no such role.
-- [ ] **B-054** Per-user memory (multi-tenant) (P2). `ExecutiveMemory` has `role` and no user or tenant column. The SaaS brief's "digital twin" needs it. Needs a migration, a decision on isolation (Doctrine Review D5), and a privacy review.
+- [ ] **B-054** Per-user memory (multi-tenant) (P2). `ExecutiveMemory` has `role` and no user or tenant column. The SaaS brief's "digital twin" needs it. Needs a migration, a decision on isolation (Doctrine Review D5), and a privacy review. STATUS: code built on `feat/per-user-memory-isolation` (nullable `ownerId`, `user_id` in the vector metadata, filtered search, per-owner dedup); still open: create and apply the `add_user_isolation_to_memory` migration, the privacy review, and per-user rule distillation.
 - [ ] **B-055** Advanced RAG: hybrid search, re-ranking (P3). Today: vector search with an `agent_access_list` filter.
 - [ ] **B-056** Backend rate limits for Enterprise and Consultation (P2). Only free and pro are limited, in memory per process.
 - [ ] **B-057** Mobile app, third-party API, white label, multi-language (P3). From the SaaS brief.

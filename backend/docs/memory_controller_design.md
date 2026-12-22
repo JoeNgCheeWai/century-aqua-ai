@@ -394,7 +394,7 @@ This is the orphaned-vector risk from the `ExecutiveMemory` incident: the table 
 | **Orchestrator / `llm_executor`** | none (offers no tools) | none | none |
 
 Observations:
-- **Episodic reads are not role-scoped.** `search_memory` with no `role_filter` searches all roles, so every executive reads every other executive's lessons. The doc asks for sharing "with boundaries", but the only boundary built is the optional role filter, which the model chooses itself.
+- **Episodic reads are not role-scoped.** `search_memory` with no `role_filter` searches all roles, so every executive reads every other executive's lessons. The doc asks for sharing "with boundaries", but the only boundary between EXECUTIVES is the optional role filter, which the model chooses itself. (Boundaries between USERS are built since B-054: a search sees the caller's own memories and the shared pool, never another user's. The user comes from the request, not from the model.)
 - **Learning-loop reads are role-scoped by SQL** (`WHERE "agentRole"=%s`). That is a strong boundary, unlike the model-chosen filter above.
 - **The role on a write is code's, never the model's** (`handle()` passes `role.upper()`; tested).
 - **Strategy writes are human-gated**: the approval is the gate, and only an `Approved` row is saved. **Episodic writes have no review of any kind.**
