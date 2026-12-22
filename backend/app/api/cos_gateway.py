@@ -20,6 +20,8 @@ POST /api/cos also uses ``orchestrate`` (a FULL run, execute=True) when its plan
   5. THE SLICE. When the plan is a decomposition and exactly ONE independent sub-task is assigned to THIS endpoint's agent, its description REPLACES the message the agent is asked.
      Otherwise the agent gets the user's own message. LIMIT: the other sub-tasks are NOT run, so an endpoint that took a slice answers only its part.
   6. THE PLAN reaches the agent as ``execution_plan``: it removes the tools the plan and the memory gate switched off, refuses a call to one, and the audit row records plan and effect.
+  7. THE IMMUNE SCREEN (``immune_blocked``): every executive endpoint calls it BEFORE any model call and answers 400 when the Immune System's prompt-injection screen stops the message.
+     A no-op while ENABLE_IMMUNE_SYSTEM is off; it fails OPEN if the screen itself fails. The screen writes its own audit row. LIMIT: it reads the query only, not the history or the context.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ DEFAULT_TIMEOUT_SECONDS = 10.0  # pinned equal to api/cto.COS_TIMEOUT_SECONDS by
 MAX_TIMEOUT_SECONDS = 120.0
 DEFAULT_TIER = "pro"
 _ON = ("on", "true", "1", "yes")
+IMMUNE_BLOCK_DETAIL = "Request blocked by safety guardrails."  # the 400 body every executive endpoint answers when the immune screen stops a message (see immune_blocked)
 
 
 def _on(name: str) -> bool:
@@ -176,6 +179,28 @@ async def orchestrate(query: str, tier: str, history: list[dict[str, Any]], user
     if not isinstance(plan, dict):
         raise TypeError("the Chief of Staff returned something that is not a plan")
     return plan
+
+
+async def immune_blocked(query: Any, user_tier: Any) -> bool:
+    """
+    True when the Immune System's prompt-injection screen (chief_of_staff._immune_screen: the strong regex rules, then the Qwen, Claude and Haiku tiers that are switched on) stops ``query``.
+    The endpoint then answers 400 (IMMUNE_BLOCK_DETAIL) BEFORE any model call. The screen writes its own ``immune_system_triggered`` audit row, so the endpoint writes none. False when
+    ENABLE_IMMUNE_SYSTEM is off (read on every request and checked FIRST, so with it off the Chief of Staff is not imported), when the query is clean, and when the check itself fails (the screen
+    FAILS OPEN, exactly as inside a full run). The screen is synchronous (a blocking Haiku call, an audit write), so it runs in a worker thread and never stalls the event loop.
+    NEVER RAISES. LIMIT: it reads the query only, not the history or the caller's context.
+    """
+    try:
+        from app.governance import immune_guardrails
+
+        if not immune_guardrails.enabled():
+            return False
+        from app.orchestration.chief_of_staff import _immune_screen  # imported only here, like _ask_chief_of_staff
+
+        screened = await asyncio.to_thread(_immune_screen, query, effective_tier(user_tier))
+        return isinstance(screened, dict) and bool((screened.get("immune") or {}).get("blocked"))
+    except Exception as exc:  # only the TYPE: the text can carry request data
+        logger.error("cos_gateway: the immune screen could not run (%s); the request goes on", type(exc).__name__)
+        return False
 
 
 async def prepare(agent_id: str, message: str, user_tier: Any, history: list[dict[str, Any]], user_id: str = "unknown", timeout: float | None = None) -> Prepared:

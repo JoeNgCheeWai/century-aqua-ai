@@ -3,6 +3,7 @@ POST /api/cos: the AI_COS's (Chief of Staff) internal-only conversation endpoint
 
     body      {"query": str, "history": [{"role": "user"|"assistant", "content": str}], "context": {...} | null, "model": "haiku"|"sonnet"|"opus" | null, "user_tier": str | null}
     200       {response, reply, chat_reply, constitutional_score, needs_review, audit_id, sources, model, executionMeta}
+    400       the immune system blocked the query (ENABLE_IMMUNE_SYSTEM on: the prompt-injection screen runs before any model call)
     401/503   a missing or wrong key / INTERNAL_COS_KEY not configured on the server, or set to a placeholder or anything but 64 hex characters (fails closed)
     422       a blank query, or a context object longer than 4000 characters as JSON
     429       more than 30 requests in 60 seconds (rate_limit.cos_limiter), with Retry-After
@@ -187,6 +188,11 @@ async def cos(
         retry = max(1, int(wait + 0.999))
         raise HTTPException(status_code=429, detail=f"Rate limit exceeded: at most {cos_limiter.max_calls} requests per {int(cos_limiter.window)} seconds. Retry in {retry}s.",
                             headers={"Retry-After": str(retry)})
+    # The slot taken above is NOT given back for a blocked request: refunding it would let a probing caller test the screen without limit.
+    # IMMUNE SYSTEM (Doctrine Part 5.2): the prompt-injection screen, before ANY model call and before the try below (a 400 raised inside it would become a 502).
+    # A no-op while ENABLE_IMMUNE_SYSTEM is off (cos_gateway.immune_blocked).
+    if await cos_gateway.immune_blocked(query, request.user_tier):
+        raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
 
     started = time.monotonic()
     try:

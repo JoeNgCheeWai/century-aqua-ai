@@ -43,6 +43,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
 
@@ -347,6 +348,10 @@ async def start_boardroom(request: BoardroomRequest, x_internal_boardroom_key: s
         raise HTTPException(status_code=422, detail="query must not be blank.")
     if active_count() >= MAX_ACTIVE_JOBS:
         raise HTTPException(status_code=429, detail="The boardroom is busy with other sessions. Try again shortly.", headers={"Retry-After": "60"})
+    # IMMUNE SYSTEM (Doctrine Part 5.2): the prompt-injection screen, before a job is queued and before any model call: a blocked question never takes one of the MAX_ACTIVE_JOBS slots.
+    # A no-op while ENABLE_IMMUNE_SYSTEM is off (cos_gateway.immune_blocked). The full run screens again (orchestrate_request, execute=True): the second look is defence in depth.
+    if await cos_gateway.immune_blocked(request.query.strip(), REQUIRED_TIER):
+        raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
     _evict()
     job = Job(job_id=str(uuid.uuid4()), user_id=request.user_id, query=request.query.strip(), created_at=_now())
     boardroom_jobs[job.job_id] = job
