@@ -155,7 +155,7 @@ class TheRegistryAgreesWithTheLiveSystemTests(unittest.TestCase):
         offered = [cto_agent.tools.READ_TOOL_SPEC, cto_agent.diagnostics.TOOL_SPEC, cto_agent.cto_tools.SPEC, cto_agent.cto_tools.FEEDBACK_SPEC, cto_agent.cto_tools.RESEARCH_SPEC, cto_agent.cto_emergency_tools.SPEC, cto_agent.cto_emergency_tools.HOTFIX_SPEC, cto_agent.cto_emergency_tools.SANDBOX_SPEC, cto_agent.cto_emergency_tools.PR_SPEC, cto_agent.cto_emergency_tools.ROLLBACK_SPEC, *cto_agent.memory_tools.SPECS]
         self.assertEqual(list(reg.get_agent("cto").tools), [t["name"] for t in offered])
         self.assertEqual(reg.get_agent("dr_aqua").tools, ())
-        self.assertEqual(reg.get_agent("cso").tools, ())  # "the CSO has no tools" (cso_agent.py)
+        self.assertEqual(reg.get_agent("cso").tools, ("save_memory", "search_memory"))  # B-079: the CSO's only router-visible tools are the shared memory tools (its Tier 4 internal tools are added per request)
 
     def test_the_router_never_promises_more_than_the_cto_enforces(self):
         self.assertEqual(cos._LIMITS["routine_code"][0], cto_agent.ROUTINE_MAX_TOOL_ROUNDS)
@@ -305,14 +305,21 @@ class OtherTypesGetTheirOwnLimitsTests(unittest.TestCase):
         self.assertEqual(set(c["allowed_tools"]), set(c["tools_by_agent"]["cao"]) | set(c["tools_by_agent"]["coo"]))
         self.assertEqual(len(c["allowed_tools"]), len(set(c["allowed_tools"])))  # de-duplicated
 
-    def test_an_agent_with_no_tools_is_given_none_and_no_rounds(self):
-        c = cos.generate_execution_constraints("analytical", ["cso"])
+    def test_an_agent_whose_every_tool_is_switched_off_is_given_none_and_no_rounds(self):
+        c = cos.generate_execution_constraints("chitchat", ["cso"])  # memory is off for small talk, and the CSO's only tools are the memory tools
         self.assertEqual((c["allowed_tools"], c["max_tool_rounds"]), ([], 0))
+        self.assertEqual(c["disabled_tools"], ["save_memory", "search_memory"])
 
-    def test_a_scientific_task_has_no_rounds_the_full_token_cap_and_sonnet(self):
+    def test_an_analysis_may_recall_but_not_write_for_the_cso_too(self):
+        c = cos.generate_execution_constraints("analytical", ["cso"])
+        self.assertEqual((c["allowed_tools"], c["disabled_tools"]), (["search_memory"], ["save_memory"]))
+        self.assertEqual(c["max_tool_rounds"], 4)
+
+    def test_a_scientific_task_may_search_memory_but_not_save_and_keeps_the_full_token_cap_and_sonnet(self):
         c = cos.generate_execution_constraints("scientific", ["cso"])
-        self.assertEqual((c["max_tool_rounds"], c["max_output_tokens"], c["model_override"]), (0, 4000, "sonnet"))  # the CSO has no tools: nothing to loop on
-        self.assertEqual((c["allowed_tools"], c["disabled_tools"]), ([], []))  # the CSO's own tool tuple is empty, so there is nothing to allow or disable either
+        self.assertEqual((c["max_output_tokens"], c["model_override"]), (4000, "sonnet"))
+        self.assertEqual((c["allowed_tools"], c["disabled_tools"]), (["search_memory"], ["save_memory"]))  # B-079: a health diagnosis may recall, not write a durable lesson
+        self.assertEqual(c["max_tool_rounds"], 0)  # the router's scientific budget is recorded for the CSO, never enforced: its own loop is bounded by internal_rag_tools.MAX_TOOL_ROUNDS
 
     def test_no_selected_agent_means_zero_everything(self):
         c = cos.generate_execution_constraints("strategic", [])

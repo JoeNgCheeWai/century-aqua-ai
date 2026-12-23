@@ -676,7 +676,7 @@ class PromptAndIsolationTests(WithFakes):
         for needle in ("YOUR role", "CEO stated or confirmed", "never a guess", "Do not put secrets"):
             self.assertIn(needle, text, needle)
         self.assertNotIn("role", memory_tools.SAVE_SPEC["input_schema"]["properties"])  # the model cannot name a role to save under
-        self.assertEqual(memory_tools.SEARCH_SPEC["input_schema"]["properties"]["role_filter"]["enum"], ["CAO", "CTO", "COO", "CMO", "CEO"])
+        self.assertEqual(memory_tools.SEARCH_SPEC["input_schema"]["properties"]["role_filter"]["enum"], ["CAO", "CTO", "COO", "CMO", "CSO", "CEO"])
 
 
 if __name__ == "__main__":

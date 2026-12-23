@@ -8,10 +8,11 @@ AGENT MEMORY TOOL USAGE (Item 2 of 6 of the 2026-12-23 audit, backlog B-078): wh
   COO      ctl.with_memory                        same                                             same
   CMO      ctl.with_memory                        same (its image loop is exec_tools.tool_loop)    same
   CTO      ctl.with_memory                        offered by cto_agent._create_with_reader         SimpleNamespace(user_id, user_tier)
-  CSO      cso_agent._memory_block (notes)        NONE: no tool loop, "cso" is not a memory role   read only: outcome.user_id and ctl._tier_of
+  CSO      cso_agent._memory_block (notes)        offered by cso_agent's loop, run by ctl.handle   ExecOutcome(user_id, user_tier)   (B-079, resolved)
   Dr.Aqua  none                                   NONE: public, one plain call, takes no user      not applicable
 
-Sections 1 to 5 prove the first four rows. Section 6 PINS the three known gaps (CSO, Dr. Aqua, consultation sub-tasks): closing one needs an owner decision (SYSTEM_MANUAL 6.7).
+Sections 1 to 5 prove the executives with a tool loop (the CSO's own proof is tests/test_cso_memory_tools.py). Section 6 PINS the two decisions the owner kept: Dr. Aqua stays stateless (B-080)
+and consultation sub-tasks run with memory off (B-081). The CSO's gap (B-079) is closed: it holds both tools, and its borderline notes are reviewed by the COO and decided by the CEO.
 HONEST LIMIT: a scripted model proves code routes a tool call correctly; it cannot prove that a real model chooses to call a memory tool (a prompt is an instruction, not a gate).
 """
 
@@ -90,8 +91,8 @@ class Drive(unittest.TestCase):
 
 # ================================================================================================ 1. THE TOOLS ARE REGISTERED, OFFERED AND ASKED FOR
 class RegistrationTests(Drive):
-    def test_the_handler_serves_exactly_the_four_executives_that_have_a_tool_loop(self):
-        self.assertEqual(memory_tools.ROLES, ("cao", "coo", "cmo", "cto"))
+    def test_the_handler_serves_exactly_the_five_executives_that_have_a_tool_loop(self):
+        self.assertEqual(memory_tools.ROLES, ("cao", "coo", "cmo", "cto", "cso"))  # the CSO joined with B-079
         self.assertEqual(memory_tools.TOOL_NAMES, ("save_memory", "search_memory"))
 
     def test_cao_coo_and_cmo_list_both_memory_tools_once_and_last(self):
@@ -104,8 +105,8 @@ class RegistrationTests(Drive):
         for role in EXECUTIVES:
             self.assertTrue(set(memory_tools.TOOL_NAMES) <= set(self.offered(role)), role)
 
-    def test_the_routers_table_lists_them_for_the_four_loop_executives(self):
-        for role in ("cao", "coo", "cmo", "cto"):
+    def test_the_routers_table_lists_them_for_the_five_loop_executives(self):
+        for role in ("cao", "coo", "cmo", "cto", "cso"):
             self.assertTrue(set(memory_tools.TOOL_NAMES) <= set(agent_registry.get_agent(role).tools), role)
 
     def test_each_executives_prompt_tells_it_to_use_them(self):
@@ -278,9 +279,9 @@ class CtoTests(GuardedTestCase):
         set_tier.assert_called_once_with("internal")
 
 
-# ================================================================================================ 6. KNOWN GAPS, PINNED (each needs an owner decision: SYSTEM_MANUAL 6.7, backlog B-078)
-class CsoReadsMemoryButHasNoMemoryToolsTests(CsoCase):
-    """GAP 1. The CSO reads shared notes into its prompt (always enforcing) but has no search_memory or save_memory tool, and never writes."""
+# ================================================================================================ 6. THE TWO DECISIONS THE OWNER KEPT (SYSTEM_MANUAL 6.7, backlog B-080 and B-081)
+class CsoMemoryToolsAreWiredTests(CsoCase):
+    """B-079, RESOLVED. The CSO reads shared notes into its prompt (always enforcing) AND holds search_memory and save_memory (the full proof is tests/test_cso_memory_tools.py)."""
 
     def test_the_csos_read_is_its_own_memory_block_not_ctl_with_memory_and_it_carries_the_user_and_tier(self):
         block = mock.AsyncMock(return_value=("", 0))
@@ -292,15 +293,20 @@ class CsoReadsMemoryButHasNoMemoryToolsTests(CsoCase):
         set_tier.assert_called_once_with("enterprise")
         with_memory.assert_not_awaited()
 
-    def test_the_cso_offers_no_tool_even_when_asked_for_tools(self):
+    def test_the_cso_offers_no_tool_when_memory_is_off_even_when_asked_for_tools(self):
         _, calls = self.ask(VACCINE_QUERY, memory=False, audit=False, use_rag=False, user_id="u7", user_tier="enterprise", tools=True)
         self.assertNotIn("tools", calls[0])
 
-    def test_the_cso_is_not_a_memory_role_and_has_no_tool_in_either_registry(self):
-        self.assertNotIn("cso", memory_tools.ROLES)
-        self.assertEqual(exec_tools.tool_names("cso"), [])
-        self.assertEqual(agent_registry.get_agent("cso").tools, ())
-        self.assertNotIn("CSO", ctl.POLICY["roles"])  # the write gate would answer unknown_role
+    def test_a_real_conversation_offers_both_memory_tools_and_nothing_else(self):
+        _, calls = self.ask(VACCINE_QUERY, use_rag=False, user_id="u7", user_tier="enterprise")
+        self.assertEqual([t["name"] for t in calls[0]["tools"]], ["save_memory", "search_memory"])
+
+    def test_the_cso_is_a_memory_role_with_a_write_policy_and_both_tools_in_the_routers_table(self):
+        self.assertIn("cso", memory_tools.ROLES)
+        self.assertIn("CSO", memory_tools.MEMORY_ROLES)
+        self.assertEqual(exec_tools.tool_names("cso"), [])  # not one of exec_tools' three read-tool roles: its loop is cso_agent's own
+        self.assertEqual(agent_registry.get_agent("cso").tools, ("save_memory", "search_memory"))
+        self.assertEqual(ctl.POLICY["roles"]["CSO"], {"review": "coo", "escalate_to": "ceo", "bypass_salience": False})
 
 
 class DrAquaHasNoMemoryTests(unittest.TestCase):

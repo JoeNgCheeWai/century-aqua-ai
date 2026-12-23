@@ -11,7 +11,7 @@ live in their OWN namespace (PINECONE_NAMESPACE, default "executive_memory": see
 
 THE RULES, ALL IN CODE:
   * THE ROLE IS CODE'S. The model-facing save tool takes no ``role``: an executive saves under its own role and cannot save as another, or as the CEO.
-    (``save(role, ...)`` itself accepts CAO, CTO, COO, CMO or CEO, for code that is allowed to say so, such as a future CEO screen.)
+    (``save(role, ...)`` itself accepts CAO, CTO, COO, CMO, CSO or CEO, for code that is allowed to say so, such as a future CEO screen.)
   * SAVED ONCE. The vector id is a hash of role + title + insight (and, for a memory that belongs to a user, the owner first), so the same lesson is claimed once,
     atomically (a unique key), before any embedding is paid for. A failure after the claim releases it, so the lesson can be saved again.
   * PER USER (backlog B-054, Doctrine 7.3: episodic memory is filtered by user id). A memory belongs to ONE user (ExecutiveMemory.ownerId, and ``user_id`` in the vector's
@@ -49,8 +49,8 @@ logger = logging.getLogger(__name__)
 
 SAVE_TOOL, SEARCH_TOOL = "save_memory", "search_memory"
 TOOL_NAMES = (SAVE_TOOL, SEARCH_TOOL)
-ROLES = ("cao", "coo", "cmo", "cto")  # the executives that are given the tools (the CEO is a person: see the module note)
-MEMORY_ROLES = ("CAO", "CTO", "COO", "CMO", "CEO")  # the values a memory's role may have
+ROLES = ("cao", "coo", "cmo", "cto", "cso")  # the executives that are given the tools (the CEO is a person: see the module note; the CSO joined with backlog B-079)
+MEMORY_ROLES = ("CAO", "CTO", "COO", "CMO", "CSO", "CEO")  # the values a memory's role may have
 MEMORY_TYPE = "executive_memory"  # the metadata ``type`` of every memory vector
 # EPISTEMIC MEMORY (ExecutiveMemory.sourceType; backend/docs/epistemic_memory_design.md). Where a memory came from. CODE chooses it, never the model: save_memory has no argument for it,
 # and the model path always writes user_interaction (an executive's or a person's statement in chat). The other types are for code paths that know better (an ingest, a fetcher).

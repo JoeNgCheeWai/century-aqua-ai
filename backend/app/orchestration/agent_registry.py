@@ -74,8 +74,9 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
         "cto", ("code", "architecture", "debugging", "security", "devops"), "sonnet", "enterprise", 8,
         tools=("github_read_file", "diagnose_boardroom_session", "submit_plan_for_approval", "get_rejection_feedback", "research_tech_literature", "emergency_fetch", "propose_hotfix", "run_sandbox_tests", "create_emergency_pr", "rollback_hotfix", *_MEMORY),
     ),
-    # Fish health, pathology, vaccines, biosecurity and the scientific literature. No tools.
-    RegisteredAgent("cso", ("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"), "sonnet", "enterprise", 7),
+    # Fish health, pathology, vaccines, biosecurity and the scientific literature. Its only router-visible tools are the shared memory tools (B-079: it advises, it runs nothing);
+    # at Tier 4 it also holds the internal knowledge tools, which no executive lists here (they are added per request, see internal_rag_tools.offered).
+    RegisteredAgent("cso", ("fish_health", "pathology", "vaccinology", "biosecurity", "scientific_synthesis"), "sonnet", "enterprise", 7, tools=_MEMORY),
 )
 
 AGENT_REGISTRY: dict[str, RegisteredAgent] = {agent.agent_id: agent for agent in _AGENTS}

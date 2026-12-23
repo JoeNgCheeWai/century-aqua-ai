@@ -20,6 +20,8 @@ THE RULES, ALL IN CODE (the model is never the only gate)
 
 ``offered(role, user_tier)`` is what a tool loop ADDS to its list (like prediction_tools.offered): [] with no tier (every existing caller), so a caller that does not pass the tier is exactly what it was.
 ``run_tool_loop`` is the small bounded loop for the two agents that have none of their own (the CSO and the CoS). NEVER RAISES in a handler.
+``extra_tools`` / ``extra_handler`` (optional, B-079) let a caller add tools of its own to the same loop (the CSO's shared memory tools): the handler gets each tool_use block first and
+returns a tool_result, or None to leave it to this module. With neither given the loop is exactly what it was.
 """
 
 from __future__ import annotations
@@ -283,13 +285,14 @@ def handles(block: Any) -> bool:
     return getattr(block, "name", None) in TOOL_NAMES
 
 
-async def run_tool_loop(client: Any, role: str, user_tier: Any, *, model: str, max_tokens: int, system: Any, messages: list[dict], create: Any, **extra: Any) -> Any:
+async def run_tool_loop(client: Any, role: str, user_tier: Any, *, model: str, max_tokens: int, system: Any, messages: list[dict], create: Any,
+                        extra_tools: list[dict[str, Any]] | None = None, extra_handler: Any = None, **extra: Any) -> Any:
     """
     The bounded tool loop for an agent that has no loop of its own (the CSO, the CoS): one model call with this role's internal-RAG tools on offer, then at most MAX_TOOL_ROUNDS rounds of
     run-the-tools-and-ask-again, then one last call with the tools off. ``create`` is llm_cache.create (passed in so this module stays free of that import and tests can see every request).
-    With no tool on offer (not the internal tier, the switch off, a role with none) this is exactly ONE plain call. Returns the final response. NEVER catches the model's own errors.
+    With no tool on offer (not the internal tier, the switch off, a role with none, no ``extra_tools``) this is exactly ONE plain call. Returns the final response. NEVER catches the model's own errors.
     """
-    specs = offered(role, user_tier)
+    specs = [*(extra_tools or []), *offered(role, user_tier)]
     if not specs:
         return await create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages), **extra)
     common = {"model": model, "max_tokens": max_tokens, "system": system, "tools": specs, **extra}
@@ -301,6 +304,10 @@ async def run_tool_loop(client: Any, role: str, user_tier: Any, *, model: str, m
         results = []
         for block in response.content:
             if getattr(block, "type", None) != "tool_use":
+                continue
+            done = await extra_handler(block) if extra_handler is not None else None  # the caller's own tools first (None = not one of them)
+            if done is not None:
+                results.append(done)
                 continue
             args = getattr(block, "input", None)
             text, ok = await handle(role, getattr(block, "name", None), args if isinstance(args, dict) else {}, user_tier, counts)
