@@ -786,9 +786,9 @@ class ExistingTiersUntouchedTests(Tier4Case):
         self.assertIsNot(q._CODER, q._QWEN4)
 
     def test_the_cyber_defense_routing_modules_do_not_import_the_classifier(self):
-        from app.governance import claude_client, immune_routing, routing_optimizer
+        from app.governance import claude_client, immune_routing, immune_threshold_tuner
 
-        for module in (immune_routing, claude_client, routing_optimizer, cg):
+        for module in (immune_routing, claude_client, immune_threshold_tuner, cg):
             self.assertNotIn("tier4_classifier", {getattr(v, "__name__", "") for v in vars(module).values()}, module.__name__)
 
     def test_the_other_audit_actions_are_unchanged(self):

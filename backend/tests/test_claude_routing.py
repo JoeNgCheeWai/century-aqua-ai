@@ -33,7 +33,7 @@ from app.governance import immune_guardrails as g  # noqa: E402
 from app.governance import immune_routing as r  # noqa: E402
 from app.governance import qwen_client as q  # noqa: E402
 from app.governance import routing_audit as ra  # noqa: E402
-from app.governance.routing_optimizer import get_optimizer, reset_optimizer  # noqa: E402
+from app.governance.immune_threshold_tuner import get_optimizer, reset_optimizer  # noqa: E402
 from tests.test_qwen_routing import ATTACK, ENV as QWEN_ENV, PLAIN, TRIGGERED, FakeHaiku, FakeQwen, Recorder, verdict_text  # noqa: E402
 
 ENV = {**QWEN_ENV, "ENABLE_CLAUDE_ROUTING": "true", "ANTHROPIC_API_KEY": "test-anthropic-key"}

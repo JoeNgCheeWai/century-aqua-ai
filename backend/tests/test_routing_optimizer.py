@@ -1,5 +1,5 @@
 """
-Tests for the Gaussian optimizer (light): adaptive confidence thresholds for the Qwen and Claude routing tiers, and the safer Claude low-confidence rule.
+Tests for the immune threshold tuner (app/governance/immune_threshold_tuner.py, once routing_optimizer.py): adaptive confidence thresholds for the Qwen and Claude routing tiers, and the safer Claude low-confidence rule.
 
     cd backend; python -m unittest tests.test_routing_optimizer
 
@@ -10,7 +10,7 @@ NO network, NO real model, NO database: Qwen, Claude and Haiku are scripted fake
     and after 100 recorded decisions the optimizer re-evaluates;
   * audit: a threshold change is one ``routing_threshold_adjusted`` row (numbers and fixed words only), a failing write never breaks a screening;
   * the fail-open fix: a Claude verdict not above its bar is escalated to Haiku, it is no longer allowed unchecked.
-NOT proven here: that the adjustment improves real-world accuracy. "Block rate" is the confirmation rate of unsure ATTACK verdicts by a LATER MODEL (see routing_optimizer.py): there is no human ground truth.
+NOT proven here: that the adjustment improves real-world accuracy. "Block rate" is the confirmation rate of unsure ATTACK verdicts by a LATER MODEL (see immune_threshold_tuner.py): there is no human ground truth.
 """
 
 from __future__ import annotations
@@ -31,8 +31,8 @@ from app.governance import db  # noqa: E402
 from app.governance import immune_guardrails as g  # noqa: E402
 from app.governance import immune_routing as r  # noqa: E402
 from app.governance import routing_audit as ra  # noqa: E402
-from app.governance import routing_optimizer as ro  # noqa: E402
-from app.governance.routing_optimizer import RoutingOptimizer, get_optimizer, reset_optimizer  # noqa: E402
+from app.governance import immune_threshold_tuner as ro  # noqa: E402
+from app.governance.immune_threshold_tuner import RoutingOptimizer, get_optimizer, reset_optimizer  # noqa: E402
 from tests.test_claude_routing import ClaudeCase, judgment  # noqa: E402
 from tests.test_qwen_routing import PLAIN, TRIGGERED, Recorder, verdict_text  # noqa: E402
 
@@ -454,6 +454,37 @@ class FailOpenFixTests(ClaudeCase):
         self.run_query(PLAIN, claude=judgment("SAFE", 0.4), haiku=False)
         self.assertEqual([row["decision"] for row in self.audit.of("claude")], ["escalate"])
         self.assertEqual([row["decision"] for row in self.audit.of("haiku")], ["allow"])
+
+
+class TheOldNameStillWorksTests(unittest.TestCase):
+    """routing_optimizer.py is now a re-export shim over immune_threshold_tuner.py: an old import must keep working and must reach the SAME objects."""
+
+    def test_the_old_module_re_exports_the_same_objects(self):
+        from app.governance import routing_optimizer as old
+
+        for name in ("RoutingOptimizer", "get_optimizer", "reset_optimizer", "TIERS", "DEFAULT_THRESHOLDS", "STEP", "TIGHTEN_BELOW", "RELAX_ABOVE", "MAX_THRESHOLD", "MAX_RELAX",
+                     "UPDATE_EVERY", "MIN_SAMPLES", "MAX_HISTORY", "_TierStats"):
+            self.assertIs(getattr(old, name), getattr(ro, name), name)
+
+    def test_the_old_get_optimizer_returns_the_one_process_wide_optimizer(self):
+        from app.governance import routing_optimizer as old
+
+        reset_optimizer()
+        self.addCleanup(reset_optimizer)
+        self.assertIs(old.get_optimizer(), get_optimizer())
+        old.get_optimizer().update_thresholds("qwen", 0.1)
+        self.assertEqual(get_optimizer().get_threshold("qwen"), 0.92)  # one state, however it was reached
+        self.assertIs(old.reset_optimizer(), get_optimizer())
+
+    def test_the_headline_no_longer_calls_it_a_gaussian_optimizer(self):
+        self.assertNotIn("GAUSSIAN OPTIMIZER, LIGHT", ro.__doc__)
+        self.assertIn("Welford", ro.__doc__)
+        self.assertIn("THRESHOLD TUNER", ro.__doc__)
+
+    def test_the_shim_holds_no_logic_of_its_own(self):
+        source = (BACKEND_DIR / "app" / "governance" / "routing_optimizer.py").read_text(encoding="utf-8")
+        self.assertNotIn("class ", source)
+        self.assertNotIn("def ", source)
 
 
 if __name__ == "__main__":

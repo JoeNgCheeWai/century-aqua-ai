@@ -1,6 +1,6 @@
 """
 THE CHIEF OF STAFF'S COST TOOLS (COS ONLY): get_routing_cost_report(), adjust_routing_budget(model, new_daily_limit), disable_routing_tier(tier, reason, minutes). Step 4 of 4 of the hybrid cyber defense: they let the CoS
-see what the Immune System's model tiers cost and steer them, through cost_governance.py (budgets, the off switch) and routing_optimizer.py (thresholds). Every tool is async, NEVER RAISES and returns a dict.
+see what the Immune System's model tiers cost and steer them, through cost_governance.py (budgets, the off switch) and immune_threshold_tuner.py (thresholds). Every tool is async, NEVER RAISES and returns a dict.
 
     get_routing_cost_report()                         READ-ONLY: spend by model and period, what is left, the share of calls each model made today, and the optimizer's thresholds, statistics and adjustments.
     adjust_routing_budget(model, new_daily_limit)     qwen or claude only. 0 <= limit <= the all-models daily budget (DAILY_BUDGET_USD): the CoS can lower a tier or raise it up to that ceiling, never lift the ceiling.
@@ -27,7 +27,7 @@ from typing import Any
 
 from app.agents import execution_plan as plan_rules
 from app.agents import registry
-from app.governance import cost_governance, db, routing_optimizer
+from app.governance import cost_governance, db, immune_threshold_tuner
 
 logger = logging.getLogger(__name__)
 
@@ -119,14 +119,14 @@ async def _gates(caller: Any, tool: str, action: str, now: datetime, *, needs_ki
 # ------------------------------------------------------------------------------------------------ 1. the report (read-only)
 async def get_routing_cost_report(*, caller: str = ROLE) -> dict[str, Any]:
     """
-    READ-ONLY. {ok, generated_at, spend: cost_governance.get_spend_report(), call_share_today: {model: share of today's calls}, tier_distribution: the optimizer's decisions per tier, optimizer: routing_optimizer.get_stats(),
+    READ-ONLY. {ok, generated_at, spend: cost_governance.get_spend_report(), call_share_today: {model: share of today's calls}, tier_distribution: the optimizer's decisions per tier, optimizer: immune_threshold_tuner.get_stats(),
     thresholds_adjusted: how many times, message}. Or ok False (not_authorized). NEVER RAISES. It writes no audit row: it changes nothing.
     """
     try:
         if not caller_may_use(caller, REPORT_TOOL):
             return _answer(False, f"{_clean(caller, 20)} may not use {REPORT_TOOL}: only the Chief of Staff can.", None, "not_authorized")
         report = cost_governance.get_cost_governor().get_spend_report()
-        stats = routing_optimizer.get_optimizer().get_stats()
+        stats = immune_threshold_tuner.get_optimizer().get_stats()
         calls = {name: entry["calls_today"] for name, entry in report["models"].items()}
         total_calls = sum(calls.values())
         share = {name: (round(count / total_calls, 4) if total_calls else 0.0) for name, count in calls.items()}
