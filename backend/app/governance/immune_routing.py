@@ -33,7 +33,7 @@ TIER 3, CLAUDE (claude_client.py; OFF unless ENABLE_CLAUDE_ROUTING and ANTHROPIC
     Claude failed (timeout, error, unreadable reply)          the same: Haiku decides
 With the Claude tier off, an escalated message goes to Haiku exactly as it did with Qwen alone. Claude is not asked when Qwen is off or failed (that is the old path: Haiku only when a routing check fired).
 
-ADAPTIVE THRESHOLDS (routing_optimizer.py, in memory, per process): the two confidence bars above are not constants, they are ``get_optimizer().get_threshold("qwen" | "claude")``, read on each decision. Defaults 0.9 and 0.8; each
+ADAPTIVE THRESHOLDS (immune_threshold_tuner.py, in memory, per process): the two confidence bars above are not constants, they are ``get_optimizer().get_threshold("qwen" | "claude")``, read on each decision. Defaults 0.9 and 0.8; each
 moves one 0.02 step at a time, only inside a bounded range, from how often the tier's UNSURE attack verdicts were confirmed by a later tier (see that module for the exact definition and its limits). screen() records each
 message's tier verdicts with the FINAL outcome once the message is decided (a failed Qwen / Claude call, or a Haiku failure that leaves the outcome unknown, is not recorded), and every 100 recorded decisions the optimizer
 re-evaluates; each change is logged and written as an ``routing_threshold_adjusted`` audit row.
@@ -56,7 +56,7 @@ from typing import Any
 from app.governance import immune_normalize as _n
 from app.governance import claude_client, qwen_client, routing_audit
 from app.governance.cost_governance import HAIKU_COST_PER_CHECK_USD, get_cost_governor  # what each tier costs, and whether it may be called at all today
-from app.governance.routing_optimizer import get_optimizer  # the confidence bars of tiers 2 and 3 (defaults 0.9 and 0.8): a tier must be strictly ABOVE its bar to block or allow on its own
+from app.governance.immune_threshold_tuner import get_optimizer  # the confidence bars of tiers 2 and 3 (defaults 0.9 and 0.8): a tier must be strictly ABOVE its bar to block or allow on its own
 
 logger = logging.getLogger(__name__)
 
