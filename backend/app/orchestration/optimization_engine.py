@@ -55,6 +55,7 @@ from app.governance import gaussian_state_store as gss
 from app.governance import learned_state_store as default_state
 from app.orchestration import gaussian_optimizer as gauss
 from app.orchestration import memory_controller as mc
+from app.shared.utils import naive_utc
 
 logger = logging.getLogger(__name__)
 
@@ -108,20 +109,8 @@ def _whole(value: Any) -> int | None:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _naive_utc(moment: Any) -> datetime | None:
-    """A datetime (or ISO text) as naive UTC, which is how the database stores and returns times. None when it cannot be read."""
-    if isinstance(moment, str):
-        try:
-            moment = datetime.fromisoformat(moment.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if not isinstance(moment, datetime):
-        return None
-    return moment.astimezone(timezone.utc).replace(tzinfo=None) if moment.tzinfo else moment
-
-
 def _now(now: Any = None) -> datetime:
-    return _naive_utc(now) or datetime.now(timezone.utc).replace(tzinfo=None)
+    return naive_utc(now) or datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def meta_of(row: Any) -> dict[str, Any]:
@@ -164,7 +153,7 @@ def view_of(row: Any) -> dict[str, Any] | None:
         "agent": row.get("agentId"), "qt": query_type_of(meta), "tier": model_tier_of(meta), "rounds": rounds, "cap": cap, "hit_cap": hit_cap,
         "duration": _number(meta.get("duration_seconds")), "in_tokens": _whole(meta.get("input_tokens")), "out_tokens": _whole(meta.get("output_tokens")),
         "ok": status in (None, "success") and not hit_cap and stop != "max_tokens", "action": action if action in HUMAN_ACTIONS else None,
-        "when": _naive_utc(row.get("timestamp")),
+        "when": naive_utc(row.get("timestamp")),
     }
 
 
@@ -625,7 +614,7 @@ def harvest_observations(history: list[dict[str, Any]], after: datetime | None) 
     items: list[tuple[datetime, dict[str, Any]]] = []
     newest = after
     for row in history:
-        when = _naive_utc(row.get("timestamp")) if isinstance(row, dict) else None
+        when = naive_utc(row.get("timestamp")) if isinstance(row, dict) else None
         if when is None or (after is not None and when <= after):
             continue
         newest = when if newest is None or when > newest else newest
@@ -739,7 +728,7 @@ class OptimizationEngine:
             entry = self.store.load()["constraints"].get(query_type)
             if not isinstance(entry, dict) or entry.get("status") != "active":
                 return None
-            adopted = _naive_utc(entry.get("renewed_at") or entry.get("adopted_at"))
+            adopted = naive_utc(entry.get("renewed_at") or entry.get("adopted_at"))
             if adopted is None or _now(now) - adopted > timedelta(days=PARAMS_MAX_AGE_DAYS):
                 return None
             return copy.deepcopy(entry)
@@ -860,7 +849,7 @@ class OptimizationEngine:
             memory = (data["memory_config"].get(tier) or {}).get(query_type)
             if not isinstance(rag, dict) or rag.get("status") != "active":
                 return None
-            adopted = _naive_utc(rag.get("renewed_at") or rag.get("adopted_at"))
+            adopted = naive_utc(rag.get("renewed_at") or rag.get("adopted_at"))
             if adopted is None or _now(now) - adopted > timedelta(days=GAUSSIAN_MAX_AGE_DAYS):
                 return None
             return {"rag": copy.deepcopy(rag.get("params") or {}), "memory": copy.deepcopy((memory or {}).get("params") or {}), "confidence": rag.get("confidence"), "adopted_at": rag.get("adopted_at")}
@@ -882,7 +871,7 @@ class OptimizationEngine:
             if current_mode == "off":
                 return
             optimizer, shadow = self.gaussian, current_mode != "on"
-            observations, newest = harvest_observations(history, _naive_utc(optimizer.harvested_until()))
+            observations, newest = harvest_observations(history, naive_utc(optimizer.harvested_until()))
             report["harvested"] = len(observations)
             if not shadow and (observations or newest):
                 optimizer.record_batch(observations, harvested_until=newest)
@@ -968,7 +957,7 @@ class OptimizationEngine:
     def _regression(self, active: dict[str, Any], history: list[dict[str, Any]], query_type: str) -> str | None:
         """Did quality drop since this learned value was adopted? Looks ONLY at runs made after adoption (the history is newest first and may include older runs). Returns the
         reason to revert, or None. Too few new runs to judge is None: it neither confirms nor refutes."""
-        adopted = _naive_utc(active.get("adopted_at"))
+        adopted = naive_utc(active.get("adopted_at"))
         if adopted is None:
             return "the adoption time is unreadable, so the value cannot be checked"
         later = [v for v in self._views(history) if v["qt"] == query_type and v["when"] is not None and v["when"] > adopted]

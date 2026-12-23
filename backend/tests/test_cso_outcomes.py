@@ -33,6 +33,7 @@ from app.governance import admin_store, db, farm_outcome_store as store, farm_re
 from app.main import app  # noqa: E402
 from app.orchestration import memory_controller as mc  # noqa: E402
 from app.orchestration import optimization_engine as oe  # noqa: E402
+from app.shared.utils import naive_utc  # noqa: E402
 from tests.test_mission_control_api import DB_READY, LOCAL_URL, _sql  # noqa: E402
 
 URL = "/api/cso/upload_outcome"
@@ -506,7 +507,7 @@ class TheWholeLoopTests(WithDb):
         pid = self.controller.record_prediction("u1", f"{PRED_TAG} ammonia in {site} stays low", None, due, source, tier="enterprise", now=due - timedelta(days=10),
                                                 condition={"operator": "<", "threshold": 1.0, "unit": "mg/L"}, measurable_outcome=outcome, confidence_pct=90, agent_id="cao",
                                                 metric={"kind": "water_quality", "parameter": "ammonia", "site": site})
-        return pid, mc._naive_utc(self.controller.get_prediction(pid)["resolution_date"])
+        return pid, naive_utc(self.controller.get_prediction(pid)["resolution_date"])
 
     def row(self, pid):
         return prediction_store.get_prediction(pid)

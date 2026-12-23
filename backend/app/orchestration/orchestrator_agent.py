@@ -11,6 +11,7 @@ import uuid
 
 from app.agents.registry import AGENTS, PUBLIC_AGENTS, is_known, spec
 from app.governance.graphify_safeguards import validate_graphify_command
+from app.shared.constants import TIER_HIERARCHY, normalize_tier
 
 # ============================================================
 # COMPONENT 1: AGENT REGISTRY
@@ -26,7 +27,8 @@ FALLBACK_AGENT = "dr_aqua"
 if FALLBACK_AGENT not in PUBLIC_AGENTS or FALLBACK_AGENT in AGENTS:
     raise RuntimeError(f"orchestrator fallback agent {FALLBACK_AGENT!r} must be registered in PUBLIC_AGENTS only")
 
-TIER_HIERARCHY = {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4}
+# TIER_HIERARCHY (free < pro < enterprise < consultation < internal) and normalize_tier are defined ONCE, in app/shared/constants.py, and imported above: every existing
+# ``orchestrator_agent.TIER_HIERARCHY`` / ``orchestrator_agent.normalize_tier`` caller (and test) keeps working unchanged.
 # An agent whose min_tier is not a known tier is treated as unreachable (fail closed), never as free.
 _UNREACHABLE_LEVEL = len(TIER_HIERARCHY)
 
@@ -68,11 +70,6 @@ HIGH_RISK_PATTERNS = [
 def is_high_risk(query: str) -> bool:
     query_lower = query.lower()
     return any(pattern.search(query_lower) for pattern in HIGH_RISK_PATTERNS)
-
-def normalize_tier(user_tier: Any) -> str:
-    """Return a known tier name. Anything unrecognised fails closed to the lowest tier, 'free'."""
-    tier = user_tier.strip().lower() if isinstance(user_tier, str) else ""
-    return tier if tier in TIER_HIERARCHY else "free"
 
 # Query types that are only meaningful with a specific agent. If the user's tier cannot reach that agent,
 # an analytical query is downgraded to the fallback agent, but a strategic one is refused outright.
