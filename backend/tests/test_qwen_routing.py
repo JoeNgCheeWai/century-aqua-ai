@@ -31,7 +31,7 @@ from app.governance import immune_guardrails as g  # noqa: E402
 from app.governance import immune_routing as r  # noqa: E402
 from app.governance import qwen_client as q  # noqa: E402
 from app.governance import routing_audit as ra  # noqa: E402
-from app.governance.routing_optimizer import reset_optimizer  # noqa: E402
+from app.governance.immune_threshold_tuner import reset_optimizer  # noqa: E402
 
 PLAIN = "What is the survival rate in pond 3?"  # no strong rule, no routing trigger
 TRIGGERED = "Explain the system architecture"  # no strong rule; the keyword "system" would send it to Haiku

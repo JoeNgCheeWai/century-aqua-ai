@@ -9,7 +9,7 @@ every ALLOWED message would swamp them. The decisions that block still also writ
 What a row holds (``details``): tier (regex | qwen | claude | haiku), decision (block | allow | escalate | fallback | fail_open), confidence, the model's one-line reasoning (clipped, and it is MODEL TEXT: it can echo words of the
 message), the query length and a short hash (never the query), and for the Qwen tier the category, for the Claude tier the verdict and attack type, and for both whether the call failed, its latency and its ESTIMATED cost. GET /api/admin/audit shows this action's
 details as redacted: its key list (admin_store.DETAIL_KEYS) does not include it.
-A SECOND ACTION, ``routing_threshold_adjusted`` (record_threshold_change): one row each time routing_optimizer moves a tier's confidence threshold: tier, from, to, direction, block_rate, samples. Numbers and fixed
+A SECOND ACTION, ``routing_threshold_adjusted`` (record_threshold_change): one row each time immune_threshold_tuner moves a tier's confidence threshold: tier, from, to, direction, block_rate, samples. Numbers and fixed
 words only. Also redacted by GET /api/admin/audit, and not read by the COO's immune tools.
 A THIRD ACTION, ``tier4_routing_decision`` (record_tier4_decision): one row for each Tier 4 consultation routing decision of tier4_classifier.py (qwen4-max or claude-opus): tier "tier4_inference", model, reason,
 confidence, complexity_score, how it was decided (heuristic | model | fallback), the threshold, the query length and a short hash (never the query). The reason is built by code from signal names, never from model text.
@@ -36,7 +36,7 @@ from app.governance import claude_client, db, qwen_client
 logger = logging.getLogger(__name__)
 
 AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "immune_system", "immune_routing_decision", "RoutingDecision"
-THRESHOLD_ACTION, THRESHOLD_TARGET = "routing_threshold_adjusted", "RoutingThreshold"  # one row each time routing_optimizer moves a tier's confidence threshold
+THRESHOLD_ACTION, THRESHOLD_TARGET = "routing_threshold_adjusted", "RoutingThreshold"  # one row each time immune_threshold_tuner moves a tier's confidence threshold
 THRESHOLD_KEYS = ("tier", "from", "to", "direction", "block_rate", "samples")
 TIER4_ACTOR, TIER4_ACTION, TIER4_TARGET, TIER4_TIER = "tier4_classifier", "tier4_routing_decision", "Tier4Routing", "tier4_inference"
 TIER4_KEYS = ("tier", "model", "reason", "confidence", "complexity_score", "source", "threshold", "query_chars", "query_hash", "agent_role")

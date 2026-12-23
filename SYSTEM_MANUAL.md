@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.10
+- **Version:** 1.11
 - **Date:** December 23, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -57,7 +57,7 @@ Source of the laws: Doctrine 1.3. "Enforced by" lists code that exists. "Gap" sa
 | 4 | Audit-First: every agent action is logged | `governance/audit.py` (`AgentAuditLog`, `AgentState`), `AdminAuditLog` writers in `governance/*.py` and `agents/*_tools.py`, read API `api/admin/audit.py` | None (no flag disables auditing) | Most writes are best effort with a short timeout and a breaker (`memory/controller.py::_log`: 2 s timeout, 60 s cooldown). Fail-closed where it matters: no audit row, no decision (`agents/coo_emergency_tools.py`, `agents/cto_code_tools.py`, `agents/cos_cost_tools.py`) |
 | 5 | Governance-First: the COO is the sole approver | A person decides authorization requests: `api/authorization.py` (key `INTERNAL_COUNCIL_KEY` plus `X-Admin-Id`). COO delegation: `agents/operational_approval.py`. CEO-only triggers: `agents/exec_approval.py::ceo_gate`. Hotfix gate: `agents/coo_emergency_tools.py`. Documents: `governance/internal_rag_approval.py`. Boardroom reports and probation memories: CEO key (`api/boardroom.py`, `api/memory.py`) | `COO_AUTO_APPROVAL` (shipped `off`) | The COO is not the sole approver in code. With `COO_AUTO_APPROVAL` off the COO cannot approve or reject a task or a hotfix. A person (council key) decides, and a person merges every pull request. Detail in section 8 |
 | 6 | Graceful Degradation: a broken part must not crash the app | Startup hooks wrapped in `try/except` with lazy imports (`main.py::_start_scheduled_fetch_job`, `_start_proposal_automator`). "NEVER RAISES" helpers in `orchestration/*`, `governance/*`. Fail-closed security: `api/security.py::require_agent_active`, `require_internal_key` | `ENABLE_*` flags, `MEMORY_CONTROLLER_MODE=off`, `ORCHESTRATION_MEMORY=off` | Not uniform. `main.py::_start_optimization_job` has no `try/except`. The immune screen fails OPEN (a failed Haiku check lets the message through): `immune_guardrails.py::_ask_model` |
-| 7 | Learning: improve from every interaction | `orchestration/optimization_engine.py::run_learning_job` (24 h), `orchestration/memory_controller.py` (predictions, source weights, rules), `governance/routing_optimizer.py` (immune thresholds), `memory/controller.py::calibrate` | `ORCHESTRATION_OPTIMIZER` (off, shadow, on), `ORCHESTRATION_OPTIMIZER_SCHEDULE`, `ORCHESTRATION_MEMORY`, `MEMORY_CONTROLLER_MODE` | The loop needs measured outcomes; with none, predictions stay open and expire after 60 days. Immune thresholds are per process and reset on restart |
+| 7 | Learning: improve from every interaction | `orchestration/optimization_engine.py::run_learning_job` (24 h), `orchestration/memory_controller.py` (predictions, source weights, rules), `governance/immune_threshold_tuner.py` (immune thresholds), `memory/controller.py::calibrate` | `ORCHESTRATION_OPTIMIZER` (off, shadow, on), `ORCHESTRATION_OPTIMIZER_SCHEDULE`, `ORCHESTRATION_MEMORY`, `MEMORY_CONTROLLER_MODE` | The loop needs measured outcomes; with none, predictions stay open and expire after 60 days. Immune thresholds are per process and reset on restart |
 
 ### 1.1 The Executive Constitution (what the code really injects)
 
@@ -76,7 +76,7 @@ Sources: `agents/gatekeeper.py`, `agents/base_constitution.py`, `agents/dr_aqua_
 | Brain | ✅ Agent team: Dr. Aqua, CAO, COO, CTO, CMO, CSO, CoS | `agents/registry.py`, `agents/{cao,coo,cto,cmo,cso,cos}_agent.py`, `agents/dr_aqua.py`, `agents/base_constitution.py` | Each executive for its own domain |
 | Heart | ✅ CTO Emergency Response Team (triage, hotfix, sandbox, COO gate, PR, rollback). Approval needs `COO_AUTO_APPROVAL` on (shipped off) | `agents/cto_emergency_tools.py`, `agents/hotfix_support.py`, `agents/hotfix_io.py`, `agents/hotfix_git.py`, `agents/sandbox_runner.py`, `agents/coo_emergency_tools.py` | CTO (COO decides) |
 | Digestive system / Metabolism | ✅ Knowledge fetchers, RAG ingestion, tech literature | `rag/*.py`, `orchestration/fetch_scheduler.py`, `orchestration/fetch_orchestrator.py`, `backend/scripts/sustainable_fetcher.py`, `governance/tech_literature_ingest.py`, `agents/knowledge_queue.py` | COO (fetch queue and prioritizer), CTO (tech literature) |
-| Immune system | 🚧 Hybrid defense, built. Baseline (Tier 1 regex + Tier 4 Haiku fail-safe) declared ON in `render.yaml` (`ENABLE_IMMUNE_SYSTEM=true`); Qwen and Claude tiers declared off | `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/immune_review.py` | CTO (Cyber Defender), COO (oversight tools), CoS (cost tools, not offered to a model) |
+| Immune system | 🚧 Hybrid defense, built. Baseline (Tier 1 regex + Tier 4 Haiku fail-safe) declared ON in `render.yaml` (`ENABLE_IMMUNE_SYSTEM=true`); Qwen and Claude tiers declared off | `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/immune_threshold_tuner.py`, `governance/cost_governance.py`, `governance/immune_review.py` | CTO (Cyber Defender), COO (oversight tools), CoS (cost tools, not offered to a model) |
 | Nervous system | ✅ Chief of Staff orchestrator plus the two memory controllers | `orchestration/chief_of_staff.py`, `orchestration/parallel_executor.py`, `orchestration/shared_context.py`, `orchestration/synthesizer.py`, `orchestration/llm_executor.py`, `orchestration/memory_controller.py`, `memory/controller.py`, `orchestration/optimization_engine.py` | CoS |
 | Consciousness layer | 🚧 Tone and audience adaptation (flags off), language guard (always on for CAO, COO, CMO, CTO) | `orchestration/conscious_layer.py`, `orchestration/sentiment_detector.py`, `orchestration/tone_adjuster.py`, `orchestration/feedback_tracker.py`, `governance/tone_polisher.py`, `agents/language_guard.py`, `prompts/communication_protocol.py` | CoS (layer), all executives (guard) |
 | Memory | 🚧 Four layers, partly wired (section 6) | `memory/controller.py`, `orchestration/memory_controller.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `governance/prediction_store.py`, `governance/learned_state_store.py`, `rag/knowledge_retriever.py` | COO reviews and promotes, CoS governs |
@@ -250,7 +250,7 @@ Sources: `orchestration/chief_of_staff.py`, `orchestration/agent_registry.py`, `
 - **Failure cooldown:** after a database failure the store does not ask again for 60 seconds (`FAILURE_COOLDOWN_SECONDS`), so a down database never adds its connect timeout to a request. Reads are cached for 15 seconds. A missing table logs one warning naming the migration. The store never raises into a request.
 - **The watermark:** it is written in the same transaction as the observations it covers, so it never runs ahead of them. If that write fails, neither is stored in Postgres, the file carries both together, and nothing is counted twice.
 - **Turning the flag on does not import an existing JSON file.** Postgres starts empty, which reads as "nothing learned yet". Turning it off again serves whatever the files hold. A change made while only the file was in use stays invisible once Postgres is back (Postgres is the authority).
-- **Not done in Part 1, on purpose:** `chunk_size` (acts at ingestion) and `decay_rate` (acts in consolidation) are tuned and stored but still not applied per request. Dr. Aqua and CSO outcome intake are untouched. `governance/routing_optimizer.py` (immune thresholds, section 7.2) stays a separate optimizer.
+- **Not done in Part 1, on purpose:** `chunk_size` (acts at ingestion) and `decay_rate` (acts in consolidation) are tuned and stored but still not applied per request. Dr. Aqua and CSO outcome intake are untouched. `governance/immune_threshold_tuner.py` (immune thresholds, section 7.2) stays a separate optimizer.
 - **Rollback:** set the flag to `false` (or unset it). No deploy, no data change. The tables can stay.
 - **Tests (Part 1):** `tests/test_gaussian_state_store.py` (88 tests, 5 of them on the real LOCAL database only), plus the existing `tests.test_gaussian_optimizer` and `tests.test_optimization_engine`.
 
@@ -386,11 +386,11 @@ The live registry is the roster. `tests/test_chief_of_staff.py` fails if the rou
 
 | Module | Optimizes | Method | State |
 |---|---|---|---|
-| `governance/routing_optimizer.py` (immune threshold tuner) | Qwen (0.90) and Claude (0.80) confidence thresholds | Welford mean and variance, then a fixed 0.02 step. Its headline says "GAUSSIAN OPTIMIZER, LIGHT", but there is no Gaussian process in it | In memory, per process |
+| `governance/immune_threshold_tuner.py` (immune threshold tuner; formerly `routing_optimizer.py`) | Qwen (0.90) and Claude (0.80) confidence thresholds | Welford mean and variance, then a fixed 0.02 step. No Gaussian process (its old headline, "Gaussian optimizer, light", was misleading) | In memory, per process |
 | `orchestration/gaussian_optimizer.py` (RAG parameter optimizer) | `top_k`, `chunk_size`, `similarity_threshold`, `salience_threshold`, `decay_rate` | Two Gaussian processes (RBF kernel) | JSON file, or Postgres with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` |
 | `orchestration/optimization_engine.py` (learning engine) | Tool-round caps, model downgrades, source reliability | Rule-of-three tail risk and quality gates. Hosts the RAG optimizer and runs the 24-hour job | JSON file plus Postgres (`PgParamStore`) |
 
-They share no code. They stay separate (merging would make `governance` import from `orchestration`). Renaming the first one is B-076.
+They share no code. They stay separate (merging would make `governance` import from `orchestration`). The first was renamed from `routing_optimizer.py` to `immune_threshold_tuner.py` in B-076; `routing_optimizer.py` remains as a re-export shim so old imports still work. New code imports the new name. The class (`RoutingOptimizer`) and functions (`get_optimizer`, `reset_optimizer`) keep their names.
 
 **Shared utilities (`app/shared`, Phase 1, B-075)**
 
@@ -400,7 +400,7 @@ They share no code. They stay separate (merging would make `governance` import f
 - `app/shared` imports nothing from the rest of `app` (a test pins this). Tests: `tests/test_shared_helpers.py`.
 - No gate, mode function or threshold changed in Phase 1.
 
-Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `agents/registry.py`, `orchestration/agent_registry.py`, `governance/routing_optimizer.py`, `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `shared/utils.py`, `shared/constants.py`, `tests/test_shared_helpers.py`, `render.yaml`.
+Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `agents/registry.py`, `orchestration/agent_registry.py`, `governance/immune_threshold_tuner.py`, `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `shared/utils.py`, `shared/constants.py`, `tests/test_shared_helpers.py`, `render.yaml`.
 
 ## 7. Immune System
 
@@ -445,7 +445,9 @@ query
 - Red team: `backend/scripts/red_team_immune_system.py` with 38 prompts in `governance/red_team_prompts.py` (34 attacks that must be blocked, 4 benign controls that must pass). Run by hand. Nothing schedules it.
 - Secret audit: `backend/scripts/audit_secrets.py`. Run by hand.
 
-### 7.2 Adaptive thresholds ("Gaussian optimizer"): `governance/routing_optimizer.py`
+### 7.2 Adaptive thresholds (immune threshold tuner): `governance/immune_threshold_tuner.py`
+
+Formerly `governance/routing_optimizer.py` (still importable: it is a re-export shim). It uses Welford running statistics and a fixed step. It is NOT a Gaussian process.
 
 | Item | Value (constant in file) |
 |---|---|
@@ -455,10 +457,10 @@ query
 | Step | 0.02 (`STEP`). Rate below 0.85 raises the bar (tighten). Rate above 0.95 lowers it (relax). 0.85 to 0.95 inclusive: no change |
 | Bounds | Never below the default minus 0.05 (`MAX_RELAX`), never above 0.99 (`MAX_THRESHOLD`). So Qwen 0.85 to 0.99, Claude 0.75 to 0.99 |
 | History | Last 50 changes (`MAX_HISTORY`), each also written as audit action `routing_threshold_adjusted` |
-| Limits | In memory, per process: a restart resets to the defaults. No ground truth (a later MODEL agreeing is not a human). "Gaussian" is only the running mean and variance kept per tier; the adjustment is a fixed step |
+| Limits | In memory, per process: a restart resets to the defaults. No ground truth (a later MODEL agreeing is not a human). The running mean and variance kept per tier (Welford) are statistics only; the adjustment is a fixed step, not a fitted distribution |
 
 - Doctrine 16.8 advice to lower the thresholds to cure false positives is wrong for this code. A tier's ATTACK verdict becomes final once confidence is above the bar, so LOWERING the bar blocks more. To send borderline cases onward, raise the bar, or fix the regex rule that fired (read the audit row's `tier`).
-- The second "Gaussian optimizer", `orchestration/gaussian_optimizer.py`, is a different thing: it tunes RAG and memory parameters (`top_k`, `similarity_threshold`, `salience_threshold`) per tier and query type, with `MIN_OBSERVATIONS` 20 and a 0.90 confidence bar, for pro, enterprise and consultation. State file `backend/var/gaussian_optimizer.json` (ephemeral on Render), or Postgres when `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` is on (section 5.5). It is still a different optimizer from `routing_optimizer.py`: they share nothing.
+- The Gaussian optimizer, `orchestration/gaussian_optimizer.py` (the only one that uses Gaussian processes), is a different thing: it tunes RAG and memory parameters (`top_k`, `similarity_threshold`, `salience_threshold`) per tier and query type, with `MIN_OBSERVATIONS` 20 and a 0.90 confidence bar, for pro, enterprise and consultation. State file `backend/var/gaussian_optimizer.json` (ephemeral on Render), or Postgres when `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` is on (section 5.5). It is a different optimizer from `immune_threshold_tuner.py`: they share nothing.
 
 ### 7.3 Circuit breakers and budget caps
 
@@ -495,7 +497,7 @@ query
 - A blocked request on `/api/cos` or `/api/cso` still uses its rate-limit slot, on purpose, so probing the screen is not free. `/api/cao`, `/api/coo` and `/api/cmo` have no rate limit.
 - LIMITS: it reads the QUERY only, not the history or the caller's context. NOT wired: `/api/dr_aqua` (public), `/api/cto`, `/api/orchestrate/execute`, `/api/orchestrate/consult`, `/api/council`. A full run (`execute=True`) screens again, so `/api/boardroom` and an escalated `/api/cos` are looked at twice. Tests: `tests/test_immune_endpoint_screen.py`.
 
-Sources: `api/cos_gateway.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/routing_audit.py`, `governance/red_team_prompts.py`, `orchestration/gaussian_optimizer.py`, `api/security.py`, `agents/council.py`, `api/boardroom.py`, `governance/rate_limit.py`, `backend/.env.example`.
+Sources: `api/cos_gateway.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/qwen_client.py`, `governance/claude_client.py`, `governance/immune_threshold_tuner.py`, `governance/cost_governance.py`, `governance/routing_audit.py`, `governance/red_team_prompts.py`, `orchestration/gaussian_optimizer.py`, `api/security.py`, `agents/council.py`, `api/boardroom.py`, `governance/rate_limit.py`, `backend/.env.example`.
 
 ## 8. Governance & Approval
 
@@ -1022,7 +1024,7 @@ SYMPTOM: a legitimate query is refused with "This request was stopped by the pla
 │       RAISE that tier's bar so borderline messages go to the next tier. Do NOT lower it: lowering makes the tier decide more often, so it blocks more.
 │       Doctrine 16.8 advises lowering the thresholds; that is wrong for this code (section 7.2).
 ├─ CHECK: the current thresholds
-│  └─ governance/routing_optimizer.py: get_optimizer().get_stats() (thresholds, defaults, history). In memory, reset on restart.
+│  └─ governance/immune_threshold_tuner.py: get_optimizer().get_stats() (thresholds, defaults, history). In memory, reset on restart.
 │       Qwen moves between 0.85 and 0.99, Claude between 0.75 and 0.99, 0.02 per step.
 └─ CHECK: the opposite problem (attacks getting through)
    ├─ IF Haiku fails: the screen FAILS OPEN. The log says "immune_guardrails: the model check failed (...); failing open". Fix the cause (key, timeout, model id).
@@ -1096,7 +1098,7 @@ SYMPTOM: tests pass in isolation but fail in the full run
    ENABLE_QWEN_ROUTING and QWEN_MODEL in the local .env made 34 tests fail. Blank them for the run, then A/B against origin/main before calling anything a regression.
 ```
 
-Sources: `main.py`, `api/security.py`, `api/cos_gateway.py`, `agents/exec_tools.py`, `agents/cto_agent.py`, `agents/cmo_agent.py`, `agents/operational_approval.py`, `orchestration/proposal_automator.py`, `orchestration/fetch_scheduler.py`, `orchestration/chief_of_staff.py`, `orchestration/llm_executor.py`, `orchestration/optimization_engine.py`, `memory/controller.py`, `orchestration/memory_controller.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/routing_optimizer.py`, `governance/cost_governance.py`, `governance/db.py`, `agents/llm_cache.py`, `agents/council.py`, `api/memory.py`, `backend/Dockerfile`, `render.yaml`.
+Sources: `main.py`, `api/security.py`, `api/cos_gateway.py`, `agents/exec_tools.py`, `agents/cto_agent.py`, `agents/cmo_agent.py`, `agents/operational_approval.py`, `orchestration/proposal_automator.py`, `orchestration/fetch_scheduler.py`, `orchestration/chief_of_staff.py`, `orchestration/llm_executor.py`, `orchestration/optimization_engine.py`, `memory/controller.py`, `orchestration/memory_controller.py`, `governance/immune_guardrails.py`, `governance/immune_routing.py`, `governance/immune_normalize.py`, `governance/immune_threshold_tuner.py`, `governance/cost_governance.py`, `governance/db.py`, `agents/llm_cache.py`, `agents/council.py`, `api/memory.py`, `backend/Dockerfile`, `render.yaml`.
 
 ## 13. File Map
 
@@ -1108,7 +1110,7 @@ Differences from Doctrine Appendix B (current reality):
 |---|---|
 | `agents/ceo_agent.py` is the CEO agent | A tool surface only. Nothing imports it |
 | `security/immune_routing.py`, `security/qwen_client.py`, `security/claude_client.py` | There is no `security/` folder. The immune code is in `governance/` |
-| `governance/routing_optimizer.py` and `orchestration/gaussian_optimizer.py` as one thing | Two different optimizers (section 7.2) |
+| `governance/routing_optimizer.py` (now `immune_threshold_tuner.py`) and `orchestration/gaussian_optimizer.py` as one thing | Two different optimizers (section 7.2) |
 | `orchestration/memory_controller.py (749 lines)` and `memory/controller.py (964 lines)` | The Doctrine counted non-blank lines (964 was `memory/controller.py` before PR #94). Today: 752 and 1034 non-blank lines (863 and 1218 total). The tree below shows TOTAL lines |
 | `api/cos.py`, `api/cos_gateway.py` only | 39 API modules, including `memory.py`, `boardroom.py`, `dr_aqua.py` and the `admin/` package |
 | `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
@@ -1263,6 +1265,7 @@ backend/app/
     immune_normalize.py  (163)  Text normalisation (look-alikes, leetspeak, base64) and extra strong rules
     immune_review.py  (135)  Immune oversight read side for the COO
     immune_routing.py  (270)  Which messages reach which immune tier (Qwen, Claude, Haiku)
+    immune_threshold_tuner.py  (187)  Adaptive confidence thresholds for immune tiers 2 and 3 (Welford statistics, fixed step; was routing_optimizer.py)
     ingestion_audit_store.py  (96)  IngestionAudit reads and writes
     internal_rag_access.py  (50)  Access control for the internal RAG (tier 4 only)
     internal_rag_approval.py  (313)  Walled Garden approval workflow (in-memory proposals)
@@ -1275,7 +1278,7 @@ backend/app/
     rate_limit.py  (135)  Sliding-window limiters (cross-check pairs, Dr. Aqua)
     red_team_prompts.py  (138)  38 adversarial and benign prompts for the red teamer
     routing_audit.py  (257)  Audit rows for routing tiers, thresholds, tier 4, internal RAG
-    routing_optimizer.py  (185)  Adaptive confidence thresholds for immune tiers 2 and 3
+    routing_optimizer.py  (11)  Backward-compatibility shim: re-exports immune_threshold_tuner.py (old imports keep working)
     scenario_audit.py  (69)  Audit trail for scenario runs
     scoring.py  (127)  Automatic constitutional score (1 to 100)
     strategic_framework.py  (141)  Looks up curated Sun Tzu and Mohist principles (strategic_principles namespace) by meaning
@@ -1416,7 +1419,7 @@ References are PR numbers and short hashes from `git log origin/main` (squash me
 | Persist the proposal store (`_PROPOSALS` is in memory) | `governance/internal_rag_approval.py` |
 | Add `orchestration_plan` to `admin_store.DETAIL_KEYS` so its cost shows in `GET /api/admin/audit` | Section 10.4 |
 | Wrap `main.py::_start_optimization_job` in `try/except`; configure logging once at startup | Sections 1 (Law 6) and 12.6 |
-| Persist immune thresholds and statistics (reset on restart) | `governance/routing_optimizer.py` |
+| Persist immune thresholds and statistics (reset on restart) | `governance/immune_threshold_tuner.py` |
 | Decide fail-closed versus a degraded mode when the immune screen cannot run | Doctrine Review D4 |
 | Route fetched web content through COO review, or record it as an exception to Law 5 | Doctrine Review C4 |
 | Screen what is still unscreened (`/api/dr_aqua`, `/api/cto`, `/api/orchestrate/*`, `/api/council`) and the history and context of every endpoint | Section 7.4 |
@@ -1513,6 +1516,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-23 | 1.11 | branch `refactor/immune-threshold-tuner-phase2` (hash `TODO: verify` after commit) | Backlog B-076, Phase 2 of the duplicate audit: `governance/routing_optimizer.py` renamed to `governance/immune_threshold_tuner.py`, because its old headline ("Gaussian optimizer, light") was wrong: it uses Welford statistics and a fixed step, not a Gaussian process. The old path is a re-export shim, so nothing that imported it breaks. Direct imports updated in `immune_routing.py`, `agents/cos_cost_tools.py` and five test files. No logic changed; one log line prefix changed (`routing_optimizer:` to `immune_threshold_tuner:`). Updated 0.2 (version), 3.1, 5.5, 6.6, 7, 7.2, 12, 13, 14.3. Not merged when written |
 | 2026-12-23 | 1.10 | branch `refactor/shared-helpers-phase1` (hash `TODO: verify` after commit) | Backlog B-075, Phase 1 of the duplicate audit: new package `app/shared` (`utils.naive_utc`, `constants.TIER_HIERARCHY` with `TIERS`, `normalize_tier`, `tier_level`). Three private `_naive_utc` copies and four copies of the tier ladder now use it (`memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `orchestration/agent_registry.py`); every old name still works. No gate, threshold or `mode()` changed. New section 6.6 (layers, not duplicates); updated 3.2 and 13. New test file `tests/test_shared_helpers.py`. Not merged when written |
 | 2026-12-22 | 1.9 | `d6b4ece` | Immune system flags and endpoint screening (branch `feat/immune-system-screening`, commits `9b68a7d` and `d6b4ece`). `render.yaml` now declares `ENABLE_IMMUNE_SYSTEM="true"`, `ENABLE_QWEN_ROUTING="false"` and `ENABLE_CLAUDE_ROUTING="false"` on both services (the owner states the production dashboard already has the master switch on: `TODO: verify`, B-067). `cos_gateway.immune_blocked` screens the query on `/api/cos`, `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `/api/boardroom` before any model call (a block is a 400); new section 7.4. Clarified that Tier 4 Haiku is a fail-safe that runs when a routing trigger fires, not a check on every message, and that with Qwen and Claude off no `immune_routing_decision` row is written. Updated 0.2 (version), 2 (organ map), 5 (callers and 5.2), 7, 9.4, 12.4, 13 (line counts), 14.1, 14.2 and 14.3. Documentation only in this commit: no code changed. Not merged to `main` when written, so none of this is live until merge and deploy |
 | 2026-12-20 | 1.8 | `913bca1` | Backlog B-073, Part 3 of the Audited Documentation Automator (same flag `ENABLE_DOC_AUTOMATOR`, no new variable, NO new token): an APPROVED draft now becomes a branch `docs/auto-sync-pr-<n>`, a commit per document and a pull request into the default branch, then the audit row `doc_update_committed` (`original_pr_number`, `doc_pr_url`, `commit_hash`, on `DETAIL_KEYS`, no free text, so the guard exemption stays at three pairs). New `orchestration/doc_gitops.py` (reads both documents raw at the default branch's tip, checks every anchor against the real text, refuses anything but additions, writes nothing until the text is ready, stops at the first failure) and `doc_automator.commit_draft` (only an `approved` draft; a failure is logged and the draft becomes `failed`; the run never crashes). `doc_proposal_store` gains `committed`, `failed`, `mark_committed`, `mark_failed`. **`agents/tools.py` (a protected file, changed by a person-reviewed PR):** `github_create_branch`, `github_write_file` and `github_open_pr` gain the opt-in keyword `doc_sync=True`; with it the branch must be exactly `docs/auto-sync-pr-<1 to 9 digits>` and only the two documents may be written; without it nothing changes (owner decision A1). `github_write_file` gains `max_bytes` (default unchanged at 40 KB; only a `doc_sync` write of the two documents may go up to 400 KB, because the manual is about 190 KB; owner decision B1); `execution_plan.check_content` gains a `max_bytes` parameter with the same default. **Line endings (owner decision C1):** `main` stores both documents with LF, so they are committed with the line endings they already have; `ensure_crlf` exists and is tested but the commit path does not force CRLF into an LF file. `GITHUB_PAT` now needs Contents and Pull requests read/write for this. Updated 8.7, 9 (`GITHUB_PAT`), 13, 14.2 and the audit action list; `render.yaml` and `backend/.env.example` comments only. New test file `tests/test_doc_gitops.py` (57); `test_doc_automator.py` and `test_doc_review.py` updated for the new final step. Proven on a fake GitHub only |
