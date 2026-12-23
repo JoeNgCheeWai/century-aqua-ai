@@ -490,7 +490,7 @@ class FakeWorld:
 
     async def query(self, embedding, top_k=5, *, namespace="", metadata_filter=None):
         flt = dict(metadata_filter or {})
-        kind = "memory" if "type" in flt else "tagged" if "domain" in flt else "general"
+        kind = "memory" if "type" in flt or "$and" in flt else "tagged" if "domain" in flt else "general"  # the memory filter is an $and of type, role and user (B-054)
         self.searches.append((kind, flt, top_k))
         if kind != "memory" and self.fail_library:
             raise vector_db.VectorDBError("Pinecone query failed: boom")

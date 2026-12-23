@@ -223,7 +223,7 @@ Two paths share one Pinecone index and one OpenAI embedding model. They are kept
 | Timeout | `RAG_TIMEOUT_SECONDS` = 20.0 (line 25) | Constant. On timeout or any error it returns an empty result and the agent answers without context (it never raises). |
 | Format | `_format_matches` (55): label, file, type, page, section, relevance score; `_clean_excerpt` stops text forging the `<<<` and `>>>` delimiters; auto-sourced pages are labelled "PUBLIC LITERATURE, not Century Aqua data"; `format_sources_note` lists what was retrieved | n/a |
 
-**Memory path (kept separate).** Executive memory uses the same index in its own namespace (`vector_db.memory_namespace`, default `executive_memory`) with `top_k` = `memory_tools.TOP_K` = 3 and a role filter (`memory_tools.search`, line 406). The memory controller adds `read.min_hit_score` 0.25 and `max_age_days` 365 (`judge_hit`, 301), shadow-gated.
+**Memory path (kept separate).** Executive memory uses the same index in its own namespace (`vector_db.memory_namespace`, default `executive_memory`) with `top_k` = `memory_tools.TOP_K` = 3 and a metadata filter built by `memory_tools.memory_filter`: `type` = `executive_memory`, an optional `role`, and (B-054) `user_id` in the caller's id and `pool`, or no `user_id` at all (memories saved before per-user isolation, which are the shared pool's). Another user's memory is never returned (`memory_tools.search`). The memory controller adds `read.min_hit_score` 0.25 and `max_age_days` 365 (`judge_hit`, 301), shadow-gated.
 
 ### 4.3 Are the retrieval parameters fixed or tunable?
 

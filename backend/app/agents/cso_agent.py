@@ -260,7 +260,8 @@ async def _memory_block(query: str, outcome: Any) -> tuple[str, int]:
         hooks = memory_controller._Hooks(True, outcome)  # installed the way memory_controller.handle installs it, but always enforcing (see above)
         token = memory_tools.set_hooks(hooks)
         try:
-            found = await memory_tools.search(query)
+            # B-054: this user's own notes plus the shared pool, never another user's. No user (or the internal tier) reads the pool only.
+            found = await memory_tools.search(query, None, memory_tools.owner_for(getattr(outcome, "user_id", None), memory_controller._tier_of(outcome)))
         finally:
             memory_tools.reset_hooks(token)
         if not found.ok:
@@ -339,7 +340,7 @@ async def get_cso_result(
     sources: list = []
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     notes = 0
-    outcome = exec_tools.ExecOutcome(AGENT_ID)
+    outcome = exec_tools.ExecOutcome(AGENT_ID, user_id=who)  # B-054: the user rides on the outcome, as for the other executives, so the memory search is scoped to them
     model_id: str | None = None
     redirected = is_pure_engineering(query)
     if redirected:  # a farm-engineering question is the CAO's: answered from code, with no model call, no RAG, no memory and no cost

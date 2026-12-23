@@ -107,7 +107,7 @@ class WriteGateUserTierTests(unittest.TestCase):
 
     def test_a_pro_or_higher_user_can_write(self):
         for tier in ("pro", "enterprise", "consultation", "internal"):
-            self.assertEqual(self.gate(user_tier=tier).action, "accept", tier)
+            self.assertEqual(self.gate(user_tier=tier, user_id="user_1").action, "accept", tier)  # B-054: on a per-user tier a write needs a user (see test_memory_user_isolation)
 
     def test_an_unrecognised_tier_cannot_write(self):
         self.assertEqual(self.gate(user_tier="platinum").reasons, ["tier"])

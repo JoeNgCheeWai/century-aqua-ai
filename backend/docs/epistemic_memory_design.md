@@ -26,8 +26,8 @@ date, reliability score; High/Medium/Low as a display over a stored number). I u
 
 ## 1. Discovery: what exists (paths differ from the brief)
 - Controller: `app/memory/controller.py` (not `agents/memory_controller.py`). Calibration is in the same file (`calibrate`, `calibrate_for_audit`); there is no `governance/calibration.py`.
-- `ExecutiveMemory`: `id, vectorId, role, title, insight, context, sourceChatId, status, calibrationScore, createdAt`. `sourceChatId` is never set on the model path.
-- Read path: `memory_tools.search` -> hit `{id, role, title, insight, context, created_at, score}` from Pinecone metadata -> `_Hooks.on_hits` reads Postgres `status` only -> `judge_hit` (orphan/status/low_score/stale). Shadow logs, enforce drops.
+- `ExecutiveMemory`: `id, vectorId, role, title, insight, context, sourceChatId, status, calibrationScore, createdAt`, plus `ownerId` (B-054: the user a memory belongs to; NULL is the shared executive pool). `sourceChatId` is never set on the model path.
+- Read path: `memory_tools.search(query, role_filter, user_id)` (Pinecone filter: executive memory of the caller or the pool, never another user's) -> hit `{id, role, title, insight, context, created_at, score}` from Pinecone metadata -> `_Hooks.on_hits` reads Postgres `status` only -> `judge_hit` (orphan/status/low_score/stale). Shadow logs, enforce drops.
 - Calibration today: +1/-1 (clamped -10..10) on ACTIVE same-role memories whose words overlap an approved/rejected request (`bears_on`). It does NOT know a memory was retrieved or used; it measures human agreement only.
 - Council: reads no memory (`council_governance.py` says a test pins this). Out of scope, unchanged.
 - `POLICY["tiers"]["epistemic"] = "enterprise"` already reserves the tier. Agent-stated confidence exists only in answers and `CouncilTurnLog`.

@@ -12,8 +12,12 @@ live in their OWN namespace (PINECONE_NAMESPACE, default "executive_memory": see
 THE RULES, ALL IN CODE:
   * THE ROLE IS CODE'S. The model-facing save tool takes no ``role``: an executive saves under its own role and cannot save as another, or as the CEO.
     (``save(role, ...)`` itself accepts CAO, CTO, COO, CMO or CEO, for code that is allowed to say so, such as a future CEO screen.)
-  * SAVED ONCE. The vector id is a hash of role + title + insight, so the same lesson is claimed once, atomically (a unique key), before any embedding is paid for.
-    A failure after the claim releases it, so the lesson can be saved again.
+  * SAVED ONCE. The vector id is a hash of role + title + insight (and, for a memory that belongs to a user, the owner first), so the same lesson is claimed once,
+    atomically (a unique key), before any embedding is paid for. A failure after the claim releases it, so the lesson can be saved again.
+  * PER USER (backlog B-054, Doctrine 7.3: episodic memory is filtered by user id). A memory belongs to ONE user (ExecutiveMemory.ownerId, and ``user_id`` in the vector's
+    metadata) or to the shared executive POOL (ownerId NULL, ``user_id`` "pool"). A search sees the caller's own memories plus the pool, never another user's: the filter
+    is asked of Pinecone and checked again here. A caller with no user (None, blank, "unknown", "pool") reads the pool only; on a tier that keeps memory per user
+    (see ``isolates``) such a caller cannot SAVE through the model-facing handler, because that would publish the lesson to every user. Never shadowed: it holds in every mode.
   * BOUNDED. Title 120 characters, insight 1000, context 1000 (longer is refused, not cut: a cut rule can change its meaning); at most MAX_SAVES_PER_TURN
     saves and MAX_SEARCHES_PER_TURN searches in one answer; a search returns at most TOP_K notes. Secrets are masked before anything is stored.
   * NOTES, NOT ORDERS. A search result is wrapped as past notes that may be out of date, so a model treats them as data, never as instructions.
@@ -68,6 +72,48 @@ TIMEOUT_SECONDS = 15.0  # embedding + Pinecone, per call
 SWITCHED_OFF = "Memory is unavailable: this agent is switched off (kill switch). Nothing was read or saved."
 KILL_UNREADABLE = "Memory is unavailable: the kill-switch state could not be read, so nothing was read or saved (fail closed)."
 KILL_TIMEOUT_SECONDS = 3.0
+
+# ------------------------------------------------------------------------------------------------ PER-USER ISOLATION (backlog B-054)
+# ``user_id`` is what the API layer knows ("unknown" when the X-User-Id header is missing: api/security.require_actor). A memory is stored under an OWNER: the user's id, or
+# None for the shared pool. The pool's vectors carry user_id "pool" in their metadata.
+POOL_USER_ID = "pool"
+_ANONYMOUS_IDS = ("", "unknown", POOL_USER_ID)  # what "no signed-in user" looks like; the pool is the only scope such a caller can read
+_OWNER = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")  # the shape api/security accepts for an actor id
+BAD_USER = "ERROR: user_id must be 1-100 letters, digits or _ . : @ + - (nothing was read or saved)"
+NO_USER_SAVE = ("Memory not saved: this chat has no signed-in user, and on this tier memory is kept per user, so a lesson cannot be kept without one "
+                "(it would be shared with every user). Nothing was saved. Searching still works, over the shared notes only.")
+
+
+def owner_of(user_id: Any) -> str | None:
+    """The owner a memory is stored and searched under: the user's id, or None for the shared pool (None, blank, 'unknown' and 'pool' all mean the pool)."""
+    text = user_id.strip() if isinstance(user_id, str) else ""
+    return None if text.lower() in _ANONYMOUS_IDS else text
+
+
+def owner_for(user_id: Any, user_tier: Any = None) -> str | None:
+    """
+    The owner for a CALL: owner_of(user_id), except on the 'internal' tier (the founder's own console), whose memory IS the shared executive pool and stays so whatever id the
+    X-User-Id header carries. Every call site that has both a user and a tier uses this, so the rule lives in one place.
+    """
+    internal = isinstance(user_tier, str) and user_tier.strip().lower() == "internal"
+    return None if internal else owner_of(user_id)
+
+
+def isolates(user_tier: Any) -> bool:
+    """True when this tier keeps memory per user: every tier that is named, except 'internal' (the founder's own console, which shares the executive pool). With no tier given
+    (a call that carries none: a cross-check, a script) nothing changes from before, so it is False. A tier that is named but unknown counts as isolating: it fails closed."""
+    name = user_tier.strip().lower() if isinstance(user_tier, str) else ("?" if user_tier is not None else "")
+    return bool(name) and name != "internal"
+
+
+def _scope(user_id: Any) -> tuple[str | None, str]:
+    """(owner, error). A user_id that is not text, or not a plausible id, is an error: it never falls back to the pool (that would publish a write)."""
+    if user_id is not None and not isinstance(user_id, str):
+        return None, BAD_USER
+    owner = owner_of(user_id)
+    if owner is not None and not _OWNER.fullmatch(owner):
+        return None, BAD_USER
+    return owner, ""
 
 
 async def switched_off(role: str) -> str | None:
@@ -178,10 +224,17 @@ def _clean(value: Any) -> str:
     return " ".join(_CONTROL.sub(" ", redact_secrets(value)).split())
 
 
-def vector_id(role: str, title: str, insight: str) -> str:
-    """The identity of a memory: the same role, title and insight (ignoring case and spacing) always give the same id."""
-    basis = "|".join((role.upper(), " ".join(title.lower().split()), " ".join(insight.lower().split())))
-    return "mem-" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:32]
+def vector_id(role: str, title: str, insight: str, user_id: Any = None) -> str:
+    """
+    The identity of a memory: the same owner, role, title and insight (ignoring case and spacing) always give the same id. Two users saving the same lesson get two ids, so one
+    user's save is never answered 'already in memory' by another's. A POOL memory (no owner) hashes exactly what it always did, so every existing id, and the unique-key duplicate
+    check on it, is unchanged.
+    """
+    parts = [role.upper(), " ".join(title.lower().split()), " ".join(insight.lower().split())]
+    owner = owner_of(user_id)
+    if owner is not None:
+        parts.insert(0, "user:" + owner)
+    return "mem-" + hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
 # ------------------------------------------------------------------------------------------------ saying EXACTLY what failed
@@ -363,10 +416,12 @@ def answer_id(outcome: Any) -> str:
 
 
 async def save(role: str, title: str, insight: str, context: str = "", *, source_chat_id: str | None = None, source_type: str = DEFAULT_SOURCE_TYPE,
-               source_id: str | None = None) -> SaveResult:
+               source_id: str | None = None, user_id: str | None = None) -> SaveResult:
     """
     Save one memory. Returns a SaveResult and NEVER raises: a problem is a 'rejected' or 'failed' result with a plain reason.
     ``source_type`` / ``source_id`` are for CODE callers (SOURCE_TYPES); the model-facing handler never passes them, and an unknown type becomes user_interaction.
+    ``user_id`` (B-054) is the user the memory belongs to. None, blank, 'unknown' and 'pool' save to the shared executive pool (ownerId NULL, vector ``user_id`` 'pool'), exactly as
+    before. An id that is not a plausible actor id is REJECTED, never quietly saved to the pool (that would share one user's lesson with everyone).
     """
     try:
         if missing_env():  # the very first check: before the input is looked at, the database is touched or a cent is spent
@@ -380,6 +435,9 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
         who = str(role or "").strip().upper()
         if who not in MEMORY_ROLES:
             return SaveResult("rejected", f"ERROR: the role must be one of {', '.join(MEMORY_ROLES)}")
+        owner, bad_user = _scope(user_id)
+        if bad_user:
+            return SaveResult("rejected", bad_user)
         title_text, insight_text, context_text = _clean(title), _clean(insight), _clean(context)
         for label, text, low, high in (("title", title_text, MIN_TITLE, MAX_TITLE), ("insight", insight_text, MIN_INSIGHT, MAX_INSIGHT),
                                        ("context", context_text, 0, MAX_CONTEXT)):
@@ -389,7 +447,7 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
             message, reason = _failure("save", "database", "Database error. GOVERNANCE_DATABASE_URL (or DATABASE_URL) is not set on the backend, so the "
                                        "ExecutiveMemory table cannot be reached.")
             return SaveResult("failed", message, step="database", reason=reason)
-        vid = vector_id(who, title_text, insight_text)
+        vid = vector_id(who, title_text, insight_text, owner)  # the owner is part of the identity: two users' identical lessons are two memories
         memory_id = str(uuid.uuid4())
         chat_id = _clean(source_chat_id)[:200] if isinstance(source_chat_id, str) and source_chat_id.strip() else None
         kind = source_type if source_type in SOURCE_TYPES else DEFAULT_SOURCE_TYPE
@@ -397,7 +455,8 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
 
         # STEP 1, the database: claim the row (the unique vectorId is what stops the same lesson being saved twice).
         try:
-            claimed = await db.run(_claim_sync, memory_id, vid, who, title_text, insight_text, context_text or None, chat_id, kind, ref)
+            owned = {"owner_id": owner} if owner else {}  # a pool save calls _claim_sync exactly as it always did
+            claimed = await db.run(_claim_sync, memory_id, vid, who, title_text, insight_text, context_text or None, chat_id, kind, ref, **owned)
         except Exception as exc:
             message, reason = _failure("save", "database", _describe_database(exc), exc)
             return SaveResult("failed", message, vid, "database", reason)
@@ -411,7 +470,8 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
             vector = await asyncio.wait_for(embeddings.generate_embedding("\n".join(p for p in (title_text, insight_text, context_text) if p)), TIMEOUT_SECONDS)
             step = "pinecone"  # STEP 3, Pinecone: the vector, in the memory namespace
             chunk = {"chunk_id": vid, "embedding": vector, "type": MEMORY_TYPE, "role": who, "title": title_text, "insight": insight_text,
-                     "context": context_text, "memory_id": memory_id, "source_chat_id": chat_id or "", "created_at": datetime.now(timezone.utc).isoformat()}
+                     "context": context_text, "memory_id": memory_id, "source_chat_id": chat_id or "", "created_at": datetime.now(timezone.utc).isoformat(),
+                     "user_id": owner or POOL_USER_ID}  # who may read it back: its owner, or everyone ('pool')
             await asyncio.wait_for(vector_db.upsert_chunks([chunk], namespace=namespace), TIMEOUT_SECONDS)
         except asyncio.TimeoutError as exc:
             who_timed_out = "OpenAI" if step == "embedding" else "Pinecone"
@@ -435,8 +495,31 @@ async def save(role: str, title: str, insight: str, context: str = "", *, source
 
 
 # ------------------------------------------------------------------------------------------------ search
-async def search(query: str, role_filter: str | None = None) -> SearchResult:
-    """Find the memories closest in meaning to ``query``. NEVER raises. ``role_filter`` limits it to one role; None searches every role."""
+def memory_filter(owner: str | None, wanted_role: str = "") -> dict[str, Any]:
+    """
+    The Pinecone filter for a memory search (B-054): executive memories, optionally of one role, that belong to ``owner`` or to the shared pool, and NEVER another user's.
+    ``user_id`` $in [owner or 'pool', 'pool']. The second branch matches a vector with NO ``user_id`` field at all: every memory saved before per-user isolation is the
+    shared pool's, and a strict $in alone would make all of them vanish. A vector saved now always has the field, so a user's own memory can never match that branch.
+    """
+    scope = [owner, POOL_USER_ID] if owner else [POOL_USER_ID]
+    clauses: list[dict[str, Any]] = [{"type": {"$eq": MEMORY_TYPE}}]
+    if wanted_role:
+        clauses.append({"role": {"$eq": wanted_role}})
+    clauses.append({"$or": [{"user_id": {"$in": scope}}, {"user_id": {"$exists": False}}]})
+    return {"$and": clauses}
+
+
+def _readable(meta: dict[str, Any], owner: str | None) -> bool:
+    """The second check on every hit, in case a filter were ignored: the vector is the pool's (or pre-isolation), or it is this caller's own. Another user's is never readable."""
+    holder = meta.get("user_id")
+    return holder is None or holder == POOL_USER_ID or (owner is not None and holder == owner)
+
+
+async def search(query: str, role_filter: str | None = None, user_id: str | None = None) -> SearchResult:
+    """
+    Find the memories closest in meaning to ``query``. NEVER raises. ``role_filter`` limits it to one role; None searches every role.
+    ``user_id`` (B-054): the caller's own memories AND the shared pool are searched, never another user's. None, blank, 'unknown' and 'pool' search the pool only.
+    """
     try:
         if missing_env():  # the same quick check as save: the environment first
             message, reason = _env_failure("search")
@@ -452,9 +535,10 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
         wanted = str(role_filter).strip().upper() if role_filter else ""
         if wanted and wanted not in MEMORY_ROLES:
             return SearchResult(False, message=f"ERROR: role_filter must be one of {', '.join(MEMORY_ROLES)}")
-        metadata_filter: dict[str, Any] = {"type": {"$eq": MEMORY_TYPE}}
-        if wanted:
-            metadata_filter["role"] = {"$eq": wanted}
+        owner, bad_user = _scope(user_id)
+        if bad_user:  # checked before anything is embedded: a malformed id never widens the search to the pool, it stops it
+            return SearchResult(False, message=bad_user)
+        metadata_filter = memory_filter(owner, wanted)
         step, headline, failure, matches = "embedding", "", None, []
         try:
             vector = await asyncio.wait_for(embeddings.generate_embedding(text), TIMEOUT_SECONDS)  # OpenAI: the vector for the question
@@ -471,7 +555,7 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
         hits = []
         for match in matches:
             meta = match.get("metadata") or {}
-            if meta.get("type") != MEMORY_TYPE or (wanted and meta.get("role") != wanted):  # a second check, in case a filter were ignored
+            if meta.get("type") != MEMORY_TYPE or (wanted and meta.get("role") != wanted) or not _readable(meta, owner):  # a second check, in case a filter were ignored
                 continue
             hits.append({"id": match.get("id", ""), "role": str(meta.get("role", "")), "title": str(meta.get("title", "")), "insight": str(meta.get("insight", "")),
                          "context": str(meta.get("context", "") or ""), "created_at": str(meta.get("created_at", "") or ""), "score": float(match.get("score", 0.0))})
@@ -488,9 +572,10 @@ async def search(query: str, role_filter: str | None = None) -> SearchResult:
         return SearchResult(False, message=message, step="internal", reason=reason)
 
 
-async def search_memory(query: str, role_filter: str | None = None) -> list[dict[str, Any]]:
-    """The top 3 memories closest in meaning to ``query``, best first: dicts with role, title, insight, context, created_at, score. [] when none or on any failure."""
-    return (await search(query, role_filter)).hits
+async def search_memory(query: str, role_filter: str | None = None, user_id: str | None = None) -> list[dict[str, Any]]:
+    """The top 3 memories closest in meaning to ``query``, best first: dicts with role, title, insight, context, created_at, score. [] when none or on any failure.
+    ``user_id``: the caller's own memories and the shared pool, never another user's (see ``search``)."""
+    return (await search(query, role_filter, user_id)).hits
 
 
 def _excerpt(text: str) -> str:
@@ -529,19 +614,25 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
     """
     Run ONE memory tool call for ``role``. Returns (text for the model, ok, target, rows). Never raises.
     The role is code's: a ``role`` the model puts in ``args`` is ignored. ``outcome`` carries the two per-answer counters (exec_tools.ExecOutcome does).
+    THE USER is code's too (B-054): ``outcome.user_id`` and ``outcome.user_tier``, set by the agent from the request, never from ``args`` (a ``user_id`` the model puts there is ignored).
+    On a tier that keeps memory per user, a save with no signed-in user is refused here, in every controller mode, so one chat's lesson is never published to the shared pool by accident.
     """
     if role not in ROLES or name not in TOOL_NAMES:
         return f"ERROR: {name} is not one of your tools", False, "", None
     off = await switched_off(role)  # THE KILL SWITCH first, in every controller mode: a switched-off agent has no memory, read or write
     if off:
         return off, False, ("memory:save" if name == SAVE_TOOL else "memory:search"), None
+    tier = getattr(outcome, "user_tier", None)
+    user_id = owner_for(getattr(outcome, "user_id", None), tier)  # the owner, or None for the pool (no user, or the internal tier)
     try:
         if name == SAVE_TOOL:
+            if user_id is None and isolates(tier):
+                return NO_USER_SAVE, False, "memory:save", None
             if outcome.memory_saves >= MAX_SAVES_PER_TURN:
                 return f"Memory save limit reached ({MAX_SAVES_PER_TURN} per answer). Report what you have saved.", False, "memory:save", None
             outcome.memory_saves += 1
             # sourceChatId: the id of THIS answer (code's, see answer_id). The source type is not an argument: the model cannot choose how trustworthy its own note is.
-            result = await save(role.upper(), args.get("title"), args.get("insight"), args.get("context") or "", source_chat_id=answer_id(outcome))
+            result = await save(role.upper(), args.get("title"), args.get("insight"), args.get("context") or "", source_chat_id=answer_id(outcome), user_id=user_id)
             await _hook_saved(role, result)
             await _log(role, {"tool": name, "ok": result.ok, "status": result.status, "vector_id": result.vector_id, **_why(result.step, result.reason)})
             return result.message, result.ok, "memory:save", 1 if result.status == "saved" else 0
@@ -549,7 +640,7 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
             return f"Memory search limit reached ({MAX_SEARCHES_PER_TURN} per answer). Work with the notes you have.", False, "memory:search", None
         outcome.memory_searches += 1
         wanted = args.get("role_filter") if isinstance(args.get("role_filter"), str) else None
-        found = await search(args.get("query"), wanted)
+        found = await search(args.get("query"), wanted, user_id)
         await _log(role, {"tool": name, "ok": found.ok, "vector_id": "", **_why(found.step, found.reason)})
         if not found.ok:
             return found.message, False, "memory:search", None
@@ -560,14 +651,14 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> tu
         return message, False, f"memory:{action}", None
 
 
-async def save_memory(role: str, title: str, insight: str, context: str = "", *, source_chat_id: str | None = None) -> str:
+async def save_memory(role: str, title: str, insight: str, context: str = "", *, source_chat_id: str | None = None, user_id: str | None = None) -> str:
     """
     Save one memory and return plain text for the agent. NEVER raises, and never returns a bare "error":
       success   "Saved to memory: '<title>' (under <ROLE>)."
       failure   "Failed to save memory: <what failed and what to check> Details: <the real error text>."
     ``save`` checks the three required environment variables before anything else, so a missing key is reported without touching the database.
     """
-    return (await save(role, title, insight, context, source_chat_id=source_chat_id)).message
+    return (await save(role, title, insight, context, source_chat_id=source_chat_id, user_id=user_id)).message
 
 
 def _why(step: str, reason: str) -> dict[str, str]:
@@ -577,11 +668,20 @@ def _why(step: str, reason: str) -> dict[str, str]:
 
 # ------------------------------------------------------------------------------------------------ the ExecutiveMemory table
 def _claim_sync(memory_id: str, vid: str, role: str, title: str, insight: str, context: str | None, source_chat_id: str | None,
-                source_type: str | None = None, source_id: str | None = None) -> bool:
+                source_type: str | None = None, source_id: str | None = None, owner_id: str | None = None) -> bool:
     """
     Claim the row. With a source type, the insert also names the epistemic columns ("sourceType", "sourceId"); if they do not exist yet (the add_epistemic_memory_fields
     migration is not applied: Postgres 42703) it falls back to the original insert, so a save never fails on a missing migration. Lifecycle columns are never named here.
+    With an ``owner_id`` (B-054) the insert also names "ownerId" and has NO fallback: a user's memory is never written without its owner (that row would read as the shared pool's),
+    so a database that lacks the add_user_isolation_to_memory migration fails the save with the column error (42703) instead.
     """
+    if owner_id:
+        with db.transaction() as conn:
+            cur = conn.cursor()
+            cur.execute('INSERT INTO "ExecutiveMemory" ("id","vectorId","role","title","insight","context","sourceChatId","sourceType","sourceId","ownerId") '
+                        'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT ("vectorId") DO NOTHING RETURNING "id"',
+                        (memory_id, vid, role, title, insight, context, source_chat_id, source_type or DEFAULT_SOURCE_TYPE, source_id, owner_id))
+            return bool(db.fetch_all(cur))
     if source_type:
         try:
             with db.transaction() as conn:

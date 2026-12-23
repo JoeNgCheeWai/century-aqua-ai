@@ -39,6 +39,15 @@ DO_INSIGHT = "When dissolved oxygen is below 4.0 mg/L, do not increase the feed 
 DO_CONTEXT = "The CEO set this rule after the pond 3 incident."
 
 
+def pool_filter(role: str | None = None) -> dict:
+    """The filter a search with NO user sends (B-054): executive memories of the shared pool, spelled out here so a change to the real filter must change this test too."""
+    clauses = [{"type": {"$eq": "executive_memory"}}] + ([{"role": {"$eq": role}}] if role else [])
+    return {"$and": clauses + [{"$or": [{"user_id": {"$in": ["pool"]}}, {"user_id": {"$exists": False}}]}]}
+
+
+POOL_FILTER = pool_filter()
+
+
 def run(coro):
     return asyncio.run(coro)
 
@@ -73,8 +82,28 @@ class FakeOpenAI:
         return SimpleNamespace(data=[SimpleNamespace(index=i, embedding=embed_text(t)) for i, t in enumerate(input)])
 
 
+def filter_matches(meta: dict, flt: dict) -> bool:
+    """Pinecone's metadata filter, for the operators the memory tools use: ``$eq``, ``$in``, ``$exists``, and ``$and`` / ``$or`` over sub-filters (a top-level key list is an AND)."""
+    for key, cond in flt.items():
+        if key == "$and":
+            if not all(filter_matches(meta, sub) for sub in cond):
+                return False
+        elif key == "$or":
+            if not any(filter_matches(meta, sub) for sub in cond):
+                return False
+        else:
+            for op, want in cond.items():
+                if op == "$eq" and meta.get(key) != want:
+                    return False
+                if op == "$in" and meta.get(key) not in want:
+                    return False
+                if op == "$exists" and (key in meta) != want:
+                    return False
+    return True
+
+
 class FakeIndex:
-    """A Pinecone index in memory: namespaces, ``$eq`` metadata filters and cosine ranking are real; every call is recorded."""
+    """A Pinecone index in memory: namespaces, ``$eq`` / ``$in`` / ``$exists`` / ``$and`` / ``$or`` metadata filters and cosine ranking are real; every call is recorded."""
 
     def __init__(self):
         self.data: dict[str, dict[str, tuple[list[float], dict]]] = {}
@@ -94,7 +123,7 @@ class FakeIndex:
         self.queries.append({"namespace": namespace, "filter": filter, "top_k": top_k})
         rows = []
         for vid, (values, meta) in self.data.get(namespace, {}).items():
-            if filter and not self.ignore_filters and any(meta.get(k) != cond["$eq"] for k, cond in filter.items()):
+            if filter and not self.ignore_filters and not filter_matches(meta, filter):
                 continue
             rows.append(SimpleNamespace(id=vid, score=sum(a * b for a, b in zip(vector, values)), metadata=meta))
         return SimpleNamespace(matches=sorted(rows, key=lambda r: -r.score)[:top_k])
@@ -226,7 +255,7 @@ class SearchMemoryTests(WithDb):
         self.save()
         run(memory_tools.search_memory("oxygen and feed"))
         query = self.index.queries[-1]
-        self.assertEqual((query["namespace"], query["top_k"], query["filter"]), ("executive_memory", 3, {"type": {"$eq": "executive_memory"}}))
+        self.assertEqual((query["namespace"], query["top_k"], query["filter"]), ("executive_memory", 3, POOL_FILTER))
         for i in range(5):
             self.save("CAO", f"{TAG} extra oxygen feed lesson {i}", f"Another lesson number {i} about oxygen and feed in the ponds.", "")
         self.assertEqual(len(run(memory_tools.search_memory("oxygen and feed lesson"))), 3)  # the top 3, never more
@@ -261,7 +290,7 @@ class RoleFilterTests(WithDb):
         found = run(memory_tools.search_memory("stocking density in biofloc ponds", "CTO"))
         self.assertTrue(found and all(h["role"] == "CTO" for h in found))
         self.assertNotIn(f"{TAG} CAO rule: stocking density", [h["title"] for h in found])
-        self.assertEqual(self.index.queries[-1]["filter"], {"type": {"$eq": "executive_memory"}, "role": {"$eq": "CTO"}})  # isolation is asked of Pinecone itself
+        self.assertEqual(self.index.queries[-1]["filter"], pool_filter("CTO"))  # isolation is asked of Pinecone itself
 
     def test_the_same_query_returns_the_caos_note_when_the_cao_is_asked_for_explicitly(self):
         for role in ("CAO", "cao"):  # case does not matter

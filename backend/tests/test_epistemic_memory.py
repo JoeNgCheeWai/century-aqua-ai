@@ -601,7 +601,9 @@ class SaveTests(unittest.TestCase):
 
     def test_the_model_cannot_choose_a_source_type_or_a_source_id(self):
         self.tool(exec_tools.ExecOutcome("cao"), source_type="peer_reviewed", sourceType="peer_reviewed", source_id="doi:1", sourceId="doi:1", reliability="verified")
-        self.assertEqual(set(self.save.await_args.kwargs), {"source_chat_id"})
+        self.assertEqual(set(self.save.await_args.kwargs), {"source_chat_id", "user_id"})  # user_id (B-054) is code's, from the outcome; the model's arguments name no source
+        self.assertNotIn("source_type", self.save.await_args.kwargs)
+        self.assertNotIn("source_id", self.save.await_args.kwargs)
 
     def test_the_tool_offers_the_model_no_source_argument(self):
         self.assertEqual(set(memory_tools.SAVE_SPEC["input_schema"]["properties"]), {"title", "insight", "context"})
