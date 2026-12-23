@@ -65,12 +65,16 @@ from app.governance import prediction_store as default_predictions
 from app.memory import controller as ctl
 from app.models.prediction import Prediction as PredictionRow
 from app.orchestration.orchestrator_agent import normalize_tier
+from app.shared.constants import TIER_HIERARCHY
+from app.shared.utils import naive_utc
 
 logger = logging.getLogger(__name__)
 
 QUERY_TYPES = ("factual", "analytical", "strategic", "routine_code", "chitchat", "scientific")  # the Chief of Staff's labels (a test pins that these are the same)
 WRITE_ALLOWED_TYPES = frozenset({"strategic"})  # the only type that may leave a durable lesson (Phase 1: an analysis may recall, never write)
 FULL_MEMORY_TIERS = frozenset({"enterprise", "consultation"})  # consolidation, calibration and rule serving are for these tiers only
+if not FULL_MEMORY_TIERS <= TIER_HIERARCHY.keys():  # a POLICY subset, not a ladder: it must name real rungs of the shared ladder (app/shared/constants.py)
+    raise RuntimeError("memory_controller: FULL_MEMORY_TIERS must be tiers of the shared tier ladder")
 SAVE_TOOL = "save_memory"
 POOL_USER_ID = "executive_pool"  # the owner of rules distilled from the shared executive pool
 
@@ -190,19 +194,8 @@ def tier_allowed(tier: Any) -> bool:
     return normalize_tier(tier) in FULL_MEMORY_TIERS
 
 
-def _naive_utc(moment: Any) -> datetime | None:
-    if isinstance(moment, str):
-        try:
-            moment = datetime.fromisoformat(moment.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if not isinstance(moment, datetime):
-        return None
-    return moment.astimezone(timezone.utc).replace(tzinfo=None) if moment.tzinfo else moment
-
-
 def _now(now: Any = None) -> datetime:
-    return _naive_utc(now) or datetime.now(timezone.utc).replace(tzinfo=None)
+    return naive_utc(now) or datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _number(value: Any) -> float | None:
@@ -404,7 +397,7 @@ def fetch_farm_outcome(prediction: dict[str, Any], window_days: int = 7) -> Any:
     """The first farm record for the prediction's metric on or after its resolution date (within ``window_days``): the 'incoming farm data' a prediction is resolved against. None
     when the prediction has no metric, the database is unavailable, or no record has arrived yet (the prediction then simply stays open). Never raises."""
     metric = prediction.get("metric") if isinstance(prediction, dict) else None
-    due = _naive_utc(prediction.get("resolution_date")) if isinstance(prediction, dict) else None
+    due = naive_utc(prediction.get("resolution_date")) if isinstance(prediction, dict) else None
     if not isinstance(metric, dict) or due is None or not db.is_configured():
         return None
     try:
@@ -525,7 +518,7 @@ class MemoryController:
             raise MemoryControlError("the memory controller is switched off")
         if not tier_allowed(tier):
             raise MemoryControlError("predictive memory is available on the enterprise and consultation tiers")
-        moment, due = _now(now), _naive_utc(resolution_date)
+        moment, due = _now(now), naive_utc(resolution_date)
         who, text, source = _text(user_id), _text(claim, MAX_CLAIM_CHARS), _text(source_id)
         if not who or not text or not source:
             raise MemoryControlError("a prediction needs a user, a claim and the source it rests on")
@@ -647,7 +640,7 @@ class MemoryController:
             return float(entry["accuracy"])
         if entry.get("status") != "open":
             raise MemoryControlError(f"the prediction is {entry.get('status')} and cannot be resolved")
-        moment, due = _now(now), _naive_utc(entry["resolution_date"])
+        moment, due = _now(now), naive_utc(entry["resolution_date"])
         if due is None or moment < due:
             raise PredictionNotDue(f"the resolution date is {entry['resolution_date']}: it has not passed")
         held = condition_holds(entry.get("condition"), actual_outcome) if entry.get("condition") else None

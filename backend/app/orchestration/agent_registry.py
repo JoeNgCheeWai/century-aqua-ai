@@ -10,7 +10,7 @@ changes it. This table is read only by app/orchestration/chief_of_staff.py. test
 so they cannot drift apart without a test failing.
 
 ``max_tier`` (the name is the brief's) is the tier that UNLOCKS the agent: that tier and every tier above it may use it. The ladder is free < pro < enterprise <
-consultation < internal, the same ladder as orchestrator_agent.TIER_HIERARCHY. "free" is on the ladder because Dr. Aqua is the free tier's agent. An unknown tier name
+consultation < internal, the one ladder in app/shared/constants.py (orchestrator_agent.TIER_HIERARCHY is that same dict). "free" is on the ladder because Dr. Aqua is the free tier's agent. An unknown tier name
 fails CLOSED to "free", never upwards.
 
 KNOWN DIFFERENCE FROM THE LIVE REGISTRY (a decision for a person, not a bug): the live registry gates the CTO at "internal". The Phase 1 brief routes a routine code task
@@ -21,9 +21,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-TIERS: tuple[str, ...] = ("free", "pro", "enterprise", "consultation", "internal")
+from app.shared.constants import LOWEST_TIER, TIERS, normalize_tier, tier_level  # noqa: F401  (the shared ladder, re-exported: ``agent_registry.TIERS`` etc. keep working)
+
 MODEL_CHOICES: tuple[str, ...] = ("haiku", "sonnet")  # tier names, never model ids: app/agents/model_tiers.py maps them to ids from an allow-list
-LOWEST_TIER = TIERS[0]
 
 
 @dataclass(frozen=True)
@@ -81,16 +81,6 @@ _AGENTS: tuple[RegisteredAgent, ...] = (
 AGENT_REGISTRY: dict[str, RegisteredAgent] = {agent.agent_id: agent for agent in _AGENTS}
 if len(AGENT_REGISTRY) != len(_AGENTS):
     raise RuntimeError("agent_registry: duplicate agent id")
-
-
-def normalize_tier(user_tier: object) -> str:
-    """A known tier name (case and surrounding spaces are ignored). Anything unrecognised (None, a number, 'platinum') fails closed to the lowest tier."""
-    tier = user_tier.strip().lower() if isinstance(user_tier, str) else ""
-    return tier if tier in TIERS else LOWEST_TIER
-
-
-def tier_level(tier: object) -> int:
-    return TIERS.index(normalize_tier(tier))
 
 
 def is_registered(agent_id: object) -> bool:

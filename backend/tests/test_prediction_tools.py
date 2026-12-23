@@ -35,6 +35,7 @@ from app.agents import prediction_tools as pt  # noqa: E402
 from app.agents.llm_cache import text_of  # noqa: E402
 from app.orchestration import memory_controller as mc  # noqa: E402
 from app.orchestration import optimization_engine as oe  # noqa: E402
+from app.shared.utils import naive_utc  # noqa: E402
 from app.prompts import exec_tools_prompt as prompts  # noqa: E402
 from tests.test_memory_controller import McHarness, mem_mode  # noqa: E402
 
@@ -491,7 +492,7 @@ class ThresholdResolutionTests(PredictionCase):
         self.assertTrue(ok, text)
         run(pt.finalize(outcome, confidence))
         pid = outcome.predictions[0]["id"]
-        return pid, mc._naive_utc(self.stored()[pid]["resolution_date"])
+        return pid, naive_utc(self.stored()[pid]["resolution_date"])
 
     def test_the_condition_helper_reduces_a_number_to_held_or_not(self):
         lt = {"operator": "<", "threshold": 1.0}

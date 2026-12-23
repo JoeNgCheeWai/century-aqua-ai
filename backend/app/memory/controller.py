@@ -54,6 +54,8 @@ from typing import Any
 from app.agents import memory_tools, registry
 from app.governance import db, strategy_store
 from app.memory import handles
+from app.shared.constants import TIER_HIERARCHY
+from app.shared.utils import naive_utc
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +65,8 @@ DEFAULT_MODE = "shadow"
 STATUSES = ("active", "probation", "archived")
 SERVED_STATUS = "active"
 
-# The tier ladder, the same as app/orchestration/orchestrator_agent.TIER_HIERARCHY (a test pins that they agree).
-TIER_LEVELS = {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4}
+# The tier ladder: ONE definition, app/shared/constants.TIER_HIERARCHY, kept here under its old name (a test pins that it agrees with orchestrator_agent.TIER_HIERARCHY).
+TIER_LEVELS = TIER_HIERARCHY
 
 # ------------------------------------------------------------------------------------------------ THE POLICY TABLE
 # Every number a gate uses is here: change a threshold in one place. PROVISIONAL until shadow mode has measured real traffic.
@@ -398,18 +400,6 @@ def judge_hit(hit: dict[str, Any], statuses: dict[str, str] | None, now: datetim
 #   verification    ExecutiveMemory.reliability: unverified 0.8, verified 1.0, disputed 0.4. This is NOT the lifecycle (status: active / probation / archived).
 #   usage           1 + 0.03 x calibrationScore, clamped to 0.7..1.3: how often a person agreed with strategies this note bore on. A nudge, never the main term.
 # A source type that is missing or unknown counts as POLICY["epistemic"]["default_source"] (user_interaction): never trusted more than a chat remark.
-def _naive_utc(value: Any) -> datetime | None:
-    """A datetime or ISO string as a naive-UTC datetime (how Prisma's TIMESTAMP(3) columns come back), or None if it cannot be read."""
-    if isinstance(value, datetime):
-        when = value
-    else:
-        try:
-            when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        except (TypeError, ValueError):
-            return None
-    return when.astimezone(timezone.utc).replace(tzinfo=None) if when.tzinfo else when
-
-
 def source_rules(source_type: Any) -> dict[str, float]:
     """{weight, half_life_days} for a source type; an unknown or missing one gets the default source's."""
     cfg = POLICY["epistemic"]
@@ -419,10 +409,10 @@ def source_rules(source_type: Any) -> dict[str, float]:
 def recency(source_type: Any, created_at: Any, last_verified_at: Any = None, now: Any = None) -> float:
     """The recency factor, floor..1.0: halves every half-life of the source type, counted from the later of created_at and last_verified_at."""
     floor = POLICY["epistemic"]["recency_floor"]
-    dates = [d for d in (_naive_utc(created_at), _naive_utc(last_verified_at)) if d is not None]
+    dates = [d for d in (naive_utc(created_at), naive_utc(last_verified_at)) if d is not None]
     if not dates:
         return floor  # an age nobody can read is not rewarded
-    present = _naive_utc(now) if now is not None else datetime.now(timezone.utc).replace(tzinfo=None)
+    present = naive_utc(now) if now is not None else datetime.now(timezone.utc).replace(tzinfo=None)
     age_days = max(0.0, (present - max(dates)).total_seconds() / 86400.0) if present is not None else 0.0
     return max(floor, 0.5 ** (age_days / source_rules(source_type)["half_life_days"]))
 
