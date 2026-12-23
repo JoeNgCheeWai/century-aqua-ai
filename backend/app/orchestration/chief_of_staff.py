@@ -263,7 +263,7 @@ _LIMITS: dict[str, tuple[int, int]] = {
     "routine_code": (3, 800),
     "analytical": (4, 2500),
     "strategic": (6, 4000),
-    "scientific": (0, 4000),  # the CSO has no tools (agent_registry.py), so there is nothing to loop on. This is the ROUTER's budget for the request and is only recorded for the CSO (never enforced); the CSO's own answer cap is its registry's max_output_tokens (8000, raised from 4000) and a sub-task's clip comes from _constraints_for
+    "scientific": (0, 4000),  # the router gives a scientific request no tool rounds: the CSO runs its own bounded loop (internal_rag_tools.MAX_TOOL_ROUNDS) for its memory tools. This is the ROUTER's budget for the request and is only recorded for the CSO (never enforced); the CSO's own answer cap is its registry's max_output_tokens (8000, raised from 4000) and a sub-task's clip comes from _constraints_for
 }
 FALLBACK_MAX_OUTPUT_TOKENS = 1000  # Dr. Aqua never writes more than this, whatever the question was (her registry cap in app/agents/registry.py)
 
@@ -275,8 +275,8 @@ WITHHELD_IN_ORCHESTRATED_RUNS = frozenset({"review_executive_task", "notify_ceo_
 # Memory per type. A routine edit, small talk and a simple fact have nothing worth saving or recalling (the live CTO prompt says the same for edits), so BOTH memory tools are
 # off. An analysis may RECALL past decisions but not write; only a strategic question may save a lasting lesson.
 _MEMORY_OFF_FOR = frozenset({"routine_code", "chitchat", "factual"})
-# A health diagnosis, like an analysis, may RECALL past decisions but not write a durable lesson on its own: the CSO has no memory tools of its own
-# (agent_registry.py), so this never changes what the CSO itself is offered, but keeps the rule consistent if a future CSO tool ever uses MEMORY_TOOLS.
+# A health diagnosis, like an analysis, may RECALL past decisions but not write a durable lesson on its own. Since B-079 the CSO holds search_memory and save_memory
+# (agent_registry.py), so for a scientific request the plan removes save_memory and the CSO keeps search_memory: this rule now bites.
 _MEMORY_READ_ONLY_FOR = frozenset({"analytical", "scientific"})
 # A routine edit does not need the Boardroom diagnostic (it probes the model, within an hourly limit), a literature search (an embedding and a Haiku call) or the emergency triage fetch (live system data, for
 # an incident only): it keeps its repository read and its plan tool.

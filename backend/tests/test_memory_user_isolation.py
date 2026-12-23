@@ -549,7 +549,7 @@ class AgentWiringTests(unittest.TestCase):
         self.assertIsNone(searched.await_args.args[2])
 
     def test_the_cso_puts_its_user_on_the_outcome(self):
-        self.assertIn("exec_tools.ExecOutcome(AGENT_ID, user_id=who)", self.source("cso_agent.py"))
+        self.assertIn("exec_tools.ExecOutcome(AGENT_ID, user_tier=user_tier, user_id=who)", self.source("cso_agent.py"))  # B-079: the end user's tier rides on it too, for the memory tools
 
     def test_with_memory_and_handle_keep_the_signatures_they_stand_in_front_of(self):
         self.assertEqual(str(inspect.signature(ctl.with_memory)), str(inspect.signature(strategy_store.with_memory)))

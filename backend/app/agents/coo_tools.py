@@ -17,6 +17,9 @@ promote_memory(signature)                             the memory review: move ON
   the signature, the memory's role, what happened; never the memory's text), including for a refusal that reached the database. Rules, all in code:
     * COO ONLY, and only a memory whose reviewer is the COO in the controller's policy table (the CAO's, CTO's and CMO's). The COO's OWN memories are the CEO's to
       review (it never reviews itself), and the CEO's are never held back.
+    * A CSO MEMORY IS ESCALATED, NOT PROMOTED (B-079, POLICY["roles"]["CSO"] has ``escalate_to: ceo``): the COO reviews it, but a CSO note can shape a scientific answer, so the CEO decides. Given
+      the signature and the COO's reasoning, the tool leaves the note on probation and writes the AdminAuditLog row ``cso_note_escalated_to_ceo`` (fail closed: no row, no escalation). It does
+      not need COO_AUTO_APPROVAL, because it approves nothing. The CEO then releases it through POST /api/memory/{signature}/promote.
     * ONLY A MEMORY ON PROBATION. An active one is a no-op; an ARCHIVED one is refused (an archive is a soft delete someone chose: restoring it is the CEO's).
     * THE SAME OFF SWITCH as approvals (COO_AUTO_APPROVAL), and the KILL SWITCH: a killed COO has no memory access, and an unreadable kill state refuses (fail closed).
     * BOUNDED per answer (MAX_PROMOTIONS_PER_TURN). It works from the SIGNATURE alone and does not show the memory's text first: a reviewer that cannot read what it is
@@ -66,6 +69,8 @@ CONSOLIDATE_TIMEOUT_SECONDS = 20.0  # a consolidation reads and writes rows only
 PROMOTE_LOG_ACTION = "coo_memory_promotion"  # this tool's own AdminAuditLog row (the status change itself is the controller's memory_status_change row)
 PROMOTE_ACTOR = "ai_coo"  # who the status change is recorded as (the same ai_<role> pattern the memory tools use)
 PROMOTE_REASON = "promoted from probation by the COO (promote_memory)"
+ESCALATE_LOG_ACTION = "cso_note_escalated_to_ceo"  # B-079: the AdminAuditLog row the COO writes when it passes a CSO note on to the CEO (the note itself is not changed)
+ESCALATE_STATUS = "pending_ceo_approval"
 SIGNATURE = re.compile(r"^mem-[0-9a-f]{32}$")  # memory_tools.vector_id: "mem-" + the first 32 hex characters of a sha256
 MAX_PROMOTIONS_PER_TURN = 3
 ROLE = "coo"  # the only role that may use any of these tools
@@ -135,8 +140,11 @@ SPECS: list[dict[str, Any]] = [
           "Promote ONE executive memory from probation to active, so the other executives can find it. A memory is on probation when the memory controller held it back as "
           "borderline: it is saved but not served to anyone. signature is the memory's id, 'mem-' followed by 32 hex characters; the CEO or the memory decision log gives it "
           "to you, you cannot guess it. You can promote the CAO's, CTO's and CMO's memories only: your own are the CEO's to review, and an archived memory stays archived. "
-          "It needs the same switch as approvals. It records who promoted what, never the memory's text.",
-          {"signature": {"type": "string", "description": "The memory's id, e.g. mem-0123456789abcdef0123456789abcdef."}}, ["signature"]),
+          "It needs the same switch as approvals. It records who promoted what, never the memory's text. A CSO memory you do NOT promote: give its signature AND your reasoning "
+          "(is it a lasting, sourced scientific lesson, or a guess?) and it is escalated to the CEO, who decides; it stays on probation, not served, until then.",
+          {"signature": {"type": "string", "description": "The memory's id, e.g. mem-0123456789abcdef0123456789abcdef."},
+           "reasoning": {"type": "string", "description": "Only for a CSO memory: why the CEO should (or should not) release it, in one or two plain sentences. It is stored on the record."}},
+          ["signature"]),
     _spec(CONSOLIDATE_TOOL,
           "Merge SIMILAR executive memories that are on probation into ONE active memory per group, and archive the other episodes (they are kept, never deleted). Similarity is a fixed "
           "word-overlap rule, so the same memories always merge the same way; the kept memory is the best-worded one, unchanged. Only the CAO's, CTO's and CMO's memories (your own are "
@@ -498,11 +506,38 @@ def _promotion_note_sync(signature: str, entry: dict[str, Any]) -> None:
             (PROMOTE_ACTOR, PROMOTE_LOG_ACTION, "ExecutiveMemory", signature[:60], db.json_param(entry)))
 
 
-async def promote_memory(signature: Any) -> Result:
+def _escalation_note_sync(signature: str, entry: dict[str, Any]) -> None:
+    with db.transaction() as conn:
+        conn.cursor().execute(
+            'INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb))',
+            (PROMOTE_ACTOR, ESCALATE_LOG_ACTION, "ExecutiveMemory", signature[:60], db.json_param(entry)))
+
+
+async def _escalate_memory(signature: str, role: str, status: str, escalate_to: str, title: Any, reasoning: Any, target: str) -> Result:
+    """
+    The COO's review of a note whose policy says the CEO decides (the CSO's): record the escalation and change NOTHING else. The reasoning is the COO's own words (cleaned, secrets masked,
+    bounded) and is required. FAIL CLOSED: if the audit row cannot be written the note is NOT escalated and the COO is told so, because an escalation nobody can see is not one.
+    """
+    why = clean_reasoning(reasoning)
+    if not why:
+        return _fail(f"ERROR: a {role} memory is the {escalate_to.upper()}'s to decide, so give your reasoning with it (one or two plain sentences: is it a lasting, sourced lesson?). "
+                     "Call promote_memory again with the same signature and your reasoning. Nothing was recorded.", target)
+    entry = {"signature": signature, "role": role, "previous_status": status, "escalated_to": escalate_to, "status": ESCALATE_STATUS, "reasoning": why, "by": PROMOTE_ACTOR}
+    if not await _best_effort(_escalation_note_sync, signature, entry):
+        return _fail("NOT ESCALATED: the escalation could not be written to the audit log, so the CEO cannot see it. The memory is unchanged, still on probation. "
+                     "Do not say it was escalated.", target)
+    logger.warning("coo_tools: the COO escalated a %s memory (%s) to the %s", role, signature, escalate_to.upper())
+    return (f"Escalated: the {role} memory {signature} ('{str(title)[:120]}') is NOT active. It stays on probation, served to no one, until the {escalate_to.upper()} decides. "
+            f"Your reasoning is on the audit record ({ESCALATE_LOG_ACTION}). Tell the {escalate_to.upper()} plainly that you did not promote it and that it is waiting for them."), True, target, 1
+
+
+async def promote_memory(signature: Any, reasoning: Any = None) -> Result:
     """
     Promote ONE executive memory from probation to active (controller.promote). NEVER RAISES. Returns (text for the model, ok, target, rows).
     Refused, with a plain reason and nothing changed: a signature that is not a memory id, an agent that is switched off or whose kill state cannot be read, the
     COO_AUTO_APPROVAL switch off, no such memory, a memory the COO may not review (its own, the CEO's), an archived one. An already-active memory is a no-op.
+    A memory whose role has ``escalate_to`` in the policy (the CSO's, B-079) is never promoted here: it is ESCALATED to the CEO with ``reasoning`` (see _escalate_memory), and that needs no
+    COO_AUTO_APPROVAL (an escalation approves nothing). ``reasoning`` is used only for that and ignored for every other role.
     """
     text = signature.strip() if isinstance(signature, str) else ""
     target = f"memory:{text[:60]}" if text else "memory"
@@ -515,14 +550,15 @@ async def promote_memory(signature: Any) -> Result:
         return _fail(f"NOT PROMOTED: {off}", target)
     from app.agents import operational_approval as oa
 
-    if not oa.enabled():
-        return _fail(f"NOT PROMOTED: COO approval authority is switched OFF ({oa.ENV_SWITCH} is not on), so memory {text} stays as it is. "
-                     "Tell the CEO plainly that you could not promote it.", target)
-    row = await db.run(_memory_row_sync, text)
+    row = await db.run(_memory_row_sync, text)  # read first: whether the switch below applies depends on the memory's role (an escalation approves nothing)
     if row is None:
         return _fail(f"ERROR: there is no memory with the signature {text}. Nothing was changed.", target)
     role, status = str(row["role"]), str(row["status"])
-    reviewer = memory_controller.POLICY["roles"].get(role, {}).get("review")
+    policy = memory_controller.POLICY["roles"].get(role, {})
+    reviewer, escalate_to = policy.get("review"), policy.get("escalate_to")
+    if not escalate_to and not oa.enabled():
+        return _fail(f"NOT PROMOTED: COO approval authority is switched OFF ({oa.ENV_SWITCH} is not on), so memory {text} stays as it is. "
+                     "Tell the CEO plainly that you could not promote it.", target)
     if reviewer != ROLE:
         who = "the CEO" if reviewer == "ceo" else "no one: it is never held back" if reviewer == "none" else "someone else"
         return _fail(f"NOT PROMOTED: a {role} memory is reviewed by {who}, not by you. You review the CAO's, CTO's and CMO's memories only. Nothing was changed.", target)
@@ -534,6 +570,8 @@ async def promote_memory(signature: Any) -> Result:
         return f"Memory {text} ({role}) is already active. Nothing was changed.", True, target, 0
     if status != "probation":
         return _fail(f"ERROR: that memory has the status {status!r}, which this tool does not promote from. Nothing was changed.", target)
+    if escalate_to:  # the CSO's: the COO reviews, the CEO decides
+        return await _escalate_memory(text, role, status, str(escalate_to), row.get("title", ""), reasoning, target)
     result = await memory_controller.promote(text, PROMOTE_ACTOR, PROMOTE_REASON, by_vector_id=True)
     if not result.get("ok"):
         await _best_effort(_promotion_note_sync, text, {**note, "outcome": "failed", "reason": str(result.get("reason"))[:80]})
@@ -681,7 +719,7 @@ async def handle(role: str, name: str, args: dict[str, Any], outcome: Any) -> Re
             if getattr(outcome, "memory_promotions", 0) >= MAX_PROMOTIONS_PER_TURN:
                 return _fail(f"Promotion limit reached ({MAX_PROMOTIONS_PER_TURN} per answer). Tell the CEO which memories are still on probation.", "memory")
             outcome.memory_promotions = getattr(outcome, "memory_promotions", 0) + 1
-            return await promote_memory(args.get("signature"))
+            return await promote_memory(args.get("signature"), args.get("reasoning"))
         if name == CONSOLIDATE_TOOL:
             if getattr(outcome, "memory_consolidations", 0) >= MAX_CONSOLIDATIONS_PER_TURN:
                 return _fail(f"Consolidation limit reached ({MAX_CONSOLIDATIONS_PER_TURN} per answer). Tell the CEO which memories are still on probation.", "memory")

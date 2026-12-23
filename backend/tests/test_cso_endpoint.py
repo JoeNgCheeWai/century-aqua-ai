@@ -228,7 +228,8 @@ class WhatTheEndpointPassesTests(EndpointCase):
             return SimpleNamespace(content=[SimpleNamespace(type="text", text=ANSWER)], stop_reason="end_turn")
 
         patchers = (mock.patch.object(cso_api, "get_cso_result", cso_agent.get_cso_result), mock.patch.object(cso_agent.audit_module, "record_response", recorded),
-                    mock.patch.object(cso_agent, "_client", SimpleNamespace(messages=SimpleNamespace(create=create))))
+                    mock.patch.object(cso_agent, "_client", SimpleNamespace(messages=SimpleNamespace(create=create))),
+                    mock.patch.dict(os.environ, {"ENABLE_CHIEF_OF_STAFF": "off", "ENABLE_CHIEF_OF_STAFF_CSO": "off"}))  # a developer's .env turns the plan on, and a plan removes save_memory for a scientific request
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -237,7 +238,7 @@ class WhatTheEndpointPassesTests(EndpointCase):
         response = self.client.post(URL, json={"query": VACCINE, "user_tier": "enterprise"}, headers={**HEADERS, "X-User-Id": "u9"})
         self.assertEqual((response.status_code, response.json()["audit_id"]), (200, 41))
         self.assertEqual(recorded.await_args.args[:3], ("cso", "u9", VACCINE))
-        self.assertNotIn("tools", calls[0])  # the model is offered no tool
+        self.assertEqual([t["name"] for t in calls[0]["tools"]], ["save_memory", "search_memory"])  # B-079: a real conversation is offered the shared memory tools, nothing else
         self.assertEqual(len(calls), 1)
 
 
@@ -250,7 +251,7 @@ def cos_on():
 
 
 class TheGreatWiringTests(EndpointCase):
-    """POST /api/cso asks the Chief of Staff for a plan-only plan, like /api/cao, /api/coo and /api/cmo. The CSO has no tools, so the plan can only be RECORDED, never enforced."""
+    """POST /api/cso asks the Chief of Staff for a plan-only plan, like /api/cao, /api/coo and /api/cmo. Its only enforceable effect on the CSO is removing a memory tool (B-079); the rest is RECORDED."""
 
     def call(self, flags=None, **body):
         env = {k: v for k, v in os.environ.items() if k not in COS_FLAGS} | (flags or {})
@@ -280,10 +281,8 @@ class TheGreatWiringTests(EndpointCase):
         self.assertEqual(response.status_code, 200, response.text)  # the endpoint is never broken by a CoS failure
         self.assertNotIn("execution_plan", self.agent.await_args.kwargs)
 
-    def test_the_cso_has_no_tools_so_the_plan_can_only_ever_be_recorded_not_enforced(self):
-        # Unlike the CAO/COO/CMO gateway tests, there is no tool list to check here: CSO_agent.get_cso_result never removes a tool from an
-        # execution_plan because the CSO has none (agent_registry.py). The test that matters for the CSO is that the plan reaches
-        # exec_tools.plan_execution_meta, which test_cso_agent.py covers directly against the real get_cso_result.
+    def test_the_plan_reaches_the_agent_which_enforces_only_the_removal_of_a_memory_tool(self):
+        # The tool list is checked against the real get_cso_result in test_cso_agent.py (a plan that disables save_memory leaves search_memory and is recorded in the audit row).
         kwargs = self.call(flags=cos_on()).kwargs
         self.assertIn("execution_plan", kwargs)
 
@@ -345,7 +344,7 @@ class OrchestratorRoutingTests(unittest.TestCase):
         self.assertEqual(lx.select_model_tier(p["classification"]["query_type"]), "sonnet")
         self.assertEqual(p["cost_estimate"]["estimated_cost_usd"], registry.spec("cso").cost_per_query_usd)
         self.assertEqual(p["execution_plan"]["constraints"]["max_output_tokens"], registry.spec("cso").max_output_tokens)
-        self.assertEqual(p["execution_plan"]["constraints"]["max_tool_rounds"], 0)  # the CSO has no tools
+        self.assertEqual(p["execution_plan"]["constraints"]["max_tool_rounds"], 0)  # the router's scientific budget: recorded for the CSO, never enforced (its own loop is bounded)
         self.assertFalse(p["execution_plan"]["constraints"]["enforce_json_schema"])
         self.assertIsNone(p["required_approver"])  # advice only: no approval metadata
 

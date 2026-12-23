@@ -5,7 +5,7 @@ The AI_CSO (Chief Science Officer): registry entry, prompt, answer format, farm-
 
 No test calls a real model, OpenAI, Pinecone or a database: the Anthropic client is a fake that returns a canned reply and records the request, embeddings and the vector
 store are fakes, and the memory controller's database reads are replaced. What it proves is CODE behaviour: that a vaccine question reaches the model with the CSO prompt
-(constitution first, no tools, the registry's token cap), that a pure engineering question is redirected to the CAO with NO model call, that the "Required Human Review"
+(constitution first, the registry's token cap, and no tool on a cross-check or sub-task call), that a pure engineering question is redirected to the CAO with NO model call, that the "Required Human Review"
 section is guaranteed whatever the model writes, that the tier gates keep pro and free users away from the CSO, and that memory and RAG are filtered as designed.
 What it does NOT prove: that the real model answers a vaccine question WELL or refuses engineering inside a mixed question. Only a live run shows that.
 
@@ -163,7 +163,7 @@ class SignatureTests(CsoCase):
 
 
 class ExecutionPlanTests(CsoCase):
-    """``execution_plan`` (the Chief of Staff pilot, POST /api/cso via app/api/cos_gateway.py): the CSO has no tools, so the plan is RECORDED, never enforced."""
+    """``execution_plan`` (the Chief of Staff pilot, POST /api/cso via app/api/cos_gateway.py): the plan is RECORDED; the only thing it can ENFORCE is the removal of a memory tool (B-079)."""
 
     READY_PLAN = {
         "status": "ready", "query_type": "scientific", "classification_source": "llm", "user_tier": "enterprise", "selected_agents": ["cso"],
@@ -189,12 +189,22 @@ class ExecutionPlanTests(CsoCase):
         self.assertEqual(meta["chief_of_staff"]["plan"]["selected_agents"], ["cso"])
         self.assertTrue(meta["chief_of_staff"]["enforced"])
 
-    def test_the_plan_never_offers_or_removes_a_tool_because_the_cso_has_none(self):
-        # Confirms the CSO's own claim (its docstring, and cso_agent.get_cso_result's): a plan that disables, say, save_memory has nothing to act on here.
+    def test_a_plan_that_disables_both_memory_tools_leaves_the_model_no_tool(self):
         disabling_plan = {**self.READY_PLAN, "constraints": {**self.READY_PLAN["constraints"], "disabled_tools": ["save_memory", "search_memory"]}}
         result, calls = self.ask(execution_plan=disabling_plan)
-        self.assertNotIn("tools", calls[0])  # the model is offered no tool whether or not a plan tried to disable one
+        self.assertNotIn("tools", calls[0])  # both memory tools were switched off: nothing is offered (an empty list is not a valid request)
         self.assertFalse(result.redirected)
+
+    def test_a_plan_that_disables_only_save_memory_leaves_search_and_the_audit_row_says_so(self):
+        plan = {**self.READY_PLAN, "constraints": {**self.READY_PLAN["constraints"], "disabled_tools": ["save_memory"]}}
+        recorded = mock.AsyncMock(return_value=(1, None))
+        with mock.patch.object(cso_agent.audit_module, "record_response", recorded):
+            _, calls = self.ask(execution_plan=plan)
+        self.assertEqual([t["name"] for t in calls[0]["tools"]], ["search_memory"])
+        applied = recorded.await_args.kwargs["execution_meta"]["chief_of_staff"]["applied"]
+        self.assertEqual((applied["tools_offered"], applied["tools_removed"]), (["search_memory"], ["save_memory"]))
+        self.assertIn("search_memory is on your tool list", llm_cache.text_of(calls[0]["system"]))  # the read-only note: it is not told to call a tool it does not have
+        self.assertNotIn("save_memory to record it", llm_cache.text_of(calls[0]["system"]))
 
     def test_a_non_ready_plan_is_recorded_as_not_enforced(self):
         refused = {**self.READY_PLAN, "status": "refused", "selected_agents": []}
@@ -225,11 +235,11 @@ class VaccineQuestionTests(CsoCase):
         self.assertEqual(result.format_findings, [])
         self.assertEqual(cso_agent.missing_sections(result.reply), [])
 
-    def test_the_model_is_called_with_the_csos_prompt_the_registrys_token_cap_and_no_tools(self):
+    def test_the_model_is_called_with_the_csos_prompt_the_registrys_token_cap_and_the_two_memory_tools(self):
         _, calls = self.ask()
         request = calls[0]
         self.assertEqual(request["max_tokens"], registry.spec("cso").max_output_tokens)
-        self.assertNotIn("tools", request)  # the CSO offers the model no tool at all
+        self.assertEqual([t["name"] for t in request["tools"]], ["save_memory", "search_memory"])  # B-079: a real conversation is offered the shared memory tools, and nothing else
         system = llm_cache.text_of(request["system"])
         self.assertTrue(system.startswith("EXECUTIVE CONSTITUTION"))
         self.assertIn("You are AI_CSO", system)
@@ -243,12 +253,14 @@ class VaccineQuestionTests(CsoCase):
         result, calls = self.ask(model_tier="haiku")
         self.assertEqual(calls[0]["model"], tier_model("haiku"))
 
-    def test_asking_for_tools_changes_nothing_because_the_cso_has_none(self):
+    def test_asking_for_tools_changes_nothing_the_memory_tools_follow_memory_and_not_that_flag(self):
         _, with_tools = self.ask(tools=True)
         _, without = self.ask(tools=False)
-        self.assertNotIn("tools", with_tools[0])
+        self.assertEqual(with_tools[0]["tools"], without[0]["tools"])
         self.assertEqual(with_tools[0]["system"], without[0]["system"])
-        self.assertNotIn("cso", exec_tools_roles())
+        self.assertNotIn("cso", exec_tools_roles())  # the CSO is not one of exec_tools' three read-tool roles: its tools come from cso_agent's own loop
+        _, off = self.ask(tools=True, memory=False)
+        self.assertNotIn("tools", off[0])  # tools=True does not switch a tool on
 
     def test_a_well_formed_answer_is_scored_well_and_is_not_flagged_for_review(self):
         result, _ = self.ask()

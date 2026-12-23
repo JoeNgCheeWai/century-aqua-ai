@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.12
+- **Version:** 1.13
 - **Date:** December 23, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -404,7 +404,7 @@ Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `agents/r
 
 ### 6.7 Which agents use the memory tools (audit of 2026-12-23, B-078)
 
-Every row is pinned by `tests/test_agent_memory_tool_usage.py` (30 tests, scripted model, no network or database). No application code changed in this audit: the four executives with a tool loop were already fully wired. Three gaps remain and each needs an owner decision (B-079, B-080, B-081).
+Every row is pinned by `tests/test_agent_memory_tool_usage.py` (scripted model, no network or database) and, for the CSO, by `tests/test_cso_memory_tools.py`. The audit (B-078) found the CAO, COO, CMO and CTO fully wired. It found three gaps; the owner decided them: **B-079 (CSO) is now built** (below), **B-080 (Dr. Aqua) stays stateless** and **B-081 (consultation sub-tasks) stays `memory=False`**, both as designed.
 
 | Agent | Pre-loaded read | `search_memory` and `save_memory` | Where the user id and tier travel | State |
 |---|---|---|---|---|
@@ -412,9 +412,9 @@ Every row is pinned by `tests/test_agent_memory_tool_usage.py` (30 tests, script
 | COO | Same | Same (`SPECS["coo"]`) | Same | ✅ |
 | CMO | Same | Same (`SPECS["cmo"]`); its image tool rides in the same `tool_loop` as `extra_tools` | Same (passed as `user_id=`, `user_tier=`) | ✅ |
 | CTO | Same | Offered by `cto_agent._create_with_reader`, run by `memory_controller.handle` | A `SimpleNamespace(user_id, user_tier)` made by code | ✅ (a code guard refuses `save_memory` for a routine edit) |
-| CSO | Its own `cso_agent._memory_block` (not `with_memory`): always enforcing, Medium confidence floor | None. No tool loop, `cso` is not in `memory_tools.ROLES`, and `POLICY["roles"]` has no CSO | Read only: `outcome.user_id` and `ctl._tier_of` | 🚧 read yes, tools no (B-079) |
-| Dr. Aqua | None | None. One plain call; her answer function takes no user and no tier | Not carried | ❌ by design today (B-080) |
-| Consultation sub-tasks (all agents) | Off (`memory=False`) | Off (`tools=False` for the CAO and COO) | `user_id` yes, tier no | 🚧 (B-081) |
+| CSO | Its own `cso_agent._memory_block` (not `with_memory`): always enforcing, Medium confidence floor | **Yes (B-079).** Offered by `cso_agent` itself, run in `internal_rag_tools.run_tool_loop` through `cso_agent._memory_handler`, then `memory/controller.py::handle`. `cso` is in `memory_tools.ROLES`; `POLICY["roles"]["CSO"]` is the write policy | `ExecOutcome(user_id, user_tier)` made by `get_cso_result` from the request, read by the read and by every tool call | ✅ read and write |
+| Dr. Aqua | None | None. One plain call; her answer function takes no user and no tier | Not carried | ✅ stateless **by decision** (B-080) |
+| Consultation sub-tasks (all agents) | Off (`memory=False`) | Off (`tools=False` for the CAO and COO; `memory_tools_on=False` for the CSO) | `user_id` yes, tier no | ✅ off **by decision** (B-081): a cross-check must stay independent |
 
 **Invocation path.** The model asks for a tool, `exec_tools.handle_block` (or the CTO's loop) calls `memory_controller.handle(role, name, args, outcome)`, which checks the kill switch, then `decide_write` or `decide_read`, then calls `memory_tools.handle`. The role and the user come from code (the outcome), never from the model's arguments. Per answer: at most 3 saves and 3 searches.
 
@@ -427,12 +427,35 @@ Every row is pinned by `tests/test_agent_memory_tool_usage.py` (30 tests, script
 - `MEMORY_CONTROLLER_MODE=enforce` refuses a routine or duplicate save and a search with too few words; `shadow` only logs them.
 - A killed agent has no memory in every mode.
 
-**The three gaps, and why they are decisions and not fixes.**
-- **B-079, CSO.** Giving it `search_memory` and `save_memory` means adding `cso` to `memory_tools.ROLES` and `MEMORY_ROLES`, a CSO row in `ctl.POLICY["roles"]` (the enforce-mode write policy: who reviews its probation notes?), `exec_tools.SPECS`, the router table, and a tool loop in `cso_agent.py`. `tests/test_cso_agent.py` and the CSO's docstring say it "has no tools" on purpose, and a note a model saved could shape a scientific answer.
-- **B-080, Dr. Aqua.** She is the public agent. Memory for her needs a decision on anonymous users (B-054 isolation), the free-tier lock (`dr_aqua_guards.lock_memory_for_free`) and a user id threaded through `get_aquaculture_answer`.
-- **B-081, consultation sub-tasks.** `parallel_executor._run_sub_task` calls `get_*_answer`, which runs with `memory=False` on purpose: a cross-check verdict must not be steered by remembered notes (`cso_agent` docstring). Memory there changes cost, latency and what a cross-check means.
+**The three gaps and how they were settled.**
+- **B-079, CSO: built, see "The CSO's memory and who decides its notes" below.**
+- **B-080, Dr. Aqua: stateless, by the owner's decision.** She is the public agent. Memory for her would need a decision on anonymous users (B-054 isolation), the free-tier lock (`dr_aqua_guards.lock_memory_for_free`) and a user id threaded through `get_aquaculture_answer`. Pinned by `tests/test_agent_memory_tool_usage.py`.
+- **B-081, consultation sub-tasks: `memory=False`, by the owner's decision.** `parallel_executor._run_sub_task` calls `get_*_answer`, which runs with `memory=False` on purpose: a cross-check verdict must not be steered by remembered notes. `get_cso_answer` also passes `memory_tools_on=False`, so a CSO sub-task cannot write a lesson even if a caller forces `memory=True`.
 
-HONEST LIMIT: the tests prove code routes a call correctly. Whether a real model chooses to call a memory tool is only visible in the logs (`<ROLE> memory: search_memory ok=...`, and `AdminAuditLog` action `executive_memory`).
+**The CSO's memory and who decides its notes (B-079).**
+
+The CSO already read shared notes into its prompt. It now also holds `search_memory` and `save_memory`, in the same bounded loop (`internal_rag_tools.run_tool_loop`, at most 4 rounds) as its Tier 4 internal knowledge tools. What changed, and what did not:
+
+- **Offered only on a real conversation.** Not on a cross-check or sub-task (`get_cso_answer` passes `memory_tools_on=False`), not with `memory` off, not on an engineering redirect (no model call), not when `MEMORY_CONTROLLER_MODE` is `off`. At Tier 4 the memory tools come first, then the internal knowledge tools.
+- **Same gates as the others.** Every call goes through `memory_controller.handle`: the kill switch (every mode), then the read or write gate. The role is code's (`cso`). The user and tier are on the `ExecOutcome` made from the request; a `role` or `user_id` the model writes is ignored. `decide_write` finds the CSO in `POLICY["roles"]`, so it is no longer an `unknown_role`. No gate, threshold or `mode()` changed.
+- **The Chief of Staff's plan applies.** For a `scientific` or `analytical` request the router removes `save_memory` (`chief_of_staff._MEMORY_READ_ONLY_FOR`), so the CSO may search but not save there; a strategic request may do both. A tool the plan removes leaves the list and is refused if the model calls it anyway. The audit row records what was offered and removed.
+- **The prompt.** `prompts/exec_tools_prompt.py::CSO_MEMORY_PROMPT` (or `CSO_MEMORY_READ_ONLY_PROMPT` when save is off) is added after the cached prefix. It says a note is never evidence and a borderline note waits for review. The CSO role prompt, its five sections and the constitution are untouched.
+- **Handle numbering.** `_prune_handles` now keeps the numbering when the tools are on, so a later search cannot reuse a citation tag the model was already shown. A dropped note's handle carries no memory id, so it still cannot be counted as cited.
+
+**Governance of a CSO note.** `POLICY["roles"]["CSO"] = {review: coo, escalate_to: ceo, bypass_salience: False}`.
+
+| Step | Who | What |
+|---|---|---|
+| 1 | CSO | Calls `save_memory` |
+| 2 | Memory controller (enforce) | Salience gate: below 0.30 refused, 0.30 to 0.50 saved on **probation** (served to no one), 0.50 and above active. Names the COO as reviewer |
+| 3 | COO | Sees it in the held list (`controller.list_held`: `review_by: coo`, `escalate_to: ceo`) and calls `promote_memory(signature, reasoning)` |
+| 4 | COO tool | **Does not promote.** Writes `AdminAuditLog` action **`cso_note_escalated_to_ceo`** (actor `ai_coo`, the signature, `escalated_to: ceo`, `status: pending_ceo_approval`, the COO's reasoning; never the note's text). The note stays on probation. Needs no `COO_AUTO_APPROVAL`, because it approves nothing. Fails closed: no audit row, no escalation |
+| 5 | CEO | `GET /api/memory/probation` (`INTERNAL_CEO_KEY`) lists it; `POST /api/memory/{signature}/promote` releases it (`memory_status_change`, actor the CEO's `X-Admin-Id`). No agent key opens these |
+| 6 | | A note the CEO does not release stays on probation. The COO's `consolidate_memories` skips CSO notes (`_coo_roles`), so a merge cannot activate one on the COO's say-so |
+
+**Limits.** (a) The CEO's endpoint has no reject action: a note the CEO declines stays on probation, and nothing archives it automatically. (b) "Request external verification" has no code path; the CEO does that outside the system. (c) `escalate_to` is read by `list_held` and `promote_memory` only, not by `decide_write`. (d) In `shadow` mode nothing is held, so nothing is escalated until enforce has held a CSO note. (e) The COO's reasoning is a model's words, stored as written (secrets masked, 600 characters).
+
+HONEST LIMIT: the tests prove code routes a call correctly. Whether a real model chooses to call a memory tool is only visible in the logs (`<ROLE> memory: search_memory ok=...`, and `AdminAuditLog` action `executive_memory`). The escalation is visible as `AdminAuditLog` action `cso_note_escalated_to_ceo`.
 
 ## 7. Immune System
 
@@ -1177,7 +1200,7 @@ backend/app/
     council.py  (1090)  AI Executive Council protocol (multi-agent debate) and call_model
     council_governance.py  (175)  Council and consultation governance rows
     cross_validation.py  (227)  Clause 5 cross-validation between executives
-    cso_agent.py  (447)  AI_CSO answer function (fish health; no tool loop)
+    cso_agent.py  (519)  AI_CSO answer function (fish health; its own bounded loop for the memory tools and, at Tier 4, the internal knowledge tools)
     cto_agent.py  (1269)  AI_CTO answer function (tool loop, read-before-write, hotfix tools, distilled rules)
     cto_authorization.py  (224)  CTO authorization request (code change): shape and validation
     cto_code_tools.py  (313)  draft_code_fix: Qwen-Coder drafts, difflib makes the patch. Not wired into cto_agent
@@ -1548,6 +1571,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-23 | 1.13 | branch `feat/cso-memory-tools` (hash `TODO: verify` after commit), stacked on 1.12 | Backlog B-079: the CSO now holds `search_memory` and `save_memory`. `cso` is in `memory_tools.ROLES` and `MEMORY_ROLES`; `POLICY["roles"]["CSO"]` reviews with the COO and escalates to the CEO (`escalate_to`, a new key no gate reads). The COO's `promote_memory` takes an optional `reasoning` and, for a CSO note, ESCALATES instead of promoting: it writes `AdminAuditLog` action `cso_note_escalated_to_ceo` (fails closed) and the CEO decides through the existing `/api/memory/{signature}/promote`. `list_held` shows `escalate_to` for the CSO only; `_coo_roles` leaves the CSO out of a merge. `internal_rag_tools.run_tool_loop` gained two optional keywords, `cso_agent` runs the memory tools through `memory_controller.handle` with the request's user and tier, `get_cso_answer` offers none (B-081), the router's `scientific` and `analytical` types still remove `save_memory`. New `CSO_MEMORY_PROMPT`. Dr. Aqua (B-080) and consultation sub-tasks (B-081) unchanged by decision. New `tests/test_cso_memory_tools.py`; updated 6.7. Not merged when written |
 | 2026-12-23 | 1.12 | branch `feat/agent-memory-tool-usage` (hash `TODO: verify` after commit) | Backlog B-078, Item 2 of 6 of the duplicate and wiring audit: which agents use the memory tools. New section 6.7 (per-agent table, invocation path, tier and mode limits, the three gaps) and new test file `tests/test_agent_memory_tool_usage.py` (30 tests). The audit found the CAO, COO, CMO and CTO fully wired (tools offered, user id and tier on the outcome, every call through the memory controller) and changed NO application code. Three gaps are open and need an owner decision, not a refactor: the CSO has a memory read but no memory tools (B-079), Dr. Aqua has no memory (B-080), consultation sub-tasks run with memory off (B-081). Not merged when written |
 | 2026-12-23 | 1.11 | branch `refactor/immune-threshold-tuner-phase2` (hash `TODO: verify` after commit) | Backlog B-076, Phase 2 of the duplicate audit: `governance/routing_optimizer.py` renamed to `governance/immune_threshold_tuner.py`, because its old headline ("Gaussian optimizer, light") was wrong: it uses Welford statistics and a fixed step, not a Gaussian process. The old path is a re-export shim, so nothing that imported it breaks. Direct imports updated in `immune_routing.py`, `agents/cos_cost_tools.py` and five test files. No logic changed; one log line prefix changed (`routing_optimizer:` to `immune_threshold_tuner:`). Updated 0.2 (version), 3.1, 5.5, 6.6, 7, 7.2, 12, 13, 14.3. Not merged when written |
 | 2026-12-23 | 1.10 | branch `refactor/shared-helpers-phase1` (hash `TODO: verify` after commit) | Backlog B-075, Phase 1 of the duplicate audit: new package `app/shared` (`utils.naive_utc`, `constants.TIER_HIERARCHY` with `TIERS`, `normalize_tier`, `tier_level`). Three private `_naive_utc` copies and four copies of the tier ladder now use it (`memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `orchestration/agent_registry.py`); every old name still works. No gate, threshold or `mode()` changed. New section 6.6 (layers, not duplicates); updated 3.2 and 13. New test file `tests/test_shared_helpers.py`. Not merged when written |

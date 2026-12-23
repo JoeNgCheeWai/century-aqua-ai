@@ -184,15 +184,17 @@ Gate for Phase 2: B-010 to B-013 done and validated.
 - [x] **B-078** Item 2 of 6 of the audit: do the agents really use the memory tools (P2, Who: AI) — **PR OPEN** (`feat/agent-memory-tool-usage`), ticked while the PR is open. This ticks the AUDIT and its tests only: three gaps stay open (B-079 to B-081)
   - Done: audited the CAO, COO, CMO, CTO, CSO and Dr. Aqua. The CAO, COO, CMO and CTO are fully wired: both tools offered, every call through `memory_controller.handle`, `user_id` and `user_tier` set by code on the outcome, gates enforced (30 tests in `tests/test_agent_memory_tool_usage.py`, including a kill-switch check in all three modes). No application code changed. `SYSTEM_MANUAL.md` 6.7 holds the table.
   - Not provable by any test: that a real model chooses to call a memory tool. Watch `<ROLE> memory: search_memory ok=...` in the logs and `AdminAuditLog` action `executive_memory`.
-- [ ] **B-079** CSO: memory read but no memory tools (P2, Decider: Joe)
-  - Today: `cso_agent._memory_block` puts notes in the prompt (always enforcing, Medium floor). No `search_memory` or `save_memory`, no tool loop, no CSO row in `ctl.POLICY["roles"]`. `tests/test_cso_agent.py` and its docstring say "no tools" on purpose.
-  - Options: (A) leave it, the read is enough for science answers (recommended until a need is shown). (B) add `search_memory` only (read-only, no write risk): `memory_tools.ROLES`, `exec_tools.SPECS`, the router table, a bounded loop. (C) both tools: also needs a CSO write policy and a reviewer for its probation notes.
-- [ ] **B-080** Dr. Aqua: memory (P3, Decider: Joe)
+- [x] **B-079** CSO: memory tools, with the COO reviewing and the CEO deciding its borderline notes (P2, Decider: Joe, decided: option C) — **PR OPEN** (`feat/cso-memory-tools`), ticked while the PR is open
+  - Done: `cso` in `memory_tools.ROLES` and `MEMORY_ROLES`; `POLICY["roles"]["CSO"]` = review `coo`, `escalate_to` `ceo`; the CSO's own bounded loop offers both tools on a real conversation and runs them through `memory_controller.handle` with the request's user and tier; the router's table lists them; `CSO_MEMORY_PROMPT` tells it to use them. The COO's `promote_memory` takes a `reasoning` and ESCALATES a CSO note (AdminAuditLog `cso_note_escalated_to_ceo`, fails closed, needs no `COO_AUTO_APPROVAL`) instead of promoting it; the CEO decides through `POST /api/memory/{signature}/promote`. No gate, threshold or `mode()` changed. `tests/test_cso_memory_tools.py` (61 tests); `SYSTEM_MANUAL.md` 6.7.
+  - Not provable by any test: that a real CSO chooses to call a memory tool, or that a real COO writes good reasoning. Watch `AdminAuditLog` actions `executive_memory` and `cso_note_escalated_to_ceo`.
+  - Open limits (not built, each a small follow-up if wanted): the CEO has no REJECT action (a declined note stays on probation, nothing archives it); no "request external verification" path; `COO_AUTO_APPROVAL` is still `off` in `render.yaml`, which does not affect the CSO escalation but still stops the COO promoting the CAO's, CTO's and CMO's notes.
+  - Branched from `feat/agent-memory-tool-usage` (B-078, not merged when written), so this PR carries that commit too; merge B-078 first.
+- [ ] **B-080** Dr. Aqua: memory (P3, Decider: Joe, decided: keep her stateless)
   - Today: none. One plain call, no user id or tier in `get_aquaculture_answer`. Free tier has episodic memory off by policy (`dr_aqua_guards.lock_memory_for_free`).
-  - Needs first: B-054 isolation for anonymous callers, and whether the public agent should remember at all. Recommendation: no, keep her stateless.
-- [ ] **B-081** Consultation and sub-task calls run with memory off (P3, Decider: Joe)
+  - Needs first: B-054 isolation for anonymous callers, and whether the public agent should remember at all. DECIDED 2026-12-23: no, keep her stateless. Left open only so a future change of mind has a place to land; pinned by `tests/test_agent_memory_tool_usage.py`.
+- [ ] **B-081** Consultation and sub-task calls run with memory off (P3, Decider: Joe, decided: keep `memory=False`)
   - Today: `parallel_executor._run_sub_task` calls `get_*_answer`, which pass `memory=False` (and `tools=False` for the CAO and COO) and take no tier. The `user_id` does travel.
-  - Off on purpose (a cross-check verdict must not be steered by remembered notes). Turning memory on for a consultation changes cost, latency and the meaning of a cross-check. Decide per path.
+  - Off on purpose (a cross-check verdict must not be steered by remembered notes). DECIDED 2026-12-23: keep `memory=False` to preserve the independence of cross-checks. `get_cso_answer` also passes `memory_tools_on=False`, so a CSO sub-task cannot write a lesson.
 - [ ] **B-023** Add `orchestration_plan` to `admin_store.DETAIL_KEYS` (P2, Who: AI)
   - Without it `GET /api/admin/audit` redacts the cost rows, so the dashboard in B-032 cannot read them.
   - Done when: the cost fields show in the audit endpoint and a test pins the allow-list.
@@ -301,6 +303,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-23**: B-079 done in code (PR `feat/cso-memory-tools`, ticked while the PR is open): the CSO has `search_memory` and `save_memory`; its borderline notes are reviewed by the COO and decided by the CEO (`cso_note_escalated_to_ceo`). B-080 and B-081 decided and left as designed (stateless, `memory=False`).
 - **2026-12-23**: Added B-078 (audit of agent memory tool usage, ticked while PR `feat/agent-memory-tool-usage` is open; the audit and tests only) and B-079 to B-081 (the three gaps found, each an owner decision). No application code changed.
 - **2026-12-23**: B-076 done in code (PR `refactor/immune-threshold-tuner-phase2`, ticked while the PR is open): `routing_optimizer.py` renamed to `immune_threshold_tuner.py` with a re-export shim. Added B-077 (delete the shim later).
 - **2026-12-23**: Added B-075 (Phase 1 of the duplicate audit: shared helpers in `app/shared`, ticked while the PR `refactor/shared-helpers-phase1` is open) and B-076 (Phase 2: naming confusion in `routing_optimizer.py`). Noted the audit's finding on B-061 (layered, one real overlap).

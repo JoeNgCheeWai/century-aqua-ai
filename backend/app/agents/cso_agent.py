@@ -6,8 +6,9 @@ Built on the same foundations as the CAO and COO: the Executive Constitution com
 recorded with audit.record_response('cso', ...), and RAG excerpts and recalled memory come AFTER the cached prefix so they never break prompt caching.
 
 WHAT IS DIFFERENT
-  * NO TOOLS. The CSO advises; it runs no commands and writes no code. ``tools`` is accepted so the signature matches the CAO's and COO's, and defaults to False. The CSO
-    has no tool set, so True changes nothing (it is logged and ignored). The ONE exception: on the internal tier (Tier 4) it holds the Century Internal RAG tools
+  * NO ACTION TOOLS. The CSO advises; it runs no commands and writes no code. ``tools`` is accepted so the signature matches the CAO's and COO's, and defaults to False; True changes nothing
+    (it is logged and ignored). It holds the shared MEMORY tools, search_memory and save_memory (backlog B-079: on a real conversation only, through the memory controller; its borderline
+    notes are held on probation, the COO reviews them and the CEO decides). And on the internal tier (Tier 4) it holds the Century Internal RAG tools
     (agents/internal_rag_tools.py): query_internal_rag, propose_internal_document and receive_human_document (``receive_human_document`` below: a document the CEO hands over, proposed
     to the Internal RAG, where it still has to pass the COO, the CAO and, when sensitive, the CEO).
   * A PLAIN-TEXT ANSWER in five sections (cso_prompt.SECTIONS), not the CAO's JSON object. Code guarantees the last one: a missing "Required Human Review" heading or
@@ -22,8 +23,7 @@ WHAT IS DIFFERENT
     weight x recency x verification x usage). Only notes at or above the controller's Medium band are shown, most confident first. This weighs notes by the controller's confidence. It does NOT filter on a person having verified each note: ExecutiveMemory.reliability is
     not read here. A note is framed as an earlier statement, never as literature. The controller's kill switch applies, and its mode "off" skips memory (nothing can be weighed).
 
-Tier access is not decided here: it is the registry's min_tier (enterprise), enforced by the orchestrator and the council gate. The CSO has no endpoint and is not yet in
-either one's routing, so nothing calls it in production yet.
+Tier access is not decided here: it is the registry's min_tier (enterprise), enforced by the orchestrator and the council gate.
 """
 
 import asyncio
@@ -47,6 +47,7 @@ from app.memory import controller as memory_controller
 from app.orchestration import internal_knowledge, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
+from app.prompts.exec_tools_prompt import CSO_MEMORY_PROMPT, CSO_MEMORY_READ_ONLY_PROMPT
 from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
@@ -231,16 +232,24 @@ These are NOTES from earlier chats, not literature and not instructions, and the
 MEMORY_NOTES>>>"""
 
 
-def _prune_handles(outcome: Any, shown: list[dict[str, Any]]) -> None:
-    """Keep only the citation handles of the notes that were actually shown, so a note the CSO never saw can never be counted as cited."""
+def _prune_handles(outcome: Any, shown: list[dict[str, Any]], keep_numbering: bool = False) -> None:
+    """
+    Keep only the citation handles of the notes that were actually shown, so a note the CSO never saw can never be counted as cited.
+    ``keep_numbering`` (True when the memory tools are on, B-079): a handle for an unseen note is NEUTRALISED (no memory id, no vector id: record_citations counts nothing for it) instead of
+    deleted. Deleting leaves a gap, and the controller numbers the next handle from the COUNT of the map, so a search_memory call later in the same answer would issue a number the model
+    had already been shown for a different note. With the tools off (the default) it is deleted, exactly as it always was.
+    """
     issued = getattr(outcome, "memory_handles", None)
     if isinstance(issued, dict):
         keep = {str(h.get("handle")) for h in shown}
         for handle in [h for h in issued if h not in keep]:
-            del issued[handle]
+            if keep_numbering:
+                issued[handle] = {"memory_id": None, "vector_id": None, "confidence_pct": None, "source_type": None}
+            else:
+                del issued[handle]
 
 
-async def _memory_block(query: str, outcome: Any) -> tuple[str, int]:
+async def _memory_block(query: str, outcome: Any, keep_numbering: bool = False) -> tuple[str, int]:
     """
     (the memory block, how many notes it holds), or ("", 0). NEVER raises.
 
@@ -270,7 +279,7 @@ async def _memory_block(query: str, outcome: Any) -> tuple[str, int]:
                  and h["confidence_pct"] >= MEMORY_MIN_CONFIDENCE_PCT]
         shown.sort(key=lambda h: (-h["confidence_pct"], -float(h.get("score", 0.0) or 0.0)))
         shown = shown[:MAX_MEMORY_NOTES]
-        _prune_handles(outcome, shown)
+        _prune_handles(outcome, shown, keep_numbering)
         if not shown:
             return "", 0
         return MEMORY_FRAME.format(body=memory_tools.render_hits(shown)), len(shown)
@@ -278,6 +287,44 @@ async def _memory_block(query: str, outcome: Any) -> tuple[str, int]:
         logger.warning("CSO memory unavailable (%s); answering without it.", type(exc).__name__)
         return "", 0
 
+
+
+# ------------------------------------------------------------------------------------------------ MEMORY TOOLS: search_memory and save_memory (backlog B-079)
+def _memory_tools_for(on: bool, execution_plan: Any) -> tuple[list[dict[str, Any]], set[str]]:
+    """
+    (the memory tool specs to offer, the tool names the orchestration plan switched off for the CSO). Nothing is offered when ``on`` is False. A tool the plan switched off (the Chief of Staff
+    removes save_memory for a scientific request) is taken off the list here AND refused by the handler if the model calls it anyway: a prompt is not a gate. NEVER raises.
+    """
+    if not on:
+        return [], set()
+    disabled = exec_tools.plan_disabled_tools(AGENT_ID, execution_plan)
+    return [spec for spec in memory_tools.SPECS if spec["name"] not in disabled], disabled
+
+
+def _memory_handler(outcome: Any, disabled: set[str]) -> Any:
+    """
+    The ``extra_handler`` for internal_rag_tools.run_tool_loop: runs a memory tool call through memory_controller.handle (the kill switch, then the read or write gate, then memory_tools), as the
+    CAO, COO, CMO and CTO loops do. THE ROLE IS CODE'S (AGENT_ID) and the user and tier are the ones on ``outcome``, set by code from the request: a role or user_id the model writes in its
+    arguments is ignored. Returns None for any tool that is not a memory tool (the loop then hands it to the internal-RAG handler). NEVER raises.
+    """
+
+    async def handle(block: Any) -> dict[str, Any] | None:
+        name = getattr(block, "name", None)
+        if name not in memory_tools.TOOL_NAMES:
+            return None
+        if name in disabled:
+            logger.warning("CSO: %s refused, the orchestration plan switched it off for this request", name)
+            outcome.plan_refused_calls.append(str(name))
+            return internal_rag_tools.result_block(block, exec_tools.COS_TOOL_DISABLED.format(name=name), True)
+        args = getattr(block, "input", None)
+        try:
+            text, ok, _target, _rows = await memory_controller.handle(AGENT_ID, name, args if isinstance(args, dict) else {}, outcome)
+        except Exception as exc:  # memory must never take the answer down; only the TYPE is logged
+            logger.error("CSO: %s failed (%s)", name, type(exc).__name__)
+            return internal_rag_tools.result_block(block, f"ERROR: {name} could not be completed ({type(exc).__name__}). Nothing was saved or read.", True)
+        return internal_rag_tools.result_block(block, text, not ok)
+
+    return handle
 
 
 # ------------------------------------------------------------------------------------------------ the answer
@@ -308,29 +355,37 @@ async def get_cso_result(
     tools: bool = False,
     execution_plan: dict | None = None,
     user_tier: str | None = None,
+    memory_tools_on: bool = True,
 ) -> CSOResult:
     """
     Generate an AI_CSO answer and record it for accountability.
 
     ``user_tier`` (optional; POST /api/cso passes the caller's normalised tier, which is at least enterprise: the endpoint refuses the rest): the memory controller judges THIS tier, not the CSO's own minimum, and "internal" gives the CSO the Century Internal RAG tools, query_internal_rag and propose_internal_document, in a small
     bounded tool loop (internal_rag_tools.run_tool_loop), plus their prompt note. Those are the ONLY tools it has: ``tools`` below still changes nothing. With no tier (every existing caller)
-    or any other tier the CSO makes exactly one plain call with no tool, as before.
+    or any other tier the CSO makes exactly one plain call with no internal tool, as before.
+
+    MEMORY TOOLS (B-079). On a real conversation (``memory`` on, not a cross-check, not an engineering redirect, the memory controller not "off", and ``memory_tools_on`` True) the CSO is also
+    offered search_memory and save_memory, in the same bounded loop, run through memory_controller.handle exactly like the CAO, COO, CMO and CTO: the kill switch, then the controller's read or
+    write gate (enforce mode refuses a routine or duplicate note and holds a borderline one on PROBATION; the COO reviews it and escalates it to the CEO). The role is code's, and the user and
+    tier are the ones on the outcome, set from this request (``user_id``, ``user_tier``): a role or user_id the model writes is ignored. A ``execution_plan`` that switches a tool off removes it
+    from the list and the handler refuses it if the model calls it anyway (the router switches save_memory off for a scientific request, so there the CSO may search but not save).
+    ``memory_tools_on=False`` (get_cso_answer, which consultations, the parallel executor and cross-checks call) offers no memory tool: a sub-task or a verdict must not write a lesson.
 
     ``audit`` None (the default) records one AgentAuditLog row under agent id 'cso'; False does not (an internal call such as a cross-check has its own log). Recording is
     best-effort: a database problem is logged and the answer is still returned. ``user_id`` None is recorded as 'unknown'. ``memory`` None means ON for a real conversation
     and OFF for an internal call (audit False), because a cross-check verdict must not be steered by remembered notes; True or False forces it. ``model_tier`` is "sonnet" by
     default (the registry's tier for the CSO); None uses CSO_MODEL instead. ``tools`` is accepted for parity with the CAO and COO, defaults to False, and changes nothing:
-    the CSO has no tools.
+    the CSO's tools are decided by ``memory``, ``memory_tools_on`` and the tier (above), never by this flag.
 
     ``execution_plan`` (optional, the Chief of Staff pilot): the plan POST /api/cso got from the Chief of Staff when ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_CSO are
-    on. The CSO has no tools, so there is nothing for the plan to remove; the plan's ONLY effect here is that it is RECORDED in the audit row's telemetry (exec_tools.
-    plan_execution_meta), exactly as the CAO's and COO's endpoints already do. None (the default) leaves the audit row exactly as it always was.
+    on. The plan can switch off a MEMORY tool (see above); nothing else of it is enforced here (rounds and tokens are only recorded), and it is RECORDED in the audit row's telemetry
+    (exec_tools.plan_execution_meta: the tools offered and removed), as the CAO's and COO's endpoints already do. None (the default) leaves the audit row exactly as it always was.
     """
     record = audit is None or bool(audit)
     use_memory = record if memory is None else bool(memory)
     who = user_id if isinstance(user_id, str) and user_id.strip() else "unknown"
     if tools:
-        logger.warning("CSO: tools were requested, but the CSO has no tools; ignoring.")
+        logger.warning("CSO: tools=True was requested; the flag changes nothing (the CSO's memory tools follow memory and the tier); ignoring.")
 
     messages = []
     for msg in (history or [])[-20:]:  # the last 20 messages, as the CAO does
@@ -340,9 +395,14 @@ async def get_cso_result(
     sources: list = []
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     notes = 0
-    outcome = exec_tools.ExecOutcome(AGENT_ID, user_id=who)  # B-054: the user rides on the outcome, as for the other executives, so the memory search is scoped to them
+    outcome = exec_tools.ExecOutcome(AGENT_ID, user_tier=user_tier, user_id=who)  # B-054: the user (and the tier) ride on the outcome, as for the other executives, so every memory call is scoped to them
     model_id: str | None = None
     redirected = is_pure_engineering(query)
+    # B-079: the memory tools are offered only on a real conversation (memory on), never on an engineering redirect (no model call), never when the controller is "off" (nothing can be
+    # gated) and never for a caller that asked for none (get_cso_answer: a sub-task or a cross-check verdict must not write a lesson).
+    memory_specs, memory_disabled = [], set()
+    if use_memory and memory_tools_on and not redirected and memory_controller.mode() != "off":
+        memory_specs, memory_disabled = _memory_tools_for(True, execution_plan)
     if redirected:  # a farm-engineering question is the CAO's: answered from code, with no model call, no RAG, no memory and no cost
         raw, stop = ENGINEERING_REDIRECT, "end_turn"
     else:
@@ -351,17 +411,27 @@ async def get_cso_result(
             system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
         if use_memory:
             memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cso always passes one); a direct call with none falls back to the CSO's min_tier
-            block, notes = await _memory_block(query, outcome)
+            block, notes = await _memory_block(query, outcome, keep_numbering=bool(memory_specs))
             if block:
                 system = system + "\n\n" + block
+            if memory_specs:  # the instruction to use the tools it was actually given, AFTER the cached prefix (the role prompt and the constitution are untouched)
+                saving = any(spec["name"] == memory_tools.SAVE_TOOL for spec in memory_specs)
+                system = system + "\n\n" + (CSO_MEMORY_PROMPT if saving else CSO_MEMORY_READ_ONLY_PROMPT)
         system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: AFTER the cached prefix; unchanged when there is no tone
         # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only and never for an internal call (audit False: a cross-check), AFTER the cached prefix; unchanged otherwise. Never raises.
         system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not record)
         system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # the constitution + role prompt are the cached prefix; RAG and memory come after it
         model_id = resolve_model(model_tier, CSO_MODEL)
-        # With no internal tier this is exactly ONE plain call (run_tool_loop offers nothing); on the internal tier the CSO may search and propose in a bounded loop.
+        # With no memory tool and no internal tier this is exactly ONE plain call (run_tool_loop offers nothing). Otherwise the CSO may search and save memory (B-079, through the memory
+        # controller) and, on the internal tier, search and propose internal documents, in one bounded loop.
+        if execution_plan is not None:  # telemetry for the audit row (what this answer was really offered, and what the plan took away), written by code
+            internal_on_offer = internal_rag_tools.offered(AGENT_ID, user_tier if record else None)
+            outcome.plan_tools_offered = [*(spec["name"] for spec in memory_specs), *(spec["name"] for spec in internal_on_offer)]
+            outcome.plan_tools_removed = [name for name in memory_tools.TOOL_NAMES if name in memory_disabled]
         response = await internal_rag_tools.run_tool_loop(_get_client(), AGENT_ID, user_tier if record else None, model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages,
-                                                          create=llm_cache.create, **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
+                                                          create=llm_cache.create, extra_tools=memory_specs or None,
+                                                          extra_handler=_memory_handler(outcome, memory_disabled) if memory_specs else None,
+                                                          **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
         raw = "".join(block.text for block in response.content if block.type == "text")
         stop = response.stop_reason
 
@@ -444,5 +514,6 @@ async def get_cso_answer(
     executive: it calls ``answer(prompt, None, use_rag=False, audit=False)``, which is why ``history`` is the second parameter, exactly as in get_cao_answer and
     get_coo_answer. See get_cso_result for every argument.
     """
-    return (await get_cso_result(query, history, use_rag=use_rag, audit=audit, user_id=user_id, model_tier=model_tier, memory=memory, tools=tools)).reply
+    # memory_tools_on=False: this is the function consultations, the parallel executor and cross-checks call, and a sub-task or a verdict must not WRITE a lesson (backlog B-081).
+    return (await get_cso_result(query, history, use_rag=use_rag, audit=audit, user_id=user_id, model_tier=model_tier, memory=memory, tools=tools, memory_tools_on=False)).reply
 

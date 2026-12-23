@@ -7,7 +7,7 @@ WHAT IT SITS IN FRONT OF (nothing is replaced; each is called through, so every 
 
 THE SEVEN CALL SITES route here with unchanged signatures:
   with_memory(system, agent_role, query)   <- cao_agent, coo_agent, cmo_agent, cto_agent                     (read: past approvals into the prompt)
-  handle(role, name, args, outcome)        <- exec_tools.handle_block (CAO, COO, CMO) and cto_agent's loop   (the two memory tools)
+  handle(role, name, args, outcome)        <- exec_tools.handle_block (CAO, COO, CMO), cto_agent's loop and cso_agent's loop   (the two memory tools)
   save_approved_strategy(audit_id, actor)  <- api/authorization.py                                           (write: a CEO approval is remembered)
 
 MODES (env MEMORY_CONTROLLER_MODE; anything unrecognised means shadow, never enforce):
@@ -114,10 +114,13 @@ POLICY: dict[str, Any] = {
     },
     # Who may write, and who reviews what lands on probation. The COO's own memories go to the CEO (the COO never reviews itself, as elsewhere).
     # The CEO is a person: no salience floor, never held back.
+    # ``escalate_to`` (B-079, the CSO): the COO reviews first but may NOT promote or merge the note itself. It records an escalation (AdminAuditLog action
+    # cso_note_escalated_to_ceo) and the CEO decides, because a CSO note can shape a scientific answer. It adds a key; no gate reads it (decide_write reads ``review`` only).
     "roles": {
         "CAO": {"review": "coo", "bypass_salience": False},
         "CTO": {"review": "coo", "bypass_salience": False},
         "CMO": {"review": "coo", "bypass_salience": False},
+        "CSO": {"review": "coo", "escalate_to": "ceo", "bypass_salience": False},
         "COO": {"review": "ceo", "bypass_salience": False},
         "CEO": {"review": "none", "bypass_salience": True},
     },
@@ -900,8 +903,10 @@ async def list_held(limit: int = HELD_LIMIT) -> tuple[list[dict[str, Any]], int]
     for row in rows:
         score = salience(row["title"], row["insight"], row["context"] or "")
         role = str(row["role"])
+        policy = POLICY["roles"].get(role, {})
         items.append({"signature": row["vectorId"], "agent_name": role.lower(), "title": row["title"], "created_at": row["createdAt"],
-                      "salience_score": score.score, "salience_band": score.band, "review_by": POLICY["roles"].get(role, {}).get("review", "unknown")})
+                      "salience_score": score.score, "salience_band": score.band, "review_by": policy.get("review", "unknown"),
+                      **({"escalate_to": policy["escalate_to"]} if policy.get("escalate_to") else {})})  # only the CSO's: the COO reviews it, then this person decides
     return items, total
 
 
@@ -958,8 +963,9 @@ async def review_promote(signature: Any, actor: Any, reason: str = "ceo_review")
 # because a rule a model rewrote could say something no one wrote. Its context says how many episodes it stands for. The head keeps its own vector (so no new embedding
 # is paid for); that vector's stored copy of the context is not updated, only the Postgres row is.
 # WHO MAY BE MERGED: only the roles the COO reviews in POLICY["roles"] (the CAO, CTO and CMO). The COO's own memories are the CEO's to review, as with promote().
+# A role with ``escalate_to`` (the CSO) is left out: the COO reviews it first, but the CEO decides, so a merge must never make its notes active on the COO's say-so.
 def _coo_roles() -> list[str]:
-    return sorted(role for role, policy in POLICY["roles"].items() if policy["review"] == "coo")
+    return sorted(role for role, policy in POLICY["roles"].items() if policy["review"] == "coo" and not policy.get("escalate_to"))
 
 
 def _episodes_sync(roles: list[str], limit: int) -> list[dict[str, Any]]:
