@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.11
+- **Version:** 1.12
 - **Date:** December 23, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -401,6 +401,38 @@ They share no code. They stay separate (merging would make `governance` import f
 - No gate, mode function or threshold changed in Phase 1.
 
 Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `agents/registry.py`, `orchestration/agent_registry.py`, `governance/immune_threshold_tuner.py`, `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `shared/utils.py`, `shared/constants.py`, `tests/test_shared_helpers.py`, `render.yaml`.
+
+### 6.7 Which agents use the memory tools (audit of 2026-12-23, B-078)
+
+Every row is pinned by `tests/test_agent_memory_tool_usage.py` (30 tests, scripted model, no network or database). No application code changed in this audit: the four executives with a tool loop were already fully wired. Three gaps remain and each needs an owner decision (B-079, B-080, B-081).
+
+| Agent | Pre-loaded read | `search_memory` and `save_memory` | Where the user id and tier travel | State |
+|---|---|---|---|---|
+| CAO | `memory_controller.with_memory` (approved strategies) | Offered by `exec_tools.SPECS["cao"]`, run by `exec_tools.handle_block`, then `memory/controller.py::handle` | `exec_tools.tool_loop` puts `user_id` and `user_tier` on `ExecOutcome`; `set_user_tier` runs before the read | ✅ |
+| COO | Same | Same (`SPECS["coo"]`) | Same | ✅ |
+| CMO | Same | Same (`SPECS["cmo"]`); its image tool rides in the same `tool_loop` as `extra_tools` | Same (passed as `user_id=`, `user_tier=`) | ✅ |
+| CTO | Same | Offered by `cto_agent._create_with_reader`, run by `memory_controller.handle` | A `SimpleNamespace(user_id, user_tier)` made by code | ✅ (a code guard refuses `save_memory` for a routine edit) |
+| CSO | Its own `cso_agent._memory_block` (not `with_memory`): always enforcing, Medium confidence floor | None. No tool loop, `cso` is not in `memory_tools.ROLES`, and `POLICY["roles"]` has no CSO | Read only: `outcome.user_id` and `ctl._tier_of` | 🚧 read yes, tools no (B-079) |
+| Dr. Aqua | None | None. One plain call; her answer function takes no user and no tier | Not carried | ❌ by design today (B-080) |
+| Consultation sub-tasks (all agents) | Off (`memory=False`) | Off (`tools=False` for the CAO and COO) | `user_id` yes, tier no | 🚧 (B-081) |
+
+**Invocation path.** The model asks for a tool, `exec_tools.handle_block` (or the CTO's loop) calls `memory_controller.handle(role, name, args, outcome)`, which checks the kill switch, then `decide_write` or `decide_read`, then calls `memory_tools.handle`. The role and the user come from code (the outcome), never from the model's arguments. Per answer: at most 3 saves and 3 searches.
+
+**Doctrine 2.4 and 13.1.2, step by step.** Step 2 (memory read) is the `with_memory` call for approved strategies. `search_memory` is the model's own choice: code never forces it (no `tool_choice`), and a prompt is an instruction, not a gate (`prompts/exec_tools_prompt.py::MEMORY_PROMPT`; the CTO's is narrower). Step 7 (memory write) happens only when the model calls `save_memory` and the gate agrees, or when a person approves a request (`save_approved_strategy`). The Doctrine tool names `diagnose_disease`, `recommend_protocol`, `analyze_market`, `generate_campaign` and `track_kpis` do not exist in code (section 3.1).
+
+**Tier and mode restrictions (unchanged).**
+- Free tier: no episodic memory (`POLICY["tiers"]["episodic"]` is `pro`).
+- A plan can remove `save_memory` for a non-strategic query type (`chief_of_staff._gate_memory`).
+- On a per-user tier a save with no signed-in user is refused in every mode.
+- `MEMORY_CONTROLLER_MODE=enforce` refuses a routine or duplicate save and a search with too few words; `shadow` only logs them.
+- A killed agent has no memory in every mode.
+
+**The three gaps, and why they are decisions and not fixes.**
+- **B-079, CSO.** Giving it `search_memory` and `save_memory` means adding `cso` to `memory_tools.ROLES` and `MEMORY_ROLES`, a CSO row in `ctl.POLICY["roles"]` (the enforce-mode write policy: who reviews its probation notes?), `exec_tools.SPECS`, the router table, and a tool loop in `cso_agent.py`. `tests/test_cso_agent.py` and the CSO's docstring say it "has no tools" on purpose, and a note a model saved could shape a scientific answer.
+- **B-080, Dr. Aqua.** She is the public agent. Memory for her needs a decision on anonymous users (B-054 isolation), the free-tier lock (`dr_aqua_guards.lock_memory_for_free`) and a user id threaded through `get_aquaculture_answer`.
+- **B-081, consultation sub-tasks.** `parallel_executor._run_sub_task` calls `get_*_answer`, which runs with `memory=False` on purpose: a cross-check verdict must not be steered by remembered notes (`cso_agent` docstring). Memory there changes cost, latency and what a cross-check means.
+
+HONEST LIMIT: the tests prove code routes a call correctly. Whether a real model chooses to call a memory tool is only visible in the logs (`<ROLE> memory: search_memory ok=...`, and `AdminAuditLog` action `executive_memory`).
 
 ## 7. Immune System
 
@@ -1516,6 +1548,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-23 | 1.12 | branch `feat/agent-memory-tool-usage` (hash `TODO: verify` after commit) | Backlog B-078, Item 2 of 6 of the duplicate and wiring audit: which agents use the memory tools. New section 6.7 (per-agent table, invocation path, tier and mode limits, the three gaps) and new test file `tests/test_agent_memory_tool_usage.py` (30 tests). The audit found the CAO, COO, CMO and CTO fully wired (tools offered, user id and tier on the outcome, every call through the memory controller) and changed NO application code. Three gaps are open and need an owner decision, not a refactor: the CSO has a memory read but no memory tools (B-079), Dr. Aqua has no memory (B-080), consultation sub-tasks run with memory off (B-081). Not merged when written |
 | 2026-12-23 | 1.11 | branch `refactor/immune-threshold-tuner-phase2` (hash `TODO: verify` after commit) | Backlog B-076, Phase 2 of the duplicate audit: `governance/routing_optimizer.py` renamed to `governance/immune_threshold_tuner.py`, because its old headline ("Gaussian optimizer, light") was wrong: it uses Welford statistics and a fixed step, not a Gaussian process. The old path is a re-export shim, so nothing that imported it breaks. Direct imports updated in `immune_routing.py`, `agents/cos_cost_tools.py` and five test files. No logic changed; one log line prefix changed (`routing_optimizer:` to `immune_threshold_tuner:`). Updated 0.2 (version), 3.1, 5.5, 6.6, 7, 7.2, 12, 13, 14.3. Not merged when written |
 | 2026-12-23 | 1.10 | branch `refactor/shared-helpers-phase1` (hash `TODO: verify` after commit) | Backlog B-075, Phase 1 of the duplicate audit: new package `app/shared` (`utils.naive_utc`, `constants.TIER_HIERARCHY` with `TIERS`, `normalize_tier`, `tier_level`). Three private `_naive_utc` copies and four copies of the tier ladder now use it (`memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `orchestration/agent_registry.py`); every old name still works. No gate, threshold or `mode()` changed. New section 6.6 (layers, not duplicates); updated 3.2 and 13. New test file `tests/test_shared_helpers.py`. Not merged when written |
 | 2026-12-22 | 1.9 | `d6b4ece` | Immune system flags and endpoint screening (branch `feat/immune-system-screening`, commits `9b68a7d` and `d6b4ece`). `render.yaml` now declares `ENABLE_IMMUNE_SYSTEM="true"`, `ENABLE_QWEN_ROUTING="false"` and `ENABLE_CLAUDE_ROUTING="false"` on both services (the owner states the production dashboard already has the master switch on: `TODO: verify`, B-067). `cos_gateway.immune_blocked` screens the query on `/api/cos`, `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `/api/boardroom` before any model call (a block is a 400); new section 7.4. Clarified that Tier 4 Haiku is a fail-safe that runs when a routing trigger fires, not a check on every message, and that with Qwen and Claude off no `immune_routing_decision` row is written. Updated 0.2 (version), 2 (organ map), 5 (callers and 5.2), 7, 9.4, 12.4, 13 (line counts), 14.1, 14.2 and 14.3. Documentation only in this commit: no code changed. Not merged to `main` when written, so none of this is live until merge and deploy |
