@@ -195,6 +195,13 @@ Gate for Phase 2: B-010 to B-013 done and validated.
 - [ ] **B-081** Consultation and sub-task calls run with memory off (P3, Decider: Joe, decided: keep `memory=False`)
   - Today: `parallel_executor._run_sub_task` calls `get_*_answer`, which pass `memory=False` (and `tools=False` for the CAO and COO) and take no tier. The `user_id` does travel.
   - Off on purpose (a cross-check verdict must not be steered by remembered notes). DECIDED 2026-12-23: keep `memory=False` to preserve the independence of cross-checks. `get_cso_answer` also passes `memory_tools_on=False`, so a CSO sub-task cannot write a lesson.
+- [x] **B-082** Item 3 of 6 of the audit: are all four memory layers (Doctrine Part 7) active? (P2, Who: AI) — **PR OPEN** (`feat/memory-layers-activation`), ticked while the PR is open
+  - Done: audited semantic, episodic, epistemic and predictive memory (`SYSTEM_MANUAL.md` 6.8 has the table). Fixed three things: the nightly distillation also read users' own notes (it now reads the pool only, `ownerId IS NULL`); the learned source weight was stored and never read (`prediction_tools.reliability_note` now tells the model when a forecast rests on a source that missed before); a stale importer pin in `test_optimization_engine`. 53 tests in `tests/test_memory_layers_activation.py`, each fix checked by breaking it and seeing the tests fail.
+  - NOT changed, by the owner's decision (2026-12-23): no production flag. `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` and `ENABLE_SCENARIO_MODELING` stay unset (off) in `render.yaml`; `ORCHESTRATION_MEMORY_ARCHIVE` stays off. Recommendation: Gaussian flag first (it only tightens; the migration is `20261219120000_add_gaussian_rag_state`), then watch `GET /api/system/pulse`; scenario modelling later (it spends two model calls per use). Tracked as B-071 and B-072.
+  - Not provable by any test: that a real model reads and uses the new caution, or that the 24 h job has run in production.
+- [ ] **B-083** Join the learned source weight to what an agent reads (P3, Decider: Joe)
+  - Today the weight in `SourceReliability` is read at one place only: the `record_prediction` result for the CAO and COO. It does not re-rank library excerpts and does not change a stored note's confidence (two scales, no join: a note is weighted by source TYPE, the weight is about a cited DOCUMENT). Options: (A) leave it (recommended until forecasts have settled on real data, B-070). (B) show the factor beside each library excerpt. (C) fold it into `ctl.confidence` for a note that cites a document.
+  - Depends on: B-070 (no real prediction has settled, so every factor is still 1.0 in production).
 - [ ] **B-023** Add `orchestration_plan` to `admin_store.DETAIL_KEYS` (P2, Who: AI)
   - Without it `GET /api/admin/audit` redacts the cost rows, so the dashboard in B-032 cannot read them.
   - Done when: the cost fields show in the audit endpoint and a test pins the allow-list.
@@ -303,6 +310,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-23**: B-082 done in code (PR `feat/memory-layers-activation`, ticked while the PR is open): audit of the four memory layers, three fixes, 53 tests, `SYSTEM_MANUAL.md` 6.8. No production flag changed, by the owner's decision. Added B-083 (join the learned source weight to what an agent reads).
 - **2026-12-23**: B-079 done in code (PR `feat/cso-memory-tools`, ticked while the PR is open): the CSO has `search_memory` and `save_memory`; its borderline notes are reviewed by the COO and decided by the CEO (`cso_note_escalated_to_ceo`). B-080 and B-081 decided and left as designed (stateless, `memory=False`).
 - **2026-12-23**: Added B-078 (audit of agent memory tool usage, ticked while PR `feat/agent-memory-tool-usage` is open; the audit and tests only) and B-079 to B-081 (the three gaps found, each an owner decision). No application code changed.
 - **2026-12-23**: B-076 done in code (PR `refactor/immune-threshold-tuner-phase2`, ticked while the PR is open): `routing_optimizer.py` renamed to `immune_threshold_tuner.py` with a re-export shim. Added B-077 (delete the shim later).

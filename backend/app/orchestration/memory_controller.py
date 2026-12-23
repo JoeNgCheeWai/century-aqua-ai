@@ -358,19 +358,32 @@ def _log_only(entry: dict[str, Any]) -> None:
 
 
 def _pool_episodes_sync() -> list[dict[str, Any]]:
-    """The shared executive pool's raw episodes: ACTIVE rows the executives saved themselves (sourceType user_interaction), never a person's own (CEO) lessons."""
+    """
+    The shared executive pool's raw episodes: ACTIVE rows the executives saved themselves (sourceType user_interaction), never a person's own (CEO) lessons, and ONLY the pool's
+    rows (ownerId NULL, B-054). A memory that belongs to one user (ownerId set) is never distilled into a rule that is served to every Enterprise and Consultation user, and is never
+    archived by this job. Before the add_user_isolation_to_memory migration every row is the pool's, so a missing column (Postgres 42703) falls back to the unscoped read, which is then the
+    same set. Any other database error is raised (fetch_pool_episodes turns it into no episodes).
+    """
     marks = ",".join(["%s"] * len(PROTECTED_ROLES))
-    with db.transaction() as conn:
-        cur = conn.cursor()
-        cur.execute('SELECT "vectorId","role","title","insight","context","createdAt" FROM "ExecutiveMemory" '
-                    f'WHERE "status" = %s AND "sourceType" = %s AND "role" NOT IN ({marks}) ORDER BY "createdAt","vectorId" LIMIT %s',
-                    ("active", "user_interaction", *PROTECTED_ROLES, MAX_EPISODES_READ))
-        return db.fetch_all(cur)
+    select = ('SELECT "vectorId","role","title","insight","context","createdAt" FROM "ExecutiveMemory" '
+              f'WHERE "status" = %s AND "sourceType" = %s AND "role" NOT IN ({marks})')
+    tail = ' ORDER BY "createdAt","vectorId" LIMIT %s'
+    params = ("active", "user_interaction", *PROTECTED_ROLES, MAX_EPISODES_READ)
+    for scoped in (True, False):
+        try:
+            with db.transaction() as conn:  # a failed statement aborts its transaction, so the fallback gets a new one
+                cur = conn.cursor()
+                cur.execute(select + (' AND "ownerId" IS NULL' if scoped else "") + tail, params)
+                return db.fetch_all(cur)
+        except Exception as exc:
+            if not scoped or not ctl._undefined_column(exc):
+                raise
+    return []
 
 
 def fetch_pool_episodes(user_id: str) -> list[dict[str, Any]]:
-    """Raw episodes for an OWNER. Only the executive pool has an episode source (ExecutiveMemory has no tenant column), so any other owner gets [] and distils nothing: a tenant is
-    never handed the pool's rows. [] when the database is unavailable (never raises)."""
+    """Raw episodes for an OWNER. Only the executive pool has an episode source (and only its own rows: ownerId NULL), so any other owner gets [] and distils nothing: a tenant is
+    never handed the pool's rows, and the pool never swallows a tenant's. [] when the database is unavailable (never raises)."""
     if user_id != POOL_USER_ID or not db.is_configured():
         return []
     try:

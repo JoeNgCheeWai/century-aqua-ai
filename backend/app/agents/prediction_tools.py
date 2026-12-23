@@ -270,6 +270,26 @@ def _norm(text: Any) -> str:
     return " ".join(str(text).lower().split())
 
 
+async def reliability_note(source_id: Any) -> str:
+    """
+    EPISTEMIC MEMORY, read at the point of use: '' unless the source this forecast rests on has a learned reliability factor BELOW 1.0 (earlier forecasts on it missed: the 24 h job moved it,
+    orchestration/memory_controller.update_epistemic_weight). Then one plain caution for the model, using downgrade_claim to show what a stated 80% is worth. A source with no history, or a
+    good one, adds nothing, so the tool's answer is then exactly what it always was. Never raises.
+    """
+    try:
+        if not isinstance(source_id, str) or not source_id.strip():
+            return ""
+        factor = await asyncio.to_thread(_controller().source_factor, source_id)
+        if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not factor < 1.0:
+            return ""
+        worth = _mc().downgrade_claim(80, factor)["effective_pct"]
+        return (f" One caution: this forecast's main source ({source_id}) has a learned reliability factor of {factor:.2f} (1.00 means no discount), earned from earlier forecasts on it that "
+                f"missed. A claim resting on it that you would state at 80% counts as about {worth}%: state your confidence with that discount in mind.")
+    except Exception as exc:
+        logger.error("prediction_tools: the source's learned reliability could not be read (%s)", type(exc).__name__)
+        return ""
+
+
 async def handle(role: str, args: dict[str, Any], outcome: Any) -> tuple[str, bool]:
     """
     Run ONE record_prediction tool call. Returns (text for the model, ok). NEVER raises. ``role`` is code's, and the tier and user come from the OUTCOME (set by code before the loop),
@@ -303,8 +323,9 @@ async def handle(role: str, args: dict[str, Any], outcome: Any) -> tuple[str, bo
     made.append({"id": done["id"], "claim": " ".join(str(args.get("prediction_text")).split())[:MAX_CLAIM_CHARS]})
     how = ("It will be checked automatically against the farm records." if done["auto_resolves"]
            else "No farm record is linked to it, so a person must supply the result when the date arrives.")
-    return (f"Prediction logged (id {done['id']}, status open): \"{done['measurable_outcome']}\" is to be checked on {done['resolution_date'][:10]}. {how} "
-            "Its sources and the confidence of your finished answer are recorded by the system. Say in your answer that it was logged for follow-up, and never promise it will come true."), True
+    logged = (f"Prediction logged (id {done['id']}, status open): \"{done['measurable_outcome']}\" is to be checked on {done['resolution_date'][:10]}. {how} "
+              "Its sources and the confidence of your finished answer are recorded by the system. Say in your answer that it was logged for follow-up, and never promise it will come true.")
+    return logged + await reliability_note(done["source_id"]), True
 
 
 async def finalize(outcome: Any, confidence_pct: Any, controller: Any = None) -> int:
