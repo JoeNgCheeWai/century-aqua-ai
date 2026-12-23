@@ -1,6 +1,6 @@
 # Century Aqua AI - Project Backlog
 
-- **Last Updated:** December 22, 2026
+- **Last Updated:** December 23, 2026
 - **Owner:** Joe Ng (CEO)
 - **Executor:** AI CTO (Cline)
 - **Status:** Active Development
@@ -168,6 +168,15 @@ Gate for Phase 2: B-010 to B-013 done and validated.
   - Also fix the docstring and `PRICING_NOTE` that say Opus is understated, and `SYSTEM_MANUAL.md` 10.1.
   - Not "blocked": the prices are known. Joe only needs to confirm the $4 and $20 figures are still current.
   - Done when: an Opus call costs $4 / $20 per 1M tokens in the ledger and the tests say so.
+- [x] **B-075** Phase 1 of the duplicate audit: extract shared helpers (P2, Who: AI) — **PR OPEN** (`refactor/shared-helpers-phase1`), ticked while the PR is open
+  - Done: `app/shared/utils.py::naive_utc` and `app/shared/constants.py::TIER_HIERARCHY` (plus `TIERS`, `normalize_tier`, `tier_level`) replace three private `_naive_utc` copies and four copies of the tier ladder. Old names are kept as aliases. `tests/test_shared_helpers.py` pins the ladder order (consultation ABOVE enterprise) and the aliases.
+  - Not changed, on purpose: `decide_read`, `decide_write`, `should_save_memory`, both `mode()` functions (their fallbacks differ by design), every threshold, and every module name.
+  - Known, unchanged: `tests.test_optimization_engine` has one failing test (its importer list lacks `agents/exec_retrieval.py` and `api/cso_outcomes.py`) and `tests.test_consultation_decomposition` has 30 failing results (27 failures and 3 errors, 24 distinct tests). Both fail identically before and after this change; the cause is not investigated here.
+- [ ] **B-076** Phase 2 of the duplicate audit: fix the naming confusion in `governance/routing_optimizer.py` (P3, Who: AI)
+  - Its headline says "GAUSSIAN OPTIMIZER, LIGHT" but it holds Welford statistics and a fixed step, not a Gaussian process (`orchestration/gaussian_optimizer.py` is the real one).
+  - Cheap: reword the docstring. Full: rename (for example `immune_threshold_tuner.py`) with a re-export shim. A rename touches `immune_routing.py`, `cos_cost_tools.py`, `tests/test_routing_optimizer.py`, `tests/test_tier4_classifier.py` and `SYSTEM_MANUAL.md` 7.2 and 13.
+  - Do not merge it with the RAG optimizer: `governance` must not import from `orchestration`.
+  - Also decide here whether `app/shared/` should join `agents/hotfix_support.py::CORE_INFRASTRUCTURE` (the tier ladder gates access).
 - [ ] **B-023** Add `orchestration_plan` to `admin_store.DETAIL_KEYS` (P2, Who: AI)
   - Without it `GET /api/admin/audit` redacts the cost rows, so the dashboard in B-032 cannot read them.
   - Done when: the cost fields show in the audit endpoint and a test pins the allow-list.
@@ -238,6 +247,7 @@ Each item says who decides and what the options are. An item leaves this list wh
   - Recommendation: A, unless anonymous traffic is confirmed to hit the backend directly.
 - [ ] **B-061** Which memory controller stays (P2, Decider: Joe)
   - Today: `memory/controller.py` is definitive and `orchestration/memory_controller.py` is its policy layer. Not merged. Doctrine Review D2.
+  - The 2026-12-23 audit found them layered, not duplicated (`SYSTEM_MANUAL.md` 6.6). The one real overlap is consolidation: `ctl.consolidate` (probation rows) and `mc.consolidate_episodes` (active episodes into a rule).
 - [ ] **B-062** Who signs off deploys (P2, Decider: Joe)
   - Law 5 says the COO. In code a person always merges and `COO_AUTO_APPROVAL` is `off`. Doctrine Review D1. Decide whether to turn the COO's authority on.
 - [ ] **B-063** What happens when the immune screen cannot run (P2, Decider: Joe)
@@ -275,6 +285,7 @@ B-063 --> B-017        B-064 --> B-054        B-011 --> B-052
 
 Newest first. One line per change to THIS file. Add a line in the same PR as the change.
 
+- **2026-12-23**: Added B-075 (Phase 1 of the duplicate audit: shared helpers in `app/shared`, ticked while the PR `refactor/shared-helpers-phase1` is open) and B-076 (Phase 2: naming confusion in `routing_optimizer.py`). Noted the audit's finding on B-061 (layered, one real overlap).
 - **2026-12-22**: B-017 updated (branch `feat/immune-system-screening`, not ticked: it stays open until Qwen is verified and enabled in staging and the red team is recorded). The flag declaration is done: `render.yaml` declares `ENABLE_IMMUNE_SYSTEM=true`, `ENABLE_QWEN_ROUTING=false`, `ENABLE_CLAUDE_ROUTING=false` on both services (`d6b4ece`), and the six executive endpoints screen the query (`9b68a7d`). The remaining blocker is the Qwen base URL, model id and prices. B-063 now notes that the fail-open baseline is declared on, and B-067 records the owner's statement that the dashboard has the master switch on.
 - **2026-12-20**: B-073 Part 3 (PR `feat/doc-automator-part3`, B-073 stays open until a real merged PR produced a reviewed documentation PR in staging). Parts 1 and 2 are recorded as merged (#102, #103). The open question about a separate `GITHUB_DOC_PAT` is closed: the existing `GITHUB_PAT` is used and needs write scope (Contents and Pull requests read/write). Owner decisions A1, B1 and C1 recorded; the PR edits the protected files `agents/tools.py` and `agents/execution_plan.py`.
 - **2026-12-19**: B-073 Part 2 (PR `feat/doc-automator-part2`, B-073 stays open until Part 3 is merged and a real PR produced a reviewed documentation PR). Part 1 is recorded as merged (PR #102, `2032892`). The owner chose a NEW COO tool, `review_documentation_draft`, so `review_internal_document` and the Internal RAG workflow are untouched. The `DETAIL_KEYS` free-text guard is now relaxed for exactly three pairs (the CTO's and the COO's `reasoning`, owner decision).

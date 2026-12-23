@@ -41,6 +41,7 @@ from app.governance import db  # noqa: E402
 from app.governance import prediction_store  # noqa: E402
 from app.orchestration import memory_controller as mc  # noqa: E402
 from app.orchestration.optimization_engine import ParamStore  # noqa: E402
+from app.shared.utils import naive_utc  # noqa: E402
 
 
 def describe_database() -> str:
@@ -93,7 +94,7 @@ def migrate(apply: bool, say: Any = print) -> list[dict[str, Any]]:
             if prediction_store.get_prediction(prediction_id) is not None:
                 results.append({"id": prediction_id, "status": "skipped", "reason": "already migrated"})
                 continue
-            due = mc._naive_utc(entry.get("resolution_date"))
+            due = naive_utc(entry.get("resolution_date"))
             if due is None:
                 results.append({"id": prediction_id, "status": "skipped", "reason": "no readable resolution_date"})
                 continue
@@ -106,7 +107,7 @@ def migrate(apply: bool, say: Any = print) -> list[dict[str, Any]]:
             old_status = entry.get("status")
             if old_status == "resolved":
                 row = dataclasses.replace(row, status="resolved_correct" if (entry.get("accuracy") or 0) >= mc.CONFIRMED_AT else "resolved_incorrect",
-                                          actual_value=mc._number(entry.get("actual")), resolved_at=mc._naive_utc(entry.get("resolved_at")))
+                                          actual_value=mc._number(entry.get("actual")), resolved_at=naive_utc(entry.get("resolved_at")))
             elif old_status == "expired":
                 row = dataclasses.replace(row, status="expired")
             if apply:

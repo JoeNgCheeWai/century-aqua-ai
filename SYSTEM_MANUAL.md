@@ -3,8 +3,8 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.9
-- **Date:** December 22, 2026
+- **Version:** 1.10
+- **Date:** December 23, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
 - **Merged from:** DeepAqua Doctrine v1.0 (Dec 17, 2026), the Doctrine v1.0 Review (Dec 18, 2026), the Century Aqua AI SaaS Development Brief (Nov 17, 2026), and the code.
@@ -114,7 +114,7 @@ Two registries exist and must agree. `agents/registry.py` is the live roster (en
 
 ### 3.2 Per-request routing ladder (code)
 
-- Tier order: `free < pro < enterprise < consultation < internal` (`orchestration/agent_registry.py::TIERS`, same in `orchestration/orchestrator_agent.py::TIER_HIERARCHY` and `memory/controller.py::TIER_LEVELS`).
+- Tier order: `free < pro < enterprise < consultation < internal`, defined once in `shared/constants.py::TIER_HIERARCHY`. `orchestration/agent_registry.py::TIERS`, `orchestration/orchestrator_agent.py::TIER_HIERARCHY` and `memory/controller.py::TIER_LEVELS` are that same object under their old names (section 6.6).
 - Unknown tier name fails closed to `free` (`normalize_tier`).
 - Router `max_tier` per agent: `dr_aqua` free, `coo` pro, `cao` enterprise, `cto` enterprise, `cso` enterprise, `cmo` consultation.
 
@@ -351,6 +351,56 @@ How a record settles a prediction (code that already existed: `orchestration/mem
 Limits: the endpoint trusts the CEO's word that a number is true (nothing checks it against a sensor). A shared key identifies the caller system, not a person. A mistyped site or metric name stores a row that matches nothing. A bad batch has no delete endpoint: find it by `importBatch` and remove it in SQL. Tests: `backend/tests/test_cso_outcomes.py` (the real-database group runs only against the LOCAL database).
 
 Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `governance/learned_state_store.py`, `governance/farm_outcome_store.py`, `api/cso_outcomes.py`, `governance/prediction_store.py`, `agents/memory_tools.py`, `agents/prediction_tools.py`, `agents/coo_tools.py`, `rag/knowledge_retriever.py`, `api/memory.py`, `api/authorization.py`, `frontend/prisma/schema.prisma`, `render.yaml`, `backend/.env.example`, `.github/workflows/prisma-migrate.yml`.
+
+### 6.6 Memory and orchestration architecture (layers, not duplicates)
+
+Several files look like duplicates. They are not. The 2026-12-23 audit found one real overlap (`ctl.consolidate` and `consolidate_episodes`, below) and three small private copies, which Phase 1 removed (see "Shared utilities").
+
+**Memory controllers (two layers)**
+
+| | Executive memory controller | Orchestration memory controller |
+|---|---|---|
+| File | `memory/controller.py` (`ctl`) | `orchestration/memory_controller.py` (`mc`) |
+| Role | Gatekeeper: read and write access to the executives' memory | Learning system: predictions, source weights, rule distillation |
+| Does | Tier and privacy rules, salience, probation, confidence scoring, kill switch, decision log (`memory_decision`) | Predict, resolve, calibrate: `record_prediction`, `resolve_prediction`, `update_epistemic_weight`, `consolidate_episodes`, `rules_for` |
+| Mode variable | `MEMORY_CONTROLLER_MODE` = `off`, `shadow`, `enforce`. Code default `shadow`; `render.yaml` sets `enforce` | `ORCHESTRATION_MEMORY` = `off`, `shadow`, `on`. Code default `on` |
+| Unknown value | shadow (a typo never enforces) | off (a typo never archives) |
+| Depends on | `agents/memory_tools.py`, `agents/registry.py`, `governance/strategy_store.py` | `memory/controller.py` (reuses `POLICY`, `salience`, `cluster_episodes`, `archive`, `confidence_band`) |
+
+The two `mode()` functions differ on purpose. Do not unify them.
+
+The one real overlap: `ctl.consolidate` merges PROBATION memories of one role into one active memory, and `mc.consolidate_episodes` distils ACTIVE `user_interaction` episodes into a `MemoryRule`. Both retire rows through `ctl.archive` (a soft status change, never a DELETE). Whether to keep both is open (B-061).
+
+**Agent registries (two views of one roster)**
+
+| | Live registry | Router registry |
+|---|---|---|
+| File | `agents/registry.py` | `orchestration/agent_registry.py` |
+| Fields | `title`, `key_env`, `answer_path`, `min_tier`, `cost_per_query_usd`, `max_output_tokens`, `model_tier` | `capabilities`, `tools`, `max_tier`, `cost_weight` (1 to 10), `default_model` |
+| Used by | Agents, APIs, kill switch, council, governance | `chief_of_staff.py`, plus the tool checks in `coo_emergency_tools.py` and `doc_review_tools.py` |
+| Agents | `cao`, `coo`, `cto`, `cmo`, `cso`, `cos`, and `dr_aqua` (public) | `dr_aqua`, `cao`, `coo`, `cmo`, `cto`, `cso` (no `cos`, on purpose) |
+
+The live registry is the roster. `tests/test_chief_of_staff.py` fails if the router table drifts from it. One known, documented difference: the CTO is `internal` in the live registry and `enterprise` in the router table (a decision for a person).
+
+**Optimizers (three different systems)**
+
+| Module | Optimizes | Method | State |
+|---|---|---|---|
+| `governance/routing_optimizer.py` (immune threshold tuner) | Qwen (0.90) and Claude (0.80) confidence thresholds | Welford mean and variance, then a fixed 0.02 step. Its headline says "GAUSSIAN OPTIMIZER, LIGHT", but there is no Gaussian process in it | In memory, per process |
+| `orchestration/gaussian_optimizer.py` (RAG parameter optimizer) | `top_k`, `chunk_size`, `similarity_threshold`, `salience_threshold`, `decay_rate` | Two Gaussian processes (RBF kernel) | JSON file, or Postgres with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` |
+| `orchestration/optimization_engine.py` (learning engine) | Tool-round caps, model downgrades, source reliability | Rule-of-three tail risk and quality gates. Hosts the RAG optimizer and runs the 24-hour job | JSON file plus Postgres (`PgParamStore`) |
+
+They share no code. They stay separate (merging would make `governance` import from `orchestration`). Renaming the first one is B-076.
+
+**Shared utilities (`app/shared`, Phase 1, B-075)**
+
+- `app.shared.utils.naive_utc`: a datetime or ISO text as a naive UTC datetime, or `None`. It replaced three private `_naive_utc` copies (`memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`). It is not `governance/db.py::naive_utc`, which prepares SQL parameters.
+- `app.shared.constants.TIER_HIERARCHY`: the one tier ladder, `free` 0, `pro` 1, `enterprise` 2, `consultation` 3, `internal` 4. **`consultation` is ABOVE `enterprise`.** Every tier gate depends on this order (the CMO is `consultation`). Also `TIERS`, `LOWEST_TIER`, `normalize_tier` and `tier_level` (an unknown tier is `free`, rank 0).
+- The old names still work and point at the shared objects: `ctl.TIER_LEVELS`, `orchestrator_agent.TIER_HIERARCHY` and `normalize_tier`, `agent_registry.TIERS`, `LOWEST_TIER`, `normalize_tier` and `tier_level`. `mc.FULL_MEMORY_TIERS` is a policy subset (`enterprise`, `consultation`), checked at import against the ladder.
+- `app/shared` imports nothing from the rest of `app` (a test pins this). Tests: `tests/test_shared_helpers.py`.
+- No gate, mode function or threshold changed in Phase 1.
+
+Sources: `memory/controller.py`, `orchestration/memory_controller.py`, `agents/registry.py`, `orchestration/agent_registry.py`, `governance/routing_optimizer.py`, `orchestration/gaussian_optimizer.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `shared/utils.py`, `shared/constants.py`, `tests/test_shared_helpers.py`, `render.yaml`.
 
 ## 7. Immune System
 
@@ -1237,7 +1287,7 @@ backend/app/
     tone_polisher.py  (320)  Universal tone polisher (one Haiku call per answer, flag-gated)
   memory/
     __init__.py  (0)  package marker
-    controller.py  (1218)  DEFINITIVE executives' memory controller (code default shadow, render.yaml enforce): read and write gates, salience, confidence, review
+    controller.py  (1238)  DEFINITIVE executives' memory controller (code default shadow, render.yaml enforce): read and write gates, salience, confidence, review
     handles.py  (52)  Citation handles [M#] for epistemic memory
   models/
     __init__.py  (0)  package marker
@@ -1250,7 +1300,7 @@ backend/app/
     tech_literature.py  (29)  Tech literature record
   orchestration/
     __init__.py  (0)  package marker
-    agent_registry.py  (122)  Router's agent table (capabilities, default model, max_tier, cost_weight, tools)
+    agent_registry.py  (112)  Router's agent table (capabilities, default model, max_tier, cost_weight, tools); the tier ladder comes from shared/constants.py
     chief_of_staff.py  (1022)  THE orchestrator: orchestrate_request (classify, route, limit, optimize, gate memory, execute, synthesize)
     conflict_detector.py  (359)  Cross-agent epistemic conflict detection (flag-gated)
     conscious_layer.py  (140)  Conscious Layer coordinator (sentiment, tone, feedback)
@@ -1263,13 +1313,13 @@ backend/app/
     gaussian_optimizer.py  (441)  Tunes RAG and memory parameters per tier and query type (state in backend/var, or Postgres with ENABLE_GAUSSIAN_RAG_OPTIMIZATION)
     internal_knowledge.py  (91)  Internal RAG context for tier-4 agents
     llm_executor.py  (442)  Orchestrator LLM loop, kill-switch read, THINKING_BY_TIER
-    memory_controller.py  (863)  Policy layer over memory/controller.py: write gate, rules, predictions, source weights
+    memory_controller.py  (856)  Policy layer over memory/controller.py: write gate, rules, predictions, source weights
     doc_automator.py  (570)  Documentation automator Parts 1 to 3: signature check, merged-PR filter, CTO draft pipeline, COO review, GitOps step, audit rows (B-073, flag-gated)
     doc_gitops.py  (282)  Documentation automator Part 3: apply additions to the real files, branch docs/auto-sync-pr-<n>, commits, pull request (through agents/tools.py; never merges)
     doc_proposal_store.py  (174)  In-memory store of the CTO's documentation drafts (separate from the Internal RAG; never ingests)
-    optimization_engine.py  (1173)  24-hour learning job, ParamStore, PgParamStore, constraint tightening, effective_optimized_tiers
+    optimization_engine.py  (1162)  24-hour learning job, ParamStore, PgParamStore, constraint tightening, effective_optimized_tiers
     orchestration_ledger.py  (266)  Per-run cost ledger and PRICING table
-    orchestrator_agent.py  (497)  Orchestrator V1.1 (keyword classifier) used by consultation and executor; TIER_HIERARCHY
+    orchestrator_agent.py  (494)  Orchestrator V1.1 (keyword classifier) used by consultation and executor; re-exports TIER_HIERARCHY and normalize_tier from shared/constants.py
     parallel_executor.py  (410)  Parallel execution of decomposed sub-tasks
     proposal_automator.py  (90)  Background COO routing of Walled Garden proposals
     rag_retriever.py  (149)  Curated platform-architecture RAG (Pinecone namespace platform_architecture)
@@ -1305,6 +1355,10 @@ backend/app/
     vector_db.py  (227)  Pinecone store
     web_ingest.py  (228)  ingest_to_rag: put one public web page into the knowledge base (only the COO's fetch queue calls it)
     web_search.py  (144)  Tavily search with Wikipedia fallback
+  shared/
+    __init__.py  (0)  package marker
+    constants.py  (35)  TIER_HIERARCHY: the one tier ladder (consultation above enterprise), TIERS, normalize_tier, tier_level
+    utils.py  (30)  naive_utc: datetime or ISO text as naive UTC (replaced three private copies)
 ```
 
 Sources: a walk of `backend/app/` (215 files) checked against `docs` of each module, `backend/scripts/`, `backend/tests/`, `.github/workflows/`, `render.yaml`, `git show origin/main~1` (the pre-PR #94 line counts), Doctrine Appendix B.
@@ -1459,6 +1513,7 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
+| 2026-12-23 | 1.10 | branch `refactor/shared-helpers-phase1` (hash `TODO: verify` after commit) | Backlog B-075, Phase 1 of the duplicate audit: new package `app/shared` (`utils.naive_utc`, `constants.TIER_HIERARCHY` with `TIERS`, `normalize_tier`, `tier_level`). Three private `_naive_utc` copies and four copies of the tier ladder now use it (`memory/controller.py`, `orchestration/memory_controller.py`, `orchestration/optimization_engine.py`, `orchestration/orchestrator_agent.py`, `orchestration/agent_registry.py`); every old name still works. No gate, threshold or `mode()` changed. New section 6.6 (layers, not duplicates); updated 3.2 and 13. New test file `tests/test_shared_helpers.py`. Not merged when written |
 | 2026-12-22 | 1.9 | `d6b4ece` | Immune system flags and endpoint screening (branch `feat/immune-system-screening`, commits `9b68a7d` and `d6b4ece`). `render.yaml` now declares `ENABLE_IMMUNE_SYSTEM="true"`, `ENABLE_QWEN_ROUTING="false"` and `ENABLE_CLAUDE_ROUTING="false"` on both services (the owner states the production dashboard already has the master switch on: `TODO: verify`, B-067). `cos_gateway.immune_blocked` screens the query on `/api/cos`, `/api/cao`, `/api/coo`, `/api/cmo`, `/api/cso` and `/api/boardroom` before any model call (a block is a 400); new section 7.4. Clarified that Tier 4 Haiku is a fail-safe that runs when a routing trigger fires, not a check on every message, and that with Qwen and Claude off no `immune_routing_decision` row is written. Updated 0.2 (version), 2 (organ map), 5 (callers and 5.2), 7, 9.4, 12.4, 13 (line counts), 14.1, 14.2 and 14.3. Documentation only in this commit: no code changed. Not merged to `main` when written, so none of this is live until merge and deploy |
 | 2026-12-20 | 1.8 | `913bca1` | Backlog B-073, Part 3 of the Audited Documentation Automator (same flag `ENABLE_DOC_AUTOMATOR`, no new variable, NO new token): an APPROVED draft now becomes a branch `docs/auto-sync-pr-<n>`, a commit per document and a pull request into the default branch, then the audit row `doc_update_committed` (`original_pr_number`, `doc_pr_url`, `commit_hash`, on `DETAIL_KEYS`, no free text, so the guard exemption stays at three pairs). New `orchestration/doc_gitops.py` (reads both documents raw at the default branch's tip, checks every anchor against the real text, refuses anything but additions, writes nothing until the text is ready, stops at the first failure) and `doc_automator.commit_draft` (only an `approved` draft; a failure is logged and the draft becomes `failed`; the run never crashes). `doc_proposal_store` gains `committed`, `failed`, `mark_committed`, `mark_failed`. **`agents/tools.py` (a protected file, changed by a person-reviewed PR):** `github_create_branch`, `github_write_file` and `github_open_pr` gain the opt-in keyword `doc_sync=True`; with it the branch must be exactly `docs/auto-sync-pr-<1 to 9 digits>` and only the two documents may be written; without it nothing changes (owner decision A1). `github_write_file` gains `max_bytes` (default unchanged at 40 KB; only a `doc_sync` write of the two documents may go up to 400 KB, because the manual is about 190 KB; owner decision B1); `execution_plan.check_content` gains a `max_bytes` parameter with the same default. **Line endings (owner decision C1):** `main` stores both documents with LF, so they are committed with the line endings they already have; `ensure_crlf` exists and is tested but the commit path does not force CRLF into an LF file. `GITHUB_PAT` now needs Contents and Pull requests read/write for this. Updated 8.7, 9 (`GITHUB_PAT`), 13, 14.2 and the audit action list; `render.yaml` and `backend/.env.example` comments only. New test file `tests/test_doc_gitops.py` (57); `test_doc_automator.py` and `test_doc_review.py` updated for the new final step. Proven on a fake GitHub only |
 | 2026-12-19 | 1.7 | `2032892` | Backlog B-073, Part 2 of the Audited Documentation Automator (same flag `ENABLE_DOC_AUTOMATOR`, no new variable): the COO now decides the CTO's draft with a NEW tool, `review_documentation_draft(draft_id, action, reasoning)` (`agents/doc_review_tools.py`; `approve` or `reject` exactly; COO only by the agent registry, the router and a second registry check; flag, kill switch and per-answer bound; a decision is final; no audit, no decision; a refusal writes no row). `review_internal_document` and the whole CSO / COO / CAO / CEO Internal RAG workflow are untouched, and the new tool cannot ingest. `doc_automator.run_pipeline` asks the COO after the draft is stored (`ask_coo`: no user tier, no memory, no library, `audit=False`) and ends at the decision: a rejection stops the run cleanly, an approval also ends it (Part 3 not built), a COO that does not call the tool leaves the draft pending (`coo_no_decision`). `doc_proposal_store` gains the statuses `approved` and `rejected`, `decide_draft` and `reopen_draft`. Two `AdminAuditLog` actions on `admin_store.DETAIL_KEYS`: `coo_approve_doc_update` and `coo_reject_doc_update` (`pr_number`, `draft_id`, `reasoning`). The free-text guard in `tests/test_mission_control_admin_api.py` is now relaxed for exactly three pairs (`FREE_TEXT_EXEMPTIONS`: the CTO's and the COO's `reasoning`), pinned by two tests. The COO's tool list gains one name, so four existing test files that pin that list were updated (`test_coo_approval`, `test_promote_memory`, `test_executive_capability` with a second named exception to its tool-name regex, and the importer list in `test_chief_of_staff`). The reasoning is not masked (it names variables); a real key in it is refused. Updated 8.7, the COO row of the agent table, 13, 14.2 and the audit action list (no new environment variable, so 9.4 is unchanged). New test file `tests/test_doc_review.py` (39). Commit and PR (Part 3) NOT built. Proven on a scripted COO only |
