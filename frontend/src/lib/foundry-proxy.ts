@@ -55,14 +55,16 @@ export interface ExecutiveSpec {
   /**
    * Fields the SERVER adds to the backend body, after the founder check. They are never read from the browser's request, so a caller cannot choose them.
    * The CSO's endpoint requires the caller's tier (and refuses anything below enterprise); the console's callers are staff, so the proxy states "internal".
+   * The CAO and COO take it as optional (a missing one counts as "pro"); stating "internal" is what offers them record_prediction, so the console's forecasts are logged,
+   * resolved against farm data and used to weigh their sources (backlog B-084). It also gives them the internal-tier tools and the shared executive memory pool, as the CTO has.
    */
   fixedFields?: Readonly<Record<string, string>>;
 }
 
 /** The only executives the proxy will talk to. The path is looked up here, never built from the URL, so a caller cannot reach any other endpoint. */
 export const EXECUTIVES: Readonly<Record<string, ExecutiveSpec>> = {
-  cao: { path: "/api/cao", key: { env: "INTERNAL_CAO_KEY", header: "X-Internal-CAO-Key" }, maxMessageChars: 8000 },
-  coo: { path: "/api/coo", key: { env: "INTERNAL_COO_KEY", header: "X-Internal-COO-Key" }, maxMessageChars: 8000 },
+  cao: { path: "/api/cao", key: { env: "INTERNAL_CAO_KEY", header: "X-Internal-CAO-Key" }, maxMessageChars: 8000, fixedFields: { user_tier: "internal" } },
+  coo: { path: "/api/coo", key: { env: "INTERNAL_COO_KEY", header: "X-Internal-COO-Key" }, maxMessageChars: 8000, fixedFields: { user_tier: "internal" } },
   cto: { path: "/api/cto", key: { env: "INTERNAL_CTO_KEY", header: "X-Internal-CTO-Key" }, maxMessageChars: 8000 },
   cmo: { path: "/api/cmo", key: { env: "INTERNAL_CMO_KEY", header: "X-Internal-CMO-Key" }, maxMessageChars: 8000 },
   cos: { path: "/api/cos", key: { env: "INTERNAL_COS_KEY", header: "X-Internal-Cos-Key" }, maxMessageChars: 8000, messageField: "query" },

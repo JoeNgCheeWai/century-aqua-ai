@@ -799,7 +799,7 @@ class OptimizationEngine:
                 return
             memory_summary["expired"] = len(controller.expire_stale(moment))
             for prediction in due:
-                if not mc.tier_allowed(prediction.get("tier")):  # epistemic calibration is for Enterprise and Consultation only
+                if not mc.prediction_tier_allowed(prediction.get("tier")):  # epistemic calibration is for Enterprise, Consultation and the founder's internal console only
                     memory_summary["skipped_tier"] += 1
                     continue
                 if prediction.get("status") == "open":

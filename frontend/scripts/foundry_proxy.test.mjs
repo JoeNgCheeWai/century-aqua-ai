@@ -135,7 +135,9 @@ test("executive: POST /api/{agent} with that executive's own key, the founder's 
     assert.equal(call.init.method, "POST", agent);
     assert.equal(header(call, name), KEYS[env], agent);
     assert.equal(header(call, "X-User-Id"), "user_founder", agent);
-    assert.deepEqual(JSON.parse(call.init.body), { message: "hello", history: [{ role: "user", content: "hi" }], reset_epoch: 2 }, agent);
+    // The CAO and COO carry the server-set tier "internal" (B-084); the others carry none.
+    const tier = agent === "cao" || agent === "coo" ? { user_tier: "internal" } : {};
+    assert.deepEqual(JSON.parse(call.init.body), { message: "hello", history: [{ role: "user", content: "hi" }], reset_epoch: 2, ...tier }, agent);
     for (const other of Object.values(EXECUTIVES)) if (other.key.header !== name) assert.equal(header(call, other.key.header), undefined, `${agent} must not send ${other.key.header}`);
   }
 });
@@ -161,10 +163,13 @@ test("executive: the Chief of Staff (cos) goes to POST /api/cos with its own key
     assert.equal((await refused.json()).error, "KEY_NOT_CONFIGURED");
     assert.equal(unset.calls.length, 0);
   }
-  // The other executives still send `message`, not `query`.
+  // The other executives still send `message`, not `query` (the CAO also carries the server-set user_tier, B-084).
   const cao = fakeBackend({ body: answer });
   await proxyExecutive(deps(cao), post({ message: "hello" }), "cao");
-  assert.deepEqual(Object.keys(JSON.parse(cao.calls[0].init.body)), ["message", "history"]);
+  assert.deepEqual(Object.keys(JSON.parse(cao.calls[0].init.body)), ["message", "history", "user_tier"]);
+  const cto = fakeBackend({ body: answer });
+  await proxyExecutive(deps(cto), post({ message: "hello" }), "cto");
+  assert.deepEqual(Object.keys(JSON.parse(cto.calls[0].init.body)), ["message", "history"]);
 });
 
 test("executive: the CSO (cso) goes to POST /api/cso with its own key and header, the message as `query`, and a server-set user_tier the browser cannot change", async () => {
@@ -194,11 +199,17 @@ test("executive: the CSO (cso) goes to POST /api/cso with its own key and header
     assert.equal((await refused.json()).error, "KEY_NOT_CONFIGURED");
     assert.equal(unset.calls.length, 0);
   }
-  // The other executives get no user_tier and are unchanged.
-  for (const agent of ["cao", "cos"]) {
+  // The CTO, CMO, Dr. Aqua and the Chief of Staff get no user_tier and are unchanged.
+  for (const agent of ["cto", "cmo", "cos", "dr_aqua"]) {
     const other = fakeBackend({ body: answer });
     await proxyExecutive(deps(other), post({ message: "hello", user_tier: "free" }), agent);
     assert.equal("user_tier" in JSON.parse(other.calls[0].init.body), false, agent);
+  }
+  // The CAO and COO get the tier the SERVER names, whatever the browser sent: it can neither raise nor lower it (B-084).
+  for (const agent of ["cao", "coo"]) {
+    const other = fakeBackend({ body: answer });
+    await proxyExecutive(deps(other), post({ message: "hello", user_tier: "free" }), agent);
+    assert.equal(JSON.parse(other.calls[0].init.body).user_tier, "internal", agent);
   }
   // A backend 403 (a tier refusal) and a refused key pass through as the proxy always handles them.
   const refusedTier = await proxyExecutive(deps(fakeBackend({ status: 403, body: { detail: "tier" } })), post({ message: "hi" }), "cso");

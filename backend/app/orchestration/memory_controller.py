@@ -75,6 +75,10 @@ WRITE_ALLOWED_TYPES = frozenset({"strategic"})  # the only type that may leave a
 FULL_MEMORY_TIERS = frozenset({"enterprise", "consultation"})  # consolidation, calibration and rule serving are for these tiers only
 if not FULL_MEMORY_TIERS <= TIER_HIERARCHY.keys():  # a POLICY subset, not a ladder: it must name real rungs of the shared ladder (app/shared/constants.py)
     raise RuntimeError("memory_controller: FULL_MEMORY_TIERS must be tiers of the shared tier ladder")
+# WHO MAY LOG A FORECAST AND HAVE IT CALIBRATE A SOURCE (the predictive leg only): the paying tiers AND the founder's own console. The console's calls reach the CAO and COO as "internal"
+# (the platform's server names it on a key-gated call: frontend/src/lib/foundry-proxy.ts fixedFields), so without it the loop prediction -> resolve -> weight never starts from the console.
+# Consolidation and rule serving stay on FULL_MEMORY_TIERS (a test pins it).
+PREDICTION_TIERS = FULL_MEMORY_TIERS | frozenset({"internal"})
 SAVE_TOOL = "save_memory"
 POOL_USER_ID = "executive_pool"  # the owner of rules distilled from the shared executive pool
 
@@ -192,6 +196,11 @@ def apply_component(entry: Any, *, reception: float | None = None, prediction: f
 def tier_allowed(tier: Any) -> bool:
     """True for the tiers that get full memory consolidation and epistemic calibration. An unknown tier is 'free' (never allowed)."""
     return normalize_tier(tier) in FULL_MEMORY_TIERS
+
+
+def prediction_tier_allowed(tier: Any) -> bool:
+    """True for the tiers that may record a forecast and have its result move a source's weight: enterprise, consultation and the founder's internal console. Unknown is 'free' (never)."""
+    return normalize_tier(tier) in PREDICTION_TIERS
 
 
 def _now(now: Any = None) -> datetime:
@@ -529,8 +538,8 @@ class MemoryController:
         current = mode()
         if current == "off":
             raise MemoryControlError("the memory controller is switched off")
-        if not tier_allowed(tier):
-            raise MemoryControlError("predictive memory is available on the enterprise and consultation tiers")
+        if not prediction_tier_allowed(tier):
+            raise MemoryControlError("predictive memory is available on the enterprise and consultation tiers (and the founder's internal console)")
         moment, due = _now(now), naive_utc(resolution_date)
         who, text, source = _text(user_id), _text(claim, MAX_CLAIM_CHARS), _text(source_id)
         if not who or not text or not source:
@@ -688,8 +697,8 @@ class MemoryController:
         current = mode()
         if current == "off":
             return {**result, "reason": "the memory controller is switched off"}
-        if not tier_allowed(tier):
-            return {**result, "reason": "epistemic calibration is available on the enterprise and consultation tiers"}
+        if not prediction_tier_allowed(tier):
+            return {**result, "reason": "epistemic calibration is available on the enterprise and consultation tiers (and the founder's internal console)"}
         label, score = _text(source_id), _number(accuracy_score)
         if not label or score is None or not 0.0 <= score <= 1.0:
             return {**result, "reason": "a source and an accuracy score between 0 and 1 are required"}

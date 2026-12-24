@@ -1054,11 +1054,12 @@ class PredictionTests(unittest.TestCase):
             with self.assertRaises(mc.MemoryControlError, msg=str(over)):
                 self.record(**over)
 
-    def test_only_enterprise_and_consultation_may_store_predictions(self):
-        for tier in ("free", "pro", "internal", "platinum", None):
+    def test_only_enterprise_consultation_and_the_internal_console_may_store_predictions(self):
+        for tier in ("free", "pro", "platinum", None):
             with self.assertRaises(mc.MemoryControlError, msg=str(tier)):
                 self.record(tier=tier)
         self.assertTrue(self.record(tier="consultation").startswith("pred-"))
+        self.assertTrue(self.record(tier="internal", claim="Another pond will stay clean").startswith("pred-"))
 
     def test_the_queue_of_open_predictions_is_bounded(self):
         with mock.patch.object(mc, "MAX_OPEN_PREDICTIONS", 2):
@@ -1168,13 +1169,20 @@ class EpistemicWeightTests(unittest.TestCase):
             self.update("Good", 1.0, prediction_id=f"h{n}")
         self.assertEqual(self.c.source_factor("Good"), 1.0)
 
-    def test_only_enterprise_and_consultation_calibrate(self):
-        for tier in ("free", "pro", "internal", "platinum", None):
+    def test_only_enterprise_consultation_and_the_internal_console_calibrate(self):
+        for tier in ("free", "pro", "platinum", None):
             result = self.update("Blog X", 0.0, tier=tier)
             self.assertFalse(result["applied"], tier)
             self.assertIn("enterprise and consultation", result["reason"])
         self.assertEqual(self.c.source_factor("Blog X"), 1.0)
         self.assertTrue(self.update("Blog X", 0.0, tier="consultation")["applied"])
+        self.assertTrue(self.update("Blog Y", 0.0, tier="internal")["applied"])
+
+    def test_consolidation_and_rule_serving_stay_off_the_internal_tier(self):
+        self.assertEqual(mc.FULL_MEMORY_TIERS, frozenset({"enterprise", "consultation"}))
+        self.assertEqual(mc.PREDICTION_TIERS, mc.FULL_MEMORY_TIERS | {"internal"})
+        self.assertFalse(mc.tier_allowed("internal"))
+        self.assertTrue(mc.prediction_tier_allowed("internal"))
 
     def test_a_bad_score_or_source_changes_nothing_and_never_raises(self):
         for source, score in (("Blog X", None), ("Blog X", -0.1), ("Blog X", 1.5), ("Blog X", True), ("Blog X", "high"), ("", 0.0), (None, 0.0), ("Blog X", float("nan"))):
