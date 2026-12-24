@@ -918,7 +918,7 @@ class McHarness:
         self.audit, self.archived, self.episodes, self.outcomes, self.archive_ok = [], [], episodes or [], outcomes or {}, archive_ok
         self.controller = mc.MemoryController(store=self.store, episodes=lambda owner: self.episodes if owner == mc.POOL_USER_ID else [],
                                               outcome=lambda p: self.outcomes.get(p["id"]), archiver=self._archive, audit=self.audit.append,
-                                              predictions=self.predictions)
+                                              predictions=self.predictions, stale_episodes=lambda owner, now: [])  # no database, so no stale episodes unless a test says so
 
     def _archive(self, vector_id, actor, reason):
         self.archived.append((vector_id, actor, reason))
