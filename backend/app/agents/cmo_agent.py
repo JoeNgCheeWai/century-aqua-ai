@@ -49,7 +49,7 @@ from app.prompts.cmo_prompt import CMO_SYSTEM_PROMPT
 from app.prompts.exec_tools_prompt import CMO_TOOLS_PROMPT
 from app.prompts.persona import expert_role, persona_block, thinking_process
 from app.prompts.role_protocols import role_protocol
-from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
+from app.rag.knowledge_retriever import knowledge_args_for, merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -314,7 +314,7 @@ async def get_cmo_result(
     system, sources = await _build_system_prompt(query, use_rag, retrieval_args) if retrieval_args else await _build_system_prompt(query, use_rag)
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cmo" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
-        system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
+        system, kb_chunks = await with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))  # the END USER's tier and the plan's query type size the search (Doctrine 4.4); {} with no tier: the old call
     if memory:  # the learning loop: the CMO's own past approved strategies that bear on this question (never raises)
         memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cmo always passes one); a direct call with none falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
