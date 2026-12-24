@@ -343,13 +343,21 @@ class TierGatingTests(PredictionCase):
             self.assertTrue(ok, (tier, text))
 
     def test_pro_and_free_get_a_standard_answer_with_no_tracking(self):
-        for tier in ("pro", "free", "internal", "platinum", "", None, 3, ["enterprise"]):
+        for tier in ("pro", "free", "platinum", "", None, 3, ["enterprise"]):
             for role in ("cao", "coo"):
                 text, ok, outcome = self.call(role=role, tier=tier)
                 self.assertFalse(ok, (role, tier))
                 self.assertIn("not available for this account", text)
                 self.assertEqual(outcome.predictions, [])
         self.assertEqual(self.stored(), {})
+
+    def test_the_founders_internal_console_may_record_predictions_for_both_roles(self):
+        for role in ("cao", "coo"):
+            kind = {"cao": {}, "coo": {"measurable_outcome": "Feed cost < 12000 USD", "metric_kind": "cost"}}[role]  # each role's own record kinds
+            text, ok, outcome = self.call(role=role, tier="internal", prediction_text=f"Ammonia in the {role} pond will stay below the safe limit for two weeks", **kind)
+            self.assertTrue(ok, (role, text))
+            self.assertEqual(len(outcome.predictions), 1, role)
+        self.assertEqual({row["tier"] for row in self.stored().values()}, {"internal"})
 
     def test_the_refusal_tells_the_model_not_to_claim_it_was_tracked(self):
         text, _, _ = self.call(tier="pro")

@@ -8,7 +8,7 @@ It calls MemoryController.record_prediction (app/orchestration/memory_controller
 and the metadata built here. NOTHING is resolved here and no source weight moves here: that is the daily learning cycle's job, and only AFTER the resolution date.
 
 THE RULES, ALL IN CODE (the model is never the only gate):
-  * TIER. Only Enterprise and Consultation. Anyone else (Free, Pro, an unknown or missing tier) gets a standard answer with no formal tracking: the tool is not even offered
+  * TIER. Only Enterprise, Consultation and the founder's own console ("internal": the platform's server names it for the console's CAO and COO calls). Anyone else (Free, Pro, an unknown or missing tier) gets a standard answer with no formal tracking: the tool is not even offered
     (exec_tools.offered_specs) and ``handle_block`` refuses it a second time. The tier and the role are the CALLER's, set by code, never a tool argument.
   * A MEASURABLE OUTCOME in one of two shapes, or it is refused:
         a THRESHOLD   "Ammonia < 1.0 mg/L"      a metric, one of < <= > >=, a number, an optional unit. No tolerance (there is nothing to be 'near').
@@ -105,10 +105,10 @@ def _mc() -> Any:
 
 
 def available(role: Any, tier: Any) -> bool:
-    """Is formal tracking on offer to this role and tier? CAO and COO only, Enterprise and Consultation only, and the memory controller not off. Fails CLOSED on any error."""
+    """Is formal tracking on offer to this role and tier? CAO and COO only, Enterprise, Consultation and the founder's internal console only, and the memory controller not off. Fails CLOSED on any error."""
     try:
         mc = _mc()
-        return role in ROLES and bool(mc.tier_allowed(tier)) and mc.mode() != "off"
+        return role in ROLES and bool(mc.prediction_tier_allowed(tier)) and mc.mode() != "off"
     except Exception:
         return False
 
@@ -349,7 +349,7 @@ async def finalize(outcome: Any, confidence_pct: Any, controller: Any = None) ->
 
 
 def offered(role: Any, tier: Any) -> list[dict[str, Any]]:
-    """The tool specs to add to a role's list for this tier: [SPEC] for the CAO or COO on Enterprise or Consultation, else []. Fails closed."""
+    """The tool specs to add to a role's list for this tier: [SPEC] for the CAO or COO on Enterprise, Consultation or Internal, else []. Fails closed."""
     return [SPEC] if available(role, tier) else []
 
 
