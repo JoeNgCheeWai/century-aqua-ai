@@ -785,7 +785,7 @@ class OptimizationEngine:
         (3) consolidate the executive pool's raw episodes into distilled rules. Never raises: a failure here is logged and never costs the constraint learning above its result.
         """
         memory_summary: dict[str, Any] = {"mode": mc.combine_modes(current_mode, mc.mode()), "due": 0, "resolved": 0, "weights_updated": 0, "waiting_for_data": 0, "skipped_tier": 0,
-                                          "expired": 0, "consolidation": None}
+                                          "expired": 0, "consolidation": None, "decay": None}
         summary["memory"] = memory_summary
         try:
             effective = memory_summary["mode"]
@@ -820,7 +820,9 @@ class OptimizationEngine:
                 controller.mark_weight_applied(prediction["id"])
                 memory_summary["weights_updated"] += 1 if update.get("applied") else 0
             memory_summary["consolidation"] = controller.consolidate_episodes(mc.POOL_USER_ID, tier="enterprise", now=moment)  # the pool is the platform's: it is SERVED only to enterprise and consultation (rules_for)
-            self.record("memory_cycle", **{k: v for k, v in memory_summary.items() if k != "consolidation"}, consolidated=bool(memory_summary["consolidation"]))
+            memory_summary["decay"] = controller.decay_stale_episodes(mc.POOL_USER_ID, tier="enterprise", now=moment)  # AFTER consolidation: a rule is saved before an old episode is archived. Never raises
+            self.record("memory_cycle", **{k: v for k, v in memory_summary.items() if k not in ("consolidation", "decay")}, consolidated=bool(memory_summary["consolidation"]),
+                        decayed=(memory_summary["decay"] or {}).get("archived", 0), decay_preview=(memory_summary["decay"] or {}).get("stale", 0) if (memory_summary["decay"] or {}).get("preview") else 0)
         except Exception as exc:
             logger.error("optimization_engine: the memory step failed (%s)", type(exc).__name__)
             self.record("memory_step_failed", error=type(exc).__name__)

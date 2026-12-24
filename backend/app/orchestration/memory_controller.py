@@ -41,6 +41,10 @@ episodes handed in for that user, and the shared executive pool is consolidated 
 MODE. ORCHESTRATION_MEMORY = off | shadow | on (default on; anything unrecognised is OFF). shadow computes and logs but writes, archives and blocks nothing; off does nothing at all.
 ARCHIVING needs a second switch, ORCHESTRATION_MEMORY_ARCHIVE=on (default off). So there are three steps up: shadow (nothing changes) -> on (rules are SAVED, raw episodes untouched) ->
 on + archive (raw episodes are then ARCHIVED, soft, once their rule is saved).
+
+DECAY (B-086, Doctrine 7.3). The same 24 h job also retires STALE raw episodes: decay_stale_episodes archives (soft) the shared pool's active episodes that are older than
+DECAY_AFTER_DAYS (the read gate's max_age_days, so a row it archives was already hidden from readers), counted from the later of creation and last verification. It has its OWN switch,
+ORCHESTRATION_MEMORY_DECAY=on (default off): without it the job only REPORTS what it would archive. At most MAX_DECAY_PER_CYCLE rows per cycle, never a CEO lesson, never a user's own row.
 """
 
 from __future__ import annotations
@@ -85,6 +89,7 @@ POOL_USER_ID = "executive_pool"  # the owner of rules distilled from the shared 
 MODE_ENV, MODES, DEFAULT_MODE = "ORCHESTRATION_MEMORY", ("off", "shadow", "on"), "on"
 # ARCHIVING raw memories is the one irreversible-looking step, so it needs its OWN switch, off by default: without it consolidation is a PREVIEW (nothing saved, nothing archived).
 ARCHIVE_ENV = "ORCHESTRATION_MEMORY_ARCHIVE"
+DECAY_ENV = "ORCHESTRATION_MEMORY_DECAY"  # its own switch (off by default): without it the decay step only reports what it would archive
 MODE_RANK = {"off": 0, "shadow": 1, "on": 2}
 GATE_LOG_MESSAGE = "Memory write gated by controller for query type: {query_type}"
 
@@ -110,6 +115,8 @@ MAX_RULES_PER_OWNER = 50
 RULE_MAX_CHARS = 300
 MAX_RULES_SERVED = 3
 PROTECTED_ROLES = ("CEO",)  # a person's own saved lessons are never consolidated or archived by a job
+DECAY_AFTER_DAYS = ctl.POLICY["read"]["max_age_days"]  # the read gate already refuses a note this old ("stale"), so decaying it changes nothing a reader sees
+MAX_DECAY_PER_CYCLE = 200  # one cycle never archives more than this: a first run on a large backlog is spread over days, and is easy to stop
 
 AUDIT_ACTOR, AUDIT_ACTION, AUDIT_TARGET = "chief_of_staff", "orchestration_memory", "OrchestrationMemory"
 
@@ -172,6 +179,10 @@ def combine_modes(*modes: str) -> str:
 
 def archive_enabled() -> bool:
     return os.getenv(ARCHIVE_ENV, "").strip().lower() in ("on", "true", "1", "yes")
+
+
+def decay_enabled() -> bool:
+    return os.getenv(DECAY_ENV, "").strip().lower() in ("on", "true", "1", "yes")
 
 
 def apply_component(entry: Any, *, reception: float | None = None, prediction: float | None = None, **extra: Any) -> dict[str, Any]:
@@ -399,7 +410,39 @@ def fetch_pool_episodes(user_id: str) -> list[dict[str, Any]]:
         return _pool_episodes_sync()
     except Exception as exc:
         logger.error("memory_controller: the episodes could not be read (%s)", type(exc).__name__)
+        _default_audit({"decision": "episodes_read_failed", "owner": user_id, "error": type(exc).__name__})  # a failed read is not "nothing to distil": it leaves an audit row
         return []
+
+
+def _stale_pool_sync(cutoff: datetime, limit: int) -> list[dict[str, Any]]:
+    """
+    The shared pool's ACTIVE raw episodes that are older than ``cutoff``: sourceType user_interaction, never a CEO lesson, ONLY the pool's rows (ownerId NULL), oldest first, at most ``limit``.
+    "Older" counts from the later of creation and last verification (the epistemic recency rule). A database without a newer migration falls back one step at a time: no lastVerifiedAt
+    (the age is then the creation date), then no ownerId (every row is then the pool's, B-054). Any other database error is raised.
+    """
+    marks = ",".join(["%s"] * len(PROTECTED_ROLES))
+    select = f'SELECT "vectorId","role","createdAt" FROM "ExecutiveMemory" WHERE "status" = %s AND "sourceType" = %s AND "role" NOT IN ({marks})'
+    tail = ' ORDER BY "createdAt","vectorId" LIMIT %s'
+    clauses = (' AND "ownerId" IS NULL AND COALESCE("lastVerifiedAt","createdAt") < %s', ' AND "ownerId" IS NULL AND "createdAt" < %s', ' AND "createdAt" < %s')
+    params = ("active", "user_interaction", *PROTECTED_ROLES, db.naive_utc(cutoff), limit)
+    for position, clause in enumerate(clauses):
+        try:
+            with db.transaction() as conn:  # a failed statement aborts its transaction, so each fallback gets a new one
+                cur = conn.cursor()
+                cur.execute(select + clause + tail, params)
+                return db.fetch_all(cur)
+        except Exception as exc:
+            if position == len(clauses) - 1 or not ctl._undefined_column(exc):
+                raise
+    return []
+
+
+def fetch_stale_pool_episodes(user_id: str, now: datetime) -> list[dict[str, Any]]:
+    """Stale raw episodes for an OWNER. Only the executive pool has a source (a tenant's rows are never read here), so any other owner gets []. [] with no database. RAISES on a database
+    error, unlike fetch_pool_episodes: decay_stale_episodes turns that into an audit row, so a failed read is never mistaken for nothing to decay."""
+    if user_id != POOL_USER_ID or not db.is_configured():
+        return []
+    return _stale_pool_sync(now - timedelta(days=DECAY_AFTER_DAYS), MAX_DECAY_PER_CYCLE)
 
 
 def _farm_outcome_sync(metric: dict[str, Any], start: datetime, end: datetime) -> Any:
@@ -486,12 +529,13 @@ class MemoryController:
       episodes    callable(owner) -> raw episode rows                     (default: the executive pool in ExecutiveMemory)
       outcome     callable(prediction) -> the actual value, or None       (default: the first matching FarmRecord on or after the resolution date)
       archiver    callable(vector_id, actor, reason) -> bool              (default: app.memory.controller.archive: a SOFT archive)
+      stale_episodes callable(owner, now) -> stale raw episode rows       (default: the pool's active rows older than DECAY_AFTER_DAYS; it RAISES on a database error)
       audit       callable(entry)                                         (default: a log line, plus AdminAuditLog when a database is configured)
     """
 
     def __init__(self, store: Any = None, episodes: Callable[[str], list[dict[str, Any]]] | None = None, outcome: Callable[[dict[str, Any]], Any] | None = None,
                  archiver: Callable[[str, str, str], bool] | None = None, audit: Callable[[dict[str, Any]], None] | None = None,
-                 predictions: Any = None) -> None:
+                 predictions: Any = None, stale_episodes: Callable[[str, datetime], list[dict[str, Any]]] | None = None) -> None:
         if store is None:
             from app.orchestration.optimization_engine import default_store  # imported here: that module imports this one
 
@@ -501,6 +545,7 @@ class MemoryController:
         self._episodes = episodes or fetch_pool_episodes
         self._outcome = outcome or fetch_farm_outcome
         self._archiver = archiver or _archive_default
+        self._stale = stale_episodes or fetch_stale_pool_episodes
         self._audit = audit or _default_audit
 
     def record(self, decision: str, **facts: Any) -> dict[str, Any]:
@@ -823,6 +868,45 @@ class MemoryController:
         else:
             tail = ""
         return f"Memory consolidation {verb} {len(clusters)} rule(s) from {len(rows)} episodes:\n" + "\n".join(lines) + tail
+
+    # --- step 1c: decay
+    def decay_stale_episodes(self, user_id: Any = POOL_USER_ID, tier: Any = "enterprise", now: Any = None) -> dict[str, Any]:
+        """
+        The scheduled DECAY (Doctrine 7.3): soft-ARCHIVE an OWNER's raw episodes older than DECAY_AFTER_DAYS, so the table does not grow without end. Only the shared pool has a source
+        (any other owner has none: a user's own rows are never read), only ENTERPRISE and CONSULTATION (the same gate as consolidation), never a CEO lesson. NOTHING IS DELETED: each row's status
+        becomes 'archived' through the executives' controller (audited, the row and its vector stay), and a rule distilled from it keeps its ``source_vector_ids``. It archives only with
+        ORCHESTRATION_MEMORY on AND ORCHESTRATION_MEMORY_DECAY on; otherwise it REPORTS what it would archive (``preview``). At most MAX_DECAY_PER_CYCLE per call. A failed read is an audit row
+        (episodes_decay_failed), never a silent "nothing to do". Never raises. Returns {ran, mode, preview, stale, archived, failed, reason}.
+        """
+        current, owner = mode(), _text(user_id)
+        result: dict[str, Any] = {"ran": False, "mode": current, "preview": True, "stale": 0, "archived": 0, "failed": 0, "reason": ""}
+        if current == "off":
+            return {**result, "reason": "the memory controller is switched off"}
+        if not owner:
+            return {**result, "reason": "no owner was given"}
+        if not tier_allowed(tier):
+            return {**result, "reason": "memory decay is available on the enterprise and consultation tiers"}
+        moment = _now(now)
+        try:
+            rows = [r for r in (self._stale(owner, moment) or []) if isinstance(r, dict) and r.get("vectorId") and str(r.get("role") or "").upper() not in PROTECTED_ROLES][:MAX_DECAY_PER_CYCLE]
+        except Exception as exc:
+            logger.error("memory_controller: the stale episodes could not be read (%s)", type(exc).__name__)
+            self.record("episodes_decay_failed", owner=owner, error=type(exc).__name__)
+            return {**result, "reason": "the stale episodes could not be read"}
+        archiving = current == "on" and decay_enabled()
+        archived = failed = 0
+        if archiving:
+            for row in rows:
+                try:
+                    done = self._archiver(str(row["vectorId"]), "chief_of_staff", f"decayed: older than {DECAY_AFTER_DAYS} days")
+                except Exception as exc:
+                    logger.error("memory_controller: archiving a stale episode failed (%s)", type(exc).__name__)
+                    done = False
+                archived, failed = archived + (1 if done else 0), failed + (0 if done else 1)
+        result.update(ran=True, preview=not archiving, stale=len(rows), archived=archived, failed=failed, reason="" if archiving else
+                      ("shadow mode: nothing archived" if current != "on" else f"{DECAY_ENV} is not on: nothing archived"))
+        self.record("episodes_decayed", owner=owner, mode=current, stale=len(rows), archived=archived, failed=failed, decay_enabled=archiving, older_than_days=DECAY_AFTER_DAYS)
+        return result
 
     @staticmethod
     def _save_rule(data: dict[str, Any], owner: str, rid: str, text: str, role: str, signatures: list[str], now: Any) -> None:
