@@ -48,7 +48,7 @@ from app.orchestration import internal_knowledge, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.prompts.exec_tools_prompt import CSO_MEMORY_PROMPT, CSO_MEMORY_READ_ONLY_PROMPT
-from app.rag.knowledge_retriever import merge_knowledge_sources, with_knowledge
+from app.rag.knowledge_retriever import knowledge_args_for, merge_knowledge_sources, with_knowledge
 
 logger = logging.getLogger(__name__)
 
@@ -408,7 +408,7 @@ async def get_cso_result(
     else:
         system, sources = await _build_system_prompt(query, use_rag)
         if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
-            system, kb_chunks = await with_knowledge(system, AGENT_ID, query)
+            system, kb_chunks = await with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))  # the END USER's tier and the plan's query type size the search (Doctrine 4.4); {} with no tier: the old call
         if use_memory:
             memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cso always passes one); a direct call with none falls back to the CSO's min_tier
             block, notes = await _memory_block(query, outcome, keep_numbering=bool(memory_specs))

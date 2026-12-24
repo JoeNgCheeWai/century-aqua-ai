@@ -694,8 +694,10 @@ class TheEngineStaysIsolatedTests(unittest.TestCase):
         # api/founder_console.py is a READ-ONLY reader (GET /api/system/pulse reports the optimizer's mode and its stored tunings): it is not an agent and changes nothing.
         # agents/hotfix_support.py only NAMES the engine, as a path the CTO's hotfix tool must never modify (its CORE_INFRASTRUCTURE list): it does not import or call it.
         # agents/exec_retrieval.py and api/cso_outcomes.py only NAME the engine in a docstring (the record it harvests; the job that settles an uploaded outcome): neither imports or calls it.
+        # rag/knowledge_retriever.py (B-088) is a READ-ONLY reader like founder_console: get_dynamic_rag_params asks the engine for the tuned RAG values (``gaussian_for``) through a deferred import, only while
+        # ENABLE_GAUSSIAN_RAG_OPTIMIZATION is on, and writes nothing. It is not an agent file (the test above still forbids every *_agent.py from naming the engine).
         self.assertEqual(importers, ["agents/exec_retrieval.py", "agents/hotfix_support.py", "api/cso_outcomes.py", "api/founder_console.py", "main.py", "orchestration/chief_of_staff.py",
-                                     "orchestration/memory_controller.py"])
+                                     "orchestration/memory_controller.py", "rag/knowledge_retriever.py"])
 
     def test_every_threshold_only_makes_the_engine_more_reluctant_when_raised(self):
         self.assertGreaterEqual(oe.MIN_SAMPLES, 30)

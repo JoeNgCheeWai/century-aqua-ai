@@ -375,12 +375,14 @@ class AgentWiringTests(unittest.TestCase):
         from app.agents import cao_agent, cmo_agent, coo_agent, cso_agent, cto_agent, dr_aqua
 
         # The Chief of Staff is wired separately (it also reads other executives' libraries): tests/test_cos_endpoint.py, CrossDomainKnowledgeTests.
+        # The five executives also hand over the END USER's tier and the plan's query type (tests/test_rag_parameter_wiring.py); the id they ask for is still their own.
+        sized = "with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))"
         for module, agent_id, function, call in (
-            (cao_agent, "cao", "with_knowledge", "with_knowledge(system, AGENT_ID, query)"),
-            (cto_agent, "cto", "with_knowledge", "with_knowledge(system, AGENT_ID, query)"),
-            (cmo_agent, "cmo", "with_knowledge", "with_knowledge(system, AGENT_ID, query)"),
-            (coo_agent, "coo", "with_knowledge", "with_knowledge(system, AGENT_ID, query)"),
-            (cso_agent, "cso", "with_knowledge", "with_knowledge(system, AGENT_ID, query)"),
+            (cao_agent, "cao", "with_knowledge", sized),
+            (cto_agent, "cto", "with_knowledge", sized),
+            (cmo_agent, "cmo", "with_knowledge", sized),
+            (coo_agent, "coo", "with_knowledge", sized),
+            (cso_agent, "cso", "with_knowledge", sized),
             (dr_aqua, "dr_aqua", "with_knowledge", 'with_knowledge(SYSTEM_PROMPT, "dr_aqua", query)'),
         ):
             with self.subTest(agent=agent_id):

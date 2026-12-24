@@ -14,6 +14,12 @@ run it from inside a request that is already on the event loop.
 reference DATA (delimited, never instructions). It returns a tuple ``(prompt, chunks)``: the prompt (unchanged when nothing is found) and the chunks that were put in it, so
 the caller can list their documents in the answer's ``sources`` (see ``merge_knowledge_sources``). ``chunks`` is ``[]`` whenever the prompt is unchanged.
 
+DYNAMIC PARAMETERS (Doctrine 4.4 and 7.2). ``with_knowledge(..., tier=, query_type=)`` takes the END USER's tier and the Chief of Staff's query type and asks ``get_dynamic_rag_params`` how much to retrieve:
+top_k, the similarity floor and an excerpt-length cap. Flag OFF (ENABLE_GAUSSIAN_RAG_OPTIMIZATION unset, or ORCHESTRATION_OPTIMIZER not ``on``), or nothing tuned yet: the tier's STATIC defaults (TIER_RAG_POLICY).
+Flag ON and a fresh tuned entry for that tier and query type: the optimizer's top_k and similarity_threshold, ALWAYS clamped to the tier (top_k to its ceiling; the floor can only be raised, never lowered below
+the tier's own). Pro, Enterprise, Consultation and Internal static defaults are what the code always did; only Free is made smaller (fewer, stricter, shorter excerpts). Called with no tier, with_knowledge is exactly what it
+was. ``chunk_size`` is tuned and reported but a request cannot change it (it acts at ingestion); the per-tier ``max_excerpt_chars`` is the per-request equivalent. NEVER RAISES.
+
 The tags are labels the ingestion script wrote; this module is what enforces them at read time. Nothing here writes to Pinecone.
 """
 
@@ -21,12 +27,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import threading
 from typing import Any
 
+from app.orchestration import gaussian_optimizer as gauss
 from app.rag import embeddings, vector_db
+from app.shared.constants import normalize_tier
 
 logger = logging.getLogger(__name__)
 
@@ -149,16 +158,110 @@ def min_score() -> float:
     return value if 0.0 <= value <= 1.0 else DEFAULT_MIN_SCORE
 
 
-def _clean(text: str) -> str:
+# ------------------------------------------------------------------------------------------------ dynamic parameters per tier and query type (Doctrine 4.4 and 7.2)
+# STATIC defaults by the END USER's tier: what applies with ENABLE_GAUSSIAN_RAG_OPTIMIZATION off, or before anything is tuned. Pro, Enterprise, Consultation and Internal keep exactly what the code did before
+# (3 excerpts, the KNOWLEDGE_MIN_SCORE floor, 4000-character excerpts); what is new for them is the CEILING ``max_top_k``, the optimizer's own tier cap (gaussian_optimizer.TIER_POLICY; a test pins that they agree).
+# Free is the one tier made smaller, to keep it cheap: 2 excerpts (never more than 3), a floor of at least 0.35 (real matches score 0.41 to 0.45, noise about 0.06), excerpts cut at 1500 characters.
+# ``min_floor`` is the lowest similarity floor the tier may ever use; ``max_chunk_size`` bounds the REPORTED chunk_size (a request cannot change a stored chunk, see the module note).
+TIER_RAG_POLICY: dict[str, dict[str, Any]] = {
+    "free": {"top_k": 2, "max_top_k": 3, "min_floor": 0.35, "chunk_size": 300, "max_chunk_size": 300, "max_excerpt_chars": 1500},
+    "pro": {"top_k": DEFAULT_TOP_K, "max_top_k": 5, "min_floor": 0.0, "chunk_size": 500, "max_chunk_size": 800, "max_excerpt_chars": MAX_EXCERPT_CHARS},
+    "enterprise": {"top_k": DEFAULT_TOP_K, "max_top_k": 8, "min_floor": 0.0, "chunk_size": 500, "max_chunk_size": 800, "max_excerpt_chars": MAX_EXCERPT_CHARS},
+    "consultation": {"top_k": DEFAULT_TOP_K, "max_top_k": 10, "min_floor": 0.0, "chunk_size": 500, "max_chunk_size": 800, "max_excerpt_chars": MAX_EXCERPT_CHARS},
+    "internal": {"top_k": DEFAULT_TOP_K, "max_top_k": 8, "min_floor": 0.0, "chunk_size": 500, "max_chunk_size": 800, "max_excerpt_chars": MAX_EXCERPT_CHARS},
+}
+MAX_FLOOR = gauss.SPACE["similarity_threshold"][1]  # the optimizer's own upper bound for a similarity threshold
+CHUNK_SIZE_RANGE = gauss.SPACE["chunk_size"][:2]
+PARAMS_TIMEOUT_SECONDS = 2.0  # the most a request waits for the tuned values (a file or a cached Postgres read); past it the tier's static defaults are used
+
+
+def _number(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _label(value: Any) -> str | None:
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def static_rag_params(tier: Any, query_type: Any = None) -> dict[str, Any]:
+    """
+    The tier's STATIC retrieval parameters, nothing optimized: {tier, query_type, top_k, chunk_size, similarity_threshold, max_excerpt_chars, source: "static_default"}. An unknown tier, or none, is Free's
+    (it fails closed, never upwards). The floor is KNOWLEDGE_MIN_SCORE (read now) raised to the tier's own minimum. Pure apart from that setting. NEVER RAISES.
+    """
+    name = normalize_tier(tier)
+    policy = TIER_RAG_POLICY[name]
+    return {"tier": name, "query_type": _label(query_type), "top_k": policy["top_k"], "chunk_size": policy["chunk_size"],
+            "similarity_threshold": round(max(min_score(), policy["min_floor"]), 4), "max_excerpt_chars": policy["max_excerpt_chars"], "source": "static_default"}
+
+
+def _tuned_for(tier: str, query_type: str | None) -> dict[str, Any] | None:
+    """The optimizer's ACTIVE, fresh RAG entry ({top_k, chunk_size, similarity_threshold}) for this tier and query type, or None. Only while the flag is on AND ORCHESTRATION_OPTIMIZER is ``on`` (shadow applies nothing)."""
+    if query_type not in gauss.QUERY_TYPES or not gauss.rag_flag_on():
+        return None
+    from app.orchestration import optimization_engine as oe  # lazy: keeps this module light, and the engine's state store (Postgres, else the JSON file) is only touched when the flag is on
+
+    if oe.mode() != "on":
+        return None
+    tuned = oe.get_engine().gaussian_for(tier, query_type)
+    rag = tuned.get("rag") if isinstance(tuned, dict) else None
+    return rag if isinstance(rag, dict) and rag else None
+
+
+def _clean(text: str, limit: int = MAX_EXCERPT_CHARS) -> str:
     # Stops document text from forging the delimiters that wrap the excerpts (the same guard as app/rag/retrieval.py).
-    return text.strip().replace("<<<", "< < <").replace(">>>", "> > >")[:MAX_EXCERPT_CHARS]
+    return text.strip().replace("<<<", "< < <").replace(">>>", "> > >")[:limit]
 
 
-def format_knowledge_block(chunks: list[dict]) -> str:
+def get_dynamic_rag_params(tier: Any, query_type: Any = None) -> dict[str, Any]:
+    """
+    The retrieval parameters for ONE request: {tier, query_type, top_k, chunk_size, similarity_threshold, max_excerpt_chars, source}, ``source`` being "optimized" or "static_default".
+
+    Starts from the tier's static defaults. With ENABLE_GAUSSIAN_RAG_OPTIMIZATION on (and ORCHESTRATION_OPTIMIZER ``on``) and a fresh tuned entry for this tier and query type in the optimizer's state store
+    (``OptimizationEngine.gaussian_for``: Postgres, else the JSON file), the tuned values replace them, ALWAYS clamped to the tier: top_k to 1..the tier's ceiling (Free 3, Pro 5, Enterprise 8, Consultation 10,
+    Internal 8), the similarity floor only RAISED (never below the tier's own floor, never above the optimizer's 0.6), chunk_size to the optimizer's range and the tier's bound. The excerpt-length cap is always the
+    tier's. An empty or unreadable store, an unknown query type, a store that raises: the static defaults, with one log line carrying only the exception type. NEVER RAISES.
+    """
+    params = static_rag_params(tier, query_type)
+    try:
+        tuned = _tuned_for(params["tier"], params["query_type"])
+        if tuned is None:
+            return params
+        policy = TIER_RAG_POLICY[params["tier"]]
+        top_k, threshold, chunk = _number(tuned.get("top_k")), _number(tuned.get("similarity_threshold")), _number(tuned.get("chunk_size"))
+        if top_k is not None:
+            params["top_k"] = int(min(policy["max_top_k"], max(1, round(top_k))))
+        if threshold is not None:
+            params["similarity_threshold"] = round(max(params["similarity_threshold"], min(MAX_FLOOR, threshold)), 4)
+        if chunk is not None:
+            params["chunk_size"] = int(min(policy["max_chunk_size"], max(CHUNK_SIZE_RANGE[0], round(chunk))))
+        params["source"] = "optimized"
+        return params
+    except Exception as exc:  # the state store, the engine, anything: the tier's defaults carry the request. The type only.
+        logger.warning("Dynamic RAG parameters unavailable (%s); using the tier defaults.", type(exc).__name__)
+        return static_rag_params(tier, query_type)
+
+
+def knowledge_args_for(user_tier: Any, execution_plan: Any = None, query_type: Any = None) -> dict[str, Any]:
+    """
+    What an agent adds to its ``with_knowledge`` call: {"tier", "query_type"} when the END USER's tier is known, else {} (the call is then exactly the old one). The query type is the Chief of Staff's own
+    label on a "ready" plan, or ``query_type`` when the caller already has it; it is never guessed, and None just means no tuned lookup. NEVER RAISES.
+    """
+    try:
+        if not isinstance(user_tier, str) or not user_tier.strip():
+            return {}
+        label = query_type
+        if label is None and isinstance(execution_plan, dict) and execution_plan.get("status") == "ready":
+            label = execution_plan.get("query_type")
+        return {"tier": user_tier, "query_type": _label(label)}
+    except Exception:
+        return {}
+
+
+def format_knowledge_block(chunks: list[dict], max_chars: int = MAX_EXCERPT_CHARS) -> str:
     """The text appended to a system prompt for these chunks, or "" when there are none. Excerpts are labelled [Kn] and fenced as reference data."""
     blocks: list[str] = []
     for chunk in chunks or []:
-        text = _clean(str(chunk.get("text", "")))
+        text = _clean(str(chunk.get("text", "")), max_chars)
         if not text:
             continue
         metadata = chunk.get("metadata") or {}
@@ -277,15 +380,27 @@ def merge_knowledge_sources(cited: list[str], chunks: list[dict] | None, answer_
     return merged
 
 
-async def with_knowledge(system: str, agent_name: str, query: str, top_k: int = DEFAULT_TOP_K) -> tuple[str, list[dict]]:
+async def with_knowledge(system: str, agent_name: str, query: str, top_k: int = DEFAULT_TOP_K, *, tier: str | None = None, query_type: str | None = None) -> tuple[str, list[dict]]:
     """
     ``(system, chunks)``: ``system`` with the agent's knowledge excerpts appended and the chunks that were appended, or ``(system, [])`` with ``system`` UNCHANGED when there
     are none. Never raises.
 
     The synchronous retrieval runs in a worker thread (it makes two network calls) and is given KNOWLEDGE_TIMEOUT_SECONDS; the excerpts go AFTER the existing prompt, so a
     prompt the cache keys on by its prefix keeps that prefix.
+
+    ``tier`` (the END USER's) and ``query_type`` (the Chief of Staff's label) switch on the DYNAMIC parameters (get_dynamic_rag_params): top_k, the similarity floor and the excerpt-length cap then come from
+    the tier, tuned by the Gaussian Optimizer when it is on, and ``top_k`` as passed here is not used. With no ``tier`` the call is exactly what it always was.
     """
-    return await _inject(system, agent_name, retrieve_knowledge, agent_name, query, top_k)
+    if not isinstance(tier, str) or not tier.strip():
+        return await _inject(system, agent_name, retrieve_knowledge, agent_name, query, top_k)
+    try:  # the tuned values come from the optimizer's state store (a file or a cached Postgres read): off the event loop, and never allowed to hold the request up
+        params = await asyncio.wait_for(asyncio.to_thread(get_dynamic_rag_params, tier, query_type), timeout=PARAMS_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes asyncio.TimeoutError
+        logger.warning("Dynamic RAG parameters unavailable (%s); using the tier defaults.", type(exc).__name__)
+        params = static_rag_params(tier, query_type)
+    logger.info("Knowledge RAG parameters: tier=%s query_type=%s top_k=%s floor=%s max_excerpt_chars=%s (%s)", params["tier"], params["query_type"], params["top_k"],
+                params["similarity_threshold"], params["max_excerpt_chars"], params["source"])
+    return await _inject(system, agent_name, retrieve_knowledge, agent_name, query, params["top_k"], floor=params["similarity_threshold"], max_chars=params["max_excerpt_chars"])
 
 
 async def with_cross_domain_knowledge(system: str, agent_name: str, query: str, top_k: int = DEFAULT_TOP_K) -> tuple[str, list[dict]]:
@@ -296,15 +411,15 @@ async def with_cross_domain_knowledge(system: str, agent_name: str, query: str, 
     return await _inject(system, agent_name, retrieve_cross_domain, agent_name, query, top_k)
 
 
-async def _inject(system: str, agent_name: str, retrieve, *args) -> tuple[str, list[dict]]:
+async def _inject(system: str, agent_name: str, retrieve, *args, floor: float | None = None, max_chars: int | None = None) -> tuple[str, list[dict]]:
     """The shared body of with_knowledge and with_cross_domain_knowledge: run ``retrieve(*args)`` in a worker thread, drop weak matches, fence the rest into the prompt."""
     if not isinstance(system, str):
         return system, []
     try:
         chunks = await asyncio.wait_for(asyncio.to_thread(retrieve, *args), timeout=KNOWLEDGE_TIMEOUT_SECONDS)
-        floor = min_score()
+        floor = min_score() if floor is None else floor  # the dynamic path hands in the tier's floor; every other caller gets KNOWLEDGE_MIN_SCORE, as before
         kept = [c for c in chunks if c.get("score", 0.0) >= floor]
-        block = format_knowledge_block(kept)
+        block = format_knowledge_block(kept, max_chars if max_chars else MAX_EXCERPT_CHARS)
         if block:  # printed (not only logged) so it shows in Render's logs like the other agents' diagnostics. Document names and scores only: never the query or the text.
             shown = ", ".join(f"{(c['metadata'].get('document_name') or 'unknown')} chunk {c['metadata'].get('chunk_index')}/{c['metadata'].get('chunk_count')} ({c['score']:.2f})" for c in kept)
             print(f"[KNOWLEDGE] {agent_name}: {len(kept)} excerpt(s) from namespace {KNOWLEDGE_NAMESPACE!r} added to the prompt: {shown}", flush=True)
