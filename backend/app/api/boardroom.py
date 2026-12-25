@@ -1,19 +1,23 @@
 """
-THE BOARDROOM EXECUTION PATH (Tier 4 Consultation): an ASYNC endpoint that runs the executive team on one strategic question, checks the report, and holds it for the CEO.
+THE BOARDROOM EXECUTION PATH (Tier 4 Consultation): an ASYNC endpoint that runs the executive team on one strategic question, checks the report with the COO, and delivers it. A COMMERCIAL caller
+(consultation) is their own CEO: the report is theirs as soon as the COO gate passes. Only an INTERNAL caller's report is held for OUR CEO (Century Aqua AI's own use).
 
     POST /api/boardroom                    {query, user_tier, user_id}  ->  202 {job_id, status: "queued"} at once. The session runs in the background (asyncio.create_task).
-    GET  /api/boardroom/{job_id}           the job's status; the report only once the CEO approved it.
-    POST /api/boardroom/{job_id}/approve   the CEO's key (and X-Admin-Id): the report is released for delivery.
+    GET  /api/boardroom/{job_id}           the job's status; the report once it is delivered (consultation) or approved (internal).
+    POST /api/boardroom/{job_id}/approve   the CEO's key (and X-Admin-Id): releases an INTERNAL job's report. A consultation job is never waiting for it (409).
 
-LIFECYCLE   queued -> running -> pending_approval -> approved          (or failed, from running)
+LIFECYCLE   consultation:  queued -> running -> delivered                      (or failed, from running)
+            internal:      queued -> running -> pending_approval -> approved   (or failed, from running)
   * queued / running       no report.
-  * pending_approval       the session finished AND the COO quality gate passed. The user sees the status and "Report is awaiting CEO review." and NO report.
-  * approved               the CEO released it: final_report is returned. Every finished report needs the CEO, so there is no way to read one before it is approved.
+  * delivered              (consultation) the COO quality gate passed: final_report is returned at once. No CEO of ours is involved; the subscriber decides whether it satisfies them.
+  * pending_approval       (internal) the session finished AND the COO quality gate passed. The caller sees the status and "Report is awaiting CEO review." and NO report.
+  * approved               (internal) the CEO released it: final_report is returned. Who needs the CEO is decided in ONE place, needs_ceo_approval(job.tier), and it FAILS CLOSED: only a named
+                           commercial tier skips the CEO; an internal, unknown or blank tier is held. THE COO GATE IS THE SAME FOR EVERY TIER and a report that fails it is never delivered.
   * failed                 an error, a refusal, a gate that did not pass, or the 240 s timeout. The user gets a plain error and no report.
   The CEO's own key (X-Internal-CEO-Key) on GET also returns the DRAFT and the gate's verdict of a job that is pending_approval (to review it) or failed at the gate (to see why).
 
 WHAT THE SESSION IS. ``chief_of_staff.orchestrate_request(query, "consultation", [], user_id=..., execute=True)``: classify, decompose into sub-tasks, make a Shared Context, run the executives in
-parallel (parallel_executor), synthesize (the existing Sonnet synthesizer; no model change here). Then the COO QUALITY GATE judges the synthesis. Only a "passed" verdict reaches the CEO.
+parallel (parallel_executor), synthesize (the existing Sonnet synthesizer; no model change here). Then the COO QUALITY GATE judges the synthesis. Only a "passed" verdict is delivered (consultation) or reaches the CEO (internal).
 
 THE COO QUALITY GATE reuses the consultation gate's own pieces (consult_quality_gate.GATE_SYSTEM_PROMPT and parse_gate_verdict, one council.call_model call, no retry) and keeps its fail-closed rule:
 approval needs a well-formed verdict with no violation; a rejection, a malformed reply, a timeout or a budget stop is NOT a pass. It does NOT reuse that gate's four-heading format check: the Chief of
@@ -21,7 +25,7 @@ Staff's synthesizer writes a different format, which that check would always rej
 
 SECURITY. POST and GET are gated by INTERNAL_BOARDROOM_KEY (the platform's own server holds it; user_tier and user_id are THAT server's claims, as for the executives' endpoints): without a key a caller
 could start Sonnet sessions with a self-declared tier. Only user_tier "consultation" is accepted (anything else is 403). A job is readable only by the user it was made for (X-User-Id), else 404.
-Approval needs INTERNAL_CEO_KEY, a different key, and X-Admin-Id to record who approved. Each key fails closed (503 until set).
+Approval (an internal job only) needs INTERNAL_CEO_KEY, a different key, and X-Admin-Id to record who approved. Each key fails closed (503 until set).
 
 HONEST LIMITS. (1) Jobs live in this process's memory: a restart loses them, and N instances would not share them (Render runs one). (2) The 240 s timeout marks the job failed and stops WAITING; the
 Chief of Staff call is synchronous and runs in a worker thread that cannot be killed, so a session that overruns keeps running (and spending) in the background and its result is dropped. (3) The CTO is
@@ -54,13 +58,16 @@ from app.orchestration import orchestration_ledger as cost_ledger
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-REQUIRED_TIER = "consultation"
+REQUIRED_TIER = "consultation"  # the tier the PIPELINE runs at (the Chief of Staff decomposes and synthesizes only for enterprise and consultation), whoever the caller is
+ALLOWED_TIERS = ("consultation", "internal")  # the callers POST /api/boardroom accepts: a subscriber (delivered at once) and Century Aqua AI's own staff (held for the CEO)
+COMMERCIAL_TIERS = frozenset({"pro", "enterprise", "consultation"})  # the founder's directive: a paying subscriber is their own CEO, so none of OUR staff stands between them and their report
 SESSION_TIMEOUT_SECONDS = 240.0
 MAX_ACTIVE_JOBS = 3  # queued + running at once: each session is several Sonnet calls
 MAX_JOBS = 500  # jobs kept in memory; the oldest finished ones go first
 MAX_QUERY_CHARS = 4000  # council.MAX_QUERY_CHARS, the pipeline's own limit
 AUDIT_QUERY_CHARS = 1000
 AUDIT_ACTION, APPROVAL_ACTION = "boardroom_session", "boardroom_approval"
+DELIVERED_ACTION, AWAITING_ACTION = "boardroom_delivered", "boardroom_awaiting_ceo_approval"  # the decision row written after the session row: who has the report now
 COST_ESTIMATE_ACTION = "boardroom_cost_estimate"  # one row per launch attempt when cost tracking is on: the estimate, the budget and whether the session was let through
 MAX_COST_ENV, DEFAULT_MAX_COST_USD = "BOARDROOM_MAX_COST", 5.0  # dollars one session may be ESTIMATED to cost before it is refused with HTTP 402
 AUDIT_ACTOR, AUDIT_TARGET = "ai_boardroom", "BoardroomJob"
@@ -68,8 +75,9 @@ AUDIT_TIMEOUT_SECONDS = 3.0
 CHARS_PER_TOKEN = 4
 PENDING_NOTE = "Report is awaiting CEO review."
 FAILED_GENERIC = "The boardroom session could not produce a report. No report was delivered."
-QUEUED, RUNNING, PENDING_APPROVAL, APPROVED, FAILED = "queued", "running", "pending_approval", "approved", "failed"
+QUEUED, RUNNING, PENDING_APPROVAL, APPROVED, DELIVERED, FAILED = "queued", "running", "pending_approval", "approved", "delivered", "failed"
 ACTIVE = (QUEUED, RUNNING)
+RELEASED = (APPROVED, DELIVERED)  # the two states in which the report is the owner's to read
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -91,10 +99,16 @@ class Job:
     audit_id: int | None = None
     approved_by: str | None = None
     approved_at: str | None = None
+    tier: str = "internal"  # the CALLER's tier: it alone decides whether our CEO must release the report. The DEFAULT is the held one, so a Job made without a tier fails closed
 
 
 boardroom_jobs: dict[str, Job] = {}  # in-memory for now (a restart loses it); Redis or a table later
 _tasks: set[asyncio.Task] = set()  # a strong reference to every running session: the loop keeps only a WEAK one, so an unreferenced task can be collected mid-run
+
+
+def needs_ceo_approval(tier: Any) -> bool:
+    """Must OUR CEO release this caller's report? FAIL CLOSED: only a tier named in COMMERCIAL_TIERS skips the CEO. Internal, unknown, blank or not-text tiers are held. Pure."""
+    return not (isinstance(tier, str) and tier.strip().lower() in COMMERCIAL_TIERS)
 
 
 def _now() -> str:
@@ -253,9 +267,16 @@ def _orchestrate(query: str, user_id: str) -> dict[str, Any]:
 async def _finish(job: Job, details: dict[str, Any]) -> None:
     """Write the session's AdminAuditLog row (query, job_id, final token count) and remember its id. Never raises."""
     gate = {k: job.gate.get(k) for k in ("status", "decided_by", "calls", "total_tokens")} if job.gate else None
-    row = {"job_id": job.job_id, "query": job.query[:AUDIT_QUERY_CHARS], "user_id": job.user_id, "tier": REQUIRED_TIER, "status": job.status, "error": job.error,
+    row = {"job_id": job.job_id, "query": job.query[:AUDIT_QUERY_CHARS], "user_id": job.user_id, "tier": job.tier, "status": job.status, "error": job.error,
            "final_token_count": job.token_count.get("total"), "token_count": job.token_count, "gate": gate, "plan": job.plan, "started_at": job.started_at, "finished_at": job.finished_at, **details}
     job.audit_id = await _audit(AUDIT_ACTION, AUDIT_ACTOR, job.job_id, row)
+
+
+async def _decision(job: Job, action: str) -> None:
+    """The delivery decision, as its own AdminAuditLog row (after the session row): ``boardroom_delivered`` (the subscriber has the report) or ``boardroom_awaiting_ceo_approval`` (an internal report is held).
+    Ids, a tier, a status and the gate's verdict: never the report. Never raises."""
+    await _audit(action, AUDIT_ACTOR, job.job_id, {"job_id": job.job_id, "user_id": job.user_id, "tier": job.tier, "status": job.status, "requires_ceo_approval": job.status == PENDING_APPROVAL,
+                                                    "gate_status": (job.gate or {}).get("status"), "gate_decided_by": (job.gate or {}).get("decided_by"), "session_audit_id": job.audit_id})
 
 
 async def _fail(job: Job, why: str, *, details: dict[str, Any]) -> None:
@@ -305,8 +326,14 @@ async def _session(job: Job) -> None:
         if gate["status"] != "passed":  # fail closed: a rejection or no verdict never reaches the CEO as a deliverable
             await _fail(job, FAILED_GENERIC, details={"reason": f"quality_gate_{gate['status']}", "elapsed_seconds": _elapsed(began)})
             return
-        job.status, job.finished_at = PENDING_APPROVAL, _now()  # the gate passed: now the CEO
-        await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began)})
+        if needs_ceo_approval(job.tier):  # an INTERNAL caller (or any tier we do not recognise as a subscriber): the gate passed, now OUR CEO
+            job.status, job.finished_at = PENDING_APPROVAL, _now()
+            await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began)})
+            await _decision(job, AWAITING_ACTION)
+        else:  # a SUBSCRIBER is their own CEO: the COO gate passed, so the report is theirs now
+            job.status, job.final_report, job.finished_at = DELIVERED, report, _now()
+            await _finish(job, {"reason": "delivered", "elapsed_seconds": _elapsed(began)})
+            await _decision(job, DELIVERED_ACTION)
     except asyncio.CancelledError:
         job.status, job.error, job.finished_at = FAILED, "The boardroom session was cancelled. No report was delivered.", _now()
         raise
@@ -365,10 +392,10 @@ async def check_launch_cost(query: str, job_id: str) -> None:
                                                      "estimated_cost_usd": total, "budget_usd": budget, "estimate": estimate})
 
 
-def enqueue_session(query: str, user_id: str, job_id: str | None = None) -> Job:
+def enqueue_session(query: str, user_id: str, job_id: str | None = None, *, tier: str) -> Job:
     """Make the job, remember it and start its background session. The one place a session is queued (POST /api/boardroom and a consultation request to POST /api/cos both call it)."""
     _evict()
-    job = Job(job_id=job_id or str(uuid.uuid4()), user_id=user_id, query=query.strip(), created_at=_now())
+    job = Job(job_id=job_id or str(uuid.uuid4()), user_id=user_id, query=query.strip(), created_at=_now(), tier=tier)
     boardroom_jobs[job.job_id] = job
     task = asyncio.create_task(_session(job))
     _tasks.add(task)  # the loop holds only a weak reference to a task
@@ -385,7 +412,7 @@ async def launch_session(query: str, user_id: str) -> Job:
         raise HTTPException(status_code=429, detail="The boardroom is busy with other sessions. Try again shortly.", headers={"Retry-After": "60"})
     job_id = str(uuid.uuid4())
     await check_launch_cost(query, job_id)
-    return enqueue_session(query, user_id, job_id)
+    return enqueue_session(query, user_id, job_id, tier=REQUIRED_TIER)  # POST /api/cos hands over consultation callers only: a subscriber
 
 
 # ----------------------------------------------------------------------------------------------------------------------- the endpoints
@@ -396,8 +423,8 @@ class BoardroomRequest(BaseModel):
 
 
 def _view(job: Job, *, ceo: bool) -> dict[str, Any]:
-    """What a caller may see. final_report exists ONLY once the CEO approved it. The CEO's own key also sees the draft and the gate's verdict (to review it, or to see why it failed)."""
-    out: dict[str, Any] = {"job_id": job.job_id, "status": job.status, "final_report": job.final_report if job.status == APPROVED else None, "audit_id": job.audit_id,
+    """What a caller may see. final_report exists ONLY once the report is released: delivered at once (consultation) or approved by the CEO (internal). The CEO's own key also sees the draft and the gate's verdict."""
+    out: dict[str, Any] = {"job_id": job.job_id, "status": job.status, "final_report": job.final_report if job.status in RELEASED else None, "audit_id": job.audit_id,
                            "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at}
     if job.status == PENDING_APPROVAL:
         out["note"] = PENDING_NOTE
@@ -421,8 +448,9 @@ def _job_or_404(job_id: str) -> Job:
 async def start_boardroom(request: BoardroomRequest, x_internal_boardroom_key: str | None = Header(default=None)):
     """Queue one boardroom session and answer AT ONCE with {job_id, status: "queued"}. The session runs in the background."""
     require_boardroom_key(x_internal_boardroom_key)  # before anything else: no key, no session, no model call
-    if request.user_tier.strip().lower() != REQUIRED_TIER:
-        raise HTTPException(status_code=403, detail=f"The boardroom is available to the {REQUIRED_TIER} tier only.")
+    tier = request.user_tier.strip().lower()
+    if tier not in ALLOWED_TIERS:
+        raise HTTPException(status_code=403, detail=f"The boardroom is available to the {REQUIRED_TIER} tier only.")  # (internal staff may call it too; the message is the subscriber-facing one)
     if not request.query.strip():
         raise HTTPException(status_code=422, detail="query must not be blank.")
     if active_count() >= MAX_ACTIVE_JOBS:
@@ -433,14 +461,14 @@ async def start_boardroom(request: BoardroomRequest, x_internal_boardroom_key: s
         raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
     job_id = str(uuid.uuid4())
     await check_launch_cost(request.query.strip(), job_id)  # Law 3: the estimate against the budget, BEFORE a job is made or a model is called (a no-op unless cost tracking is on)
-    job = enqueue_session(request.query.strip(), request.user_id, job_id)
+    job = enqueue_session(request.query.strip(), request.user_id, job_id, tier=tier)
     return {"job_id": job.job_id, "status": QUEUED}
 
 
 @router.get("/api/boardroom/{job_id}")
 async def boardroom_status(job_id: str, x_internal_boardroom_key: str | None = Header(default=None), x_internal_ceo_key: str | None = Header(default=None),
                            x_user_id: str | None = Header(default=None)):
-    """The job's status. The owner (the Boardroom key plus X-User-Id) sees the report only once the CEO approved it; the CEO's key sees the draft too."""
+    """The job's status. The owner (the Boardroom key plus X-User-Id) sees the report once it is released (delivered, or approved for an internal job); the CEO's key sees the draft too."""
     if x_internal_ceo_key is not None:
         require_ceo_key(x_internal_ceo_key)
         return _view(_job_or_404(job_id), ceo=True)
@@ -454,7 +482,7 @@ async def boardroom_status(job_id: str, x_internal_boardroom_key: str | None = H
 
 @router.post("/api/boardroom/{job_id}/approve")
 async def approve_boardroom(job_id: str, x_internal_ceo_key: str | None = Header(default=None), x_admin_id: str | None = Header(default=None)):
-    """The CEO releases a report that PASSED the COO gate. Only a job in pending_approval can be approved: the CEO key cannot release a failed or still-running one."""
+    """The CEO releases an INTERNAL report that PASSED the COO gate. Only a job in pending_approval can be approved: the CEO key cannot release a failed or still-running one, and a consultation job is already delivered (409)."""
     require_ceo_key(x_internal_ceo_key)
     approver = require_actor(x_admin_id, "X-Admin-Id", required=True)
     job = _job_or_404(job_id)
