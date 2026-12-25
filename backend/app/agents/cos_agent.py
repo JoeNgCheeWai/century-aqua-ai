@@ -118,12 +118,15 @@ def _thinking_tokens_of(response: Any) -> int:
 COST_LOOP_MAX_ROUNDS = 3  # run-the-tools-and-ask-again at most this many times, then one last call with the tools off
 COST_LOOP_TIMEOUT_SECONDS = 30.0  # the whole loop; past it the question is answered by ONE plain call without the tool
 MAX_REPORT_READS = 3  # the report is read at most this many times per answer, however many the model asks for
-COST_QUESTION = re.compile(r"\b(?:cost|costs|costing|costly|budget|budgets|budgeting|budgeted)\b", re.IGNORECASE)
+MAX_PLANNING_READS = 6  # the two planning tools (estimate_plan_cost, get_query_cost) together, per answer
+COST_QUESTION = re.compile(r"\b(?:cost|costs|costing|costly|budget|budgets|budgeting|budgeted|estimate|estimates|estimated|spend|spending)\b", re.IGNORECASE)
 COST_TOOL_SPECS = [spec for spec in cos_cost_tools.SPECS if spec["name"] == cos_cost_tools.REPORT_TOOL]  # the READ-ONLY tool and no other: the budget and switch tools are never offered
+PLANNING_TOOL_SPECS = list(cos_cost_tools.PLANNING_SPECS)  # Law 3: the two READ-ONLY planning tools (price a proposed plan, read a run's spend), offered beside the report
 COST_TOOL_NOTE = ("COST REPORT TOOL (available to you in this conversation, whatever else this prompt says about tools): get_routing_cost_report is READ-ONLY. It reports what the platform's "
                   "safety-screen model tiers (Qwen, Claude and Haiku) have cost today and this month, their budgets and what is left, and the routing thresholds the optimizer has adjusted. It does NOT "
                   "report what the executives' answers cost, and every dollar figure is an estimate, not an invoice. Use it when the CEO asks about cost or budget, and say plainly what it covers and "
-                  "what it does not. You cannot change a budget or switch a tier on or off.")
+                  "what it does not. You cannot change a budget or switch a tier on or off. When you are weighing a multi-agent plan, estimate_plan_cost prices the PROPOSED sub-tasks before they run "
+                  "(give budget_usd to see whether they fit) and get_query_cost reads what a run in progress has spent; both are READ-ONLY, expected costs from provisional allowances, not ceilings and not invoices.")
 
 
 def cost_tool_wanted(query: Any) -> bool:
@@ -131,24 +134,32 @@ def cost_tool_wanted(query: Any) -> bool:
     return bool(COST_TOOL_SPECS) and orchestration_ledger.cost_tracking_enabled() and isinstance(query, str) and COST_QUESTION.search(query) is not None
 
 
-async def _cost_tool_loop(client: Any, params: dict[str, Any], user_tier: Any) -> tuple[Any, int]:
+async def _cost_tool_loop(client: Any, params: dict[str, Any], user_tier: Any) -> tuple[Any, int, int]:
     """
-    ONE answer with get_routing_cost_report on offer, alongside the internal-RAG tools this caller already has (the CoS has no other tool). Returns (the final response, how many times the report was read).
-    Bounded in code: at most COST_LOOP_MAX_ROUNDS rounds, then one last call with the tools off (the same shape as internal_rag_tools.run_tool_loop); at most MAX_REPORT_READS reads. A call to any
-    other tool (adjust_routing_budget, disable_routing_tier, anything) is refused as "not one of your tools" and never run. The model's own errors are not caught here, as in the plain call.
+    ONE answer with get_routing_cost_report and the two planning tools on offer, alongside the internal-RAG tools this caller already has. Returns (the final response, how many times the report was read,
+    how many times a planning tool was read). Bounded in code: at most COST_LOOP_MAX_ROUNDS rounds, then one last call with the tools off (the same shape as internal_rag_tools.run_tool_loop); at most
+    MAX_REPORT_READS report reads and MAX_PLANNING_READS planning reads. A call to any other tool (adjust_routing_budget, disable_routing_tier, anything) is refused as "not one of your tools" and
+    never run. The model's own errors are not caught here, as in the plain call.
     """
-    common = {**{key: value for key, value in params.items() if key != "messages"}, "tools": [*internal_rag_tools.offered(AGENT_ID, user_tier), *COST_TOOL_SPECS]}
-    convo, counts, reads = list(params["messages"]), internal_rag_tools.ToolCounts(), 0
+    common = {**{key: value for key, value in params.items() if key != "messages"}, "tools": [*internal_rag_tools.offered(AGENT_ID, user_tier), *COST_TOOL_SPECS, *PLANNING_TOOL_SPECS]}
+    convo, counts, reads, planning = list(params["messages"]), internal_rag_tools.ToolCounts(), 0, 0
     response = await llm_cache.create(client, messages=convo, **common)
     for _ in range(COST_LOOP_MAX_ROUNDS):
         if getattr(response, "stop_reason", None) != "tool_use":
-            return response, reads
+            return response, reads, planning
         results = []
         for block in response.content:
             if getattr(block, "type", None) != "tool_use":
                 continue
             name, args = getattr(block, "name", None), getattr(block, "input", None)
-            if name == cos_cost_tools.REPORT_TOOL:
+            if name in cos_cost_tools.PLANNING_TOOL_NAMES:  # read-only, CoS only (the dispatcher checks the caller again); never writes
+                if planning >= MAX_PLANNING_READS:
+                    results.append(internal_rag_tools.result_block(block, f"Read limit reached ({MAX_PLANNING_READS} per answer).", True))
+                    continue
+                planning += 1
+                answer = await cos_cost_tools.handle(name, args if isinstance(args, dict) else {}, caller=AGENT_ID)
+                results.append(internal_rag_tools.result_block(block, json.dumps(answer, ensure_ascii=False, default=str), not answer.get("ok")))
+            elif name == cos_cost_tools.REPORT_TOOL:
                 if reads >= MAX_REPORT_READS:
                     results.append(internal_rag_tools.result_block(block, f"Read limit reached ({MAX_REPORT_READS} per answer).", True))
                     continue
@@ -161,14 +172,14 @@ async def _cost_tool_loop(client: Any, params: dict[str, Any], user_tier: Any) -
             else:
                 results.append(internal_rag_tools.result_block(block, f"{str(name)[:40]} is not one of your tools. Only {cos_cost_tools.REPORT_TOOL} and the internal knowledge tools exist for you.", True))
         if not results:
-            return response, reads
+            return response, reads, planning
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
         response = await llm_cache.create(client, messages=convo, **common)
     if getattr(response, "stop_reason", None) == "tool_use":
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."} for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
         response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
-    return response, reads
+    return response, reads, planning
 
 
 async def _answer_with_cost_report(client: Any, params: dict[str, Any], system: str, user_tier: Any) -> tuple[Any, dict[str, Any]]:
@@ -178,8 +189,11 @@ async def _answer_with_cost_report(client: Any, params: dict[str, Any], system: 
     """
     with_note = {**params, "system": llm_cache.cacheable(f"{system}\n\n{COST_TOOL_NOTE}", BASE_SYSTEM_PROMPT)}
     try:
-        response, reads = await asyncio.wait_for(_cost_tool_loop(client, with_note, user_tier), timeout=COST_LOOP_TIMEOUT_SECONDS)
-        return response, {"reads": reads, "timed_out": False}
+        response, reads, planning = await asyncio.wait_for(_cost_tool_loop(client, with_note, user_tier), timeout=COST_LOOP_TIMEOUT_SECONDS)
+        meta = {"reads": reads, "timed_out": False}
+        if planning:  # only when a planning tool was really read: a run that used none has exactly the telemetry keys it always had
+            meta["planning_reads"] = planning
+        return response, meta
     except asyncio.TimeoutError:
         logger.warning("AI_COS: the cost-report tool loop passed %s s; answering without it", COST_LOOP_TIMEOUT_SECONDS)
         return await llm_cache.create(client, **params), {"reads": 0, "timed_out": True}

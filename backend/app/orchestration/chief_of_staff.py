@@ -829,6 +829,7 @@ def _decomposition_summary(sub_tasks: list[dict[str, Any]], reason: str, calls: 
 
 # ----------------------------------------------------------------------------------------------------------- cost tracking (ENABLE_ORCHESTRATION_COST_TRACKING, default OFF)
 PLAN_AUDIT_ACTOR, PLAN_AUDIT_ACTION, PLAN_AUDIT_TARGET, PLAN_AUDIT_TIMEOUT_SECONDS = "chief_of_staff", "orchestration_plan", "OrchestrationRun", 3.0
+PLAN_CREATED_ACTION = "plan_created"  # Doctrine Part 6.1: ONE row per multi-agent plan, written BEFORE its specialists run (the finished run's own row is ``orchestration_plan``, written after)
 KILL_SWITCH_SELF = "cos"  # the Chief of Staff's own kill-switch id (app/agents/registry.py): read together with the plan's agents
 
 
@@ -867,15 +868,16 @@ def _plan_audit_details(plan: dict[str, Any], query: Any, breakdown: dict[str, A
         "cost_by_phase": {name: row.get("cost_usd") for name, row in (breakdown.get("by_phase") or {}).items()},
         "cost_by_model": {name: row.get("cost_usd") for name, row in (breakdown.get("by_model") or {}).items()},
         "unpriced_models": list(breakdown.get("unpriced_models") or []),
+        "plan_created_audit_id": breakdown.get("plan_audit_id"),  # the ``plan_created`` row written before the run (None: not a multi-agent run, or it could not be written)
         "message_chars": len(text), "message_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None,
     }
 
 
-def _write_plan_audit_sync(details: dict[str, Any], run_id: str, now: datetime) -> str:
+def _write_plan_audit_sync(details: dict[str, Any], run_id: str, now: datetime, action: str = PLAN_AUDIT_ACTION) -> str:
     with db.transaction() as conn:
         cur = conn.cursor()
         cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details","timestamp") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb),%s) RETURNING "id"',
-                    (PLAN_AUDIT_ACTOR, PLAN_AUDIT_ACTION, PLAN_AUDIT_TARGET, str(run_id)[:64], db.json_param(details), db.naive_utc(now)))
+                    (PLAN_AUDIT_ACTOR, action, PLAN_AUDIT_TARGET, str(run_id)[:64], db.json_param(details), db.naive_utc(now)))
         return str(db.fetch_all(cur)[0]["id"])
 
 
@@ -888,6 +890,53 @@ async def _record_plan_audit(details: dict[str, Any], run_id: str) -> str | None
     except Exception as exc:  # includes asyncio.TimeoutError. Only the type: a database error can carry anything.
         logger.error("chief_of_staff: the plan audit row could not be written (%s)", type(exc).__name__)
         return None
+
+
+def _plan_created_details(ledger: Any, query: Any, tier: str, query_type: str, agents: list[str], sub_tasks: list[dict[str, Any]], reason: str, estimate: dict[str, Any]) -> dict[str, Any]:
+    """The JSON of the ``plan_created`` row. Pure. Ids, labels, limits and dollars: NEVER a sub-task's description or the question (the question is a length and a short hash only)."""
+    text = query if isinstance(query, str) else ""
+    return {
+        "plan_id": ledger.run_id, "user_tier": tier, "query_type": query_type, "selected_agents": [str(a)[:20] for a in agents][:8], "decomposition_reason": str(reason)[:200],
+        "sub_task_count": len(sub_tasks),
+        "sub_tasks": [{"sub_task_id": t.get("sub_task_id"), "agent": t.get("assigned_agent"), "dependencies": list(t.get("dependencies") or []),
+                       "max_output_tokens": (t.get("constraints") or {}).get("max_output_tokens"), "max_tool_rounds": (t.get("constraints") or {}).get("max_tool_rounds")} for t in sub_tasks],
+        "will_synthesize": tier in SYNTHESIS_TIERS and len(sub_tasks) > 1,
+        "estimate": {key: estimate.get(key) for key in ("total_usd", "specialists_usd", "synthesis_usd", "spent_usd", "projected_run_usd", "tokens_in", "tokens_out", "tokens_total", "skipped")},
+        "estimate_basis": "provisional planning allowances (orchestration_ledger.ESTIMATE_*): an expected cost, not a ceiling or an invoice",
+        "message_chars": len(text), "message_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None,
+    }
+
+
+async def _record_plan_created(details: dict[str, Any], run_id: str) -> str | None:
+    """ONE AdminAuditLog row (action ``plan_created``); its id as text, or None (no database, a timeout, any error). NEVER RAISES, never waits past PLAN_AUDIT_TIMEOUT_SECONDS."""
+    try:
+        if not db.is_configured():
+            return None
+        return await asyncio.wait_for(db.run(_write_plan_audit_sync, details, run_id, datetime.now(timezone.utc), PLAN_CREATED_ACTION), timeout=PLAN_AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes asyncio.TimeoutError. Only the type: a database error can carry anything.
+        logger.error("chief_of_staff: the plan_created audit row could not be written (%s)", type(exc).__name__)
+        return None
+
+
+def _log_plan_created(query: Any, tier: str, query_type: str, agents: list[str], sub_tasks: list[dict[str, Any]], reason: str, notes: list[str]) -> None:
+    """
+    Law 3 and Doctrine 6.1: with cost tracking on (a ledger is bound for this run), price the plan the Chief of Staff is ABOUT to run and write the ``plan_created`` audit row BEFORE the first specialist
+    is called; keep the estimate and the row's id on the run's ledger, so the finished run's cost can be set against what was planned. Best effort, like the run's own audit row: a missing database
+    or a failed write is a note on the plan and a log line, never a stopped run (whether it should stop is an owner decision, SYSTEM_MANUAL 10.5). With cost tracking off, no ledger is bound and this
+    does nothing. NEVER RAISES.
+    """
+    try:
+        ledger = cost_ledger.current_ledger()
+        if ledger is None:
+            return
+        estimate = cost_ledger.estimate_plan_cost(sub_tasks, synthesize=tier in SYNTHESIS_TIERS, spent_usd=ledger.get_total_cost(), tier=tier)
+        ledger.set_plan_estimate(estimate)
+        audit_id = _run_sync(_record_plan_created(_plan_created_details(ledger, query, tier, query_type, agents, sub_tasks, reason, estimate), ledger.run_id))
+        ledger.set_plan_audit_id(audit_id)
+        if audit_id is None:
+            notes.append("Plan audit: the plan_created row could not be written (no database, or the write failed); the run went ahead.")
+    except Exception as exc:
+        logger.error("chief_of_staff: the plan could not be logged before it ran (%s)", type(exc).__name__)
 
 
 def _orchestrate_tracked(query: str, user_tier: str, history: list | None, user_id: str | None, execute: bool) -> dict[str, Any]:
@@ -983,6 +1032,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
         who_would = ", ".join(a.upper() for a in dict.fromkeys(t["assigned_agent"] for t in sub_tasks))
         notes.append(f"Decomposed into {len(sub_tasks)} sub-tasks for {who_would}; plan only: no specialist was run.")
     elif len(sub_tasks) > 1:
+        _log_plan_created(query, tier, found.query_type, agents, sub_tasks, reason, notes)  # Law 3: the plan is priced and audited BEFORE any specialist runs (cost tracking on; else a no-op)
         try:
             parallel, synthesis = _run_sync(_execute_and_synthesize(sub_tasks, tier, query if isinstance(query, str) else "", who, conscious_layer.tone_of(conscious)))
         except Exception as exc:  # the executor does not raise for an agent's failure; this is for a bug in it. Only the type is kept.

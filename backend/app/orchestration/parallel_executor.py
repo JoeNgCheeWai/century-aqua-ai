@@ -50,6 +50,7 @@ import time
 from typing import Any
 
 from app.agents import registry as live_registry
+from app.orchestration import orchestration_ledger
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
 from app.orchestration.shared_context import (
     EXECUTOR, GAPS_KEY, RESERVED_PREFIX, ContextError, SharedContext, epistemic_tags, valid_key,
@@ -307,7 +308,8 @@ async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str,
         if answer is None:
             return _record(task, UNAVAILABLE, wave=wave, started=began, error=f"agent {agent!r} has no answer function")
         try:
-            raw = await asyncio.wait_for(answer(_build_prompt(task, upstream), None, use_rag=True, audit=True, user_id=user_id), timeout=TASK_TIMEOUT_SECONDS)
+            with orchestration_ledger.sub_task_scope(task.get("sub_task_id"), agent):  # the run's cost ledger files this sub-task's model calls under its id (a no-op label with no ledger bound)
+                raw = await asyncio.wait_for(answer(_build_prompt(task, upstream), None, use_rag=True, audit=True, user_id=user_id), timeout=TASK_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             return _record(task, TIMED_OUT, wave=wave, started=began, error=f"no answer within {TASK_TIMEOUT_SECONDS:g} s")
         except Exception as exc:  # the text of the error can carry request data: keep only its type

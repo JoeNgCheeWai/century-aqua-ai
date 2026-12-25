@@ -232,6 +232,7 @@ class PlanRun:
     def __init__(self, agents=None, audit_id="77", audit_error=None):
         self.agents = agents or FakeAgents()
         self.audit = mock.AsyncMock(return_value=audit_id, side_effect=audit_error)
+        self.created = mock.AsyncMock(return_value="55")  # the plan_created writer (before the run): stubbed, so no test ever reaches a database
         self.router = SyncClient("strategic", 120, 5)
         self.split = SyncClient(json.dumps(SPLIT_PLAN), 300, 120)
         self.synth = SyncClient(SYNTHESIS, 900, 300)
@@ -239,7 +240,8 @@ class PlanRun:
     def __call__(self, query=COMPLEX_QUERY, tier="consultation", **kwargs):
         patches = (mock.patch.object(cos, "_client", self.router), mock.patch.object(cos, "_decomposer_client", self.split), mock.patch.object(synth_module, "_client", self.synth),
                    mock.patch.object(pe, "_answer_function", self.agents.answer_for), mock.patch.object(pe, "_killed_agents", self.agents.kill_state),
-                   mock.patch.object(llm_executor, "killed_among", self.agents.killed_among), mock.patch.object(cos, "_record_plan_audit", self.audit))
+                   mock.patch.object(llm_executor, "killed_among", self.agents.killed_among), mock.patch.object(cos, "_record_plan_audit", self.audit),
+                   mock.patch.object(cos, "_record_plan_created", self.created))
         for patch in patches:
             patch.start()
         try:
@@ -466,7 +468,7 @@ class CosLoopOnTests(CosLoopCase):
 
     def test_only_the_read_only_report_tool_is_offered_never_the_budget_or_switch_tools(self):
         answer, client, _ = self.ask()
-        self.assertEqual(self.tool_names(client), [cos_cost_tools.REPORT_TOOL])
+        self.assertEqual(self.tool_names(client), [cos_cost_tools.REPORT_TOOL, *cos_cost_tools.PLANNING_TOOL_NAMES])  # the report, then the two read-only planning tools (Law 3 wiring)
         for write_tool in (cos_cost_tools.BUDGET_TOOL, cos_cost_tools.DISABLE_TOOL):
             self.assertNotIn(write_tool, self.tool_names(client))
         self.assertIn("COST REPORT TOOL", llm_cache.text_of(client.calls[0]["system"]))
@@ -474,7 +476,7 @@ class CosLoopOnTests(CosLoopCase):
 
     def test_the_internal_tier_keeps_its_own_tools_beside_the_report_tool(self):
         _, client, _ = self.ask(tier="internal")
-        self.assertEqual(self.tool_names(client), ["query_internal_rag", cos_cost_tools.REPORT_TOOL])
+        self.assertEqual(self.tool_names(client), ["query_internal_rag", cos_cost_tools.REPORT_TOOL, *cos_cost_tools.PLANNING_TOOL_NAMES])
 
     def test_the_model_calling_the_report_gets_the_report_and_then_answers(self):
         replies = [tool_reply((cos_cost_tools.REPORT_TOOL, {})), reply("Within budget. Confidence: 70%.\n\nRecommendation for human review: none.")]
