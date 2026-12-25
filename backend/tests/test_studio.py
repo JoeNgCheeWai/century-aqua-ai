@@ -595,6 +595,32 @@ class ApprovalModelTests(ApiCase):
         self.assertEqual((await self.generate(session=self.released_session())).status_code, 202)
         await self.settle()
 
+    async def test_a_subscribers_delivered_boardroom_report_is_accepted_as_well_as_an_approved_internal_one(self):
+        # since the boardroom's 1.22 fix a consultation report ends as "delivered" (the COO gate passed, no CEO step); an internal one ends as "approved" (the CEO released it). Both are released.
+        for status in ("delivered", "approved"):
+            report_id = (await self.generate(session=self.released_session(status=status))).json()["report_id"]
+            await self.settle()
+            self.assertEqual((await self.status(report_id)).json()["status"], "completed", status)
+        self.assertEqual(studio_api.RELEASED_STATUSES, ("approved", "delivered"))
+
+    async def test_a_delivered_status_with_no_report_text_is_still_refused(self):
+        for final in (None, "", "   \n"):
+            response = await self.generate(session=self.released_session(status="delivered", final=final))
+            self.assertEqual(response.status_code, 409, repr(final))
+        self.assertEqual((self.model.calls, registry.reports, self.audits), ([], {}, []))
+
+    async def test_a_draft_a_pending_a_failed_or_an_unknown_status_is_never_read_even_with_a_draft_present(self):
+        for status in ("pending_approval", "failed", "running", "queued", "Delivered", "released", ""):
+            response = await self.generate(session=self.released_session(status=status, final=None, draft=SOURCE))
+            self.assertEqual(response.status_code, 409, status)
+        # and a status that is not released stays refused even if a final report somehow exists on it
+        self.assertEqual((await self.generate(session=self.released_session(status="pending_approval", final=SOURCE, draft=SOURCE))).status_code, 409)
+        self.assertEqual((self.model.calls, registry.reports, self.audits), ([], {}, []))
+
+    async def test_a_delivered_session_of_another_user_is_still_a_404(self):
+        self.assertEqual((await self.generate(session=self.released_session(user="someone-else", status="delivered"))).status_code, 404)
+        self.assertEqual(self.model.calls, [])
+
     async def test_the_report_is_written_from_the_released_report_and_not_from_the_question_alone(self):
         await self.generate()
         await self.settle()

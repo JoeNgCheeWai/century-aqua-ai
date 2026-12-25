@@ -349,9 +349,10 @@ its own: they do not depend on `ENABLE_ORCHESTRATION_COST_TRACKING`.
 **Graceful degradation (Law 4).** A chapter whose call fails, is cut off, comes back empty or is over budget is a labelled placeholder and the report still delivers. A skipped asset is dropped and listed. If one file format
 fails the other is still delivered. Only a report with NO written chapter, or neither file, is a failure.
 
-**The approval model, and a decision for the owner.** The studio adds NO approval step: no staff gate, no CEO gate. The user is their own CEO. But it reads ONLY a boardroom report the boardroom has already released
-(`status approved`, `final_report`), never a draft, because reading a draft would route around the boardroom's own gate. Track 1 still holds EVERY boardroom report for the CEO's approval, commercial users included, so
-until the owner decides to change that boardroom rule the studio is only as available as released reports are. This was left as it is on purpose: changing it is a Track 1 change.
+**The approval model.** The studio adds NO approval step: no staff gate, no CEO gate. The user is their own CEO. It reads ONLY a boardroom report the boardroom has already released, never a draft, because reading a draft
+would route around the boardroom's own gate. "Released" means a boardroom job in status `delivered` (a subscriber's report: the COO gate passed, no CEO step, since the boardroom's 1.22 fix, section 5.8) or `approved` (an internal
+report the CEO released). `api/studio.py::RELEASED_STATUSES` holds those two as plain strings, not as `boardroom.DELIVERED`, so this branch works whichever of the two branches merges first. **Merge order matters for what
+works:** without the 1.22 boardroom fix no job is ever `delivered`, so a subscriber's report is not usable here until that fix is merged.
 
 **What it does NOT do, and what is open** (backlog B-094 and B-093):
 

@@ -12,8 +12,9 @@ WHO MAY CALL. Gated by INTERNAL_STUDIO_KEY (the platform's own server holds it; 
 A report is readable and downloadable only by the user it was made for (X-User-Id), else 404. Off by default: with ENABLE_DEEPAQUA_STUDIO off every route answers 503 and nothing runs.
 
 THE APPROVAL MODEL (the founder's directive). The studio adds NO approval step: no staff gate, no CEO gate. The user is their own CEO and judges the report. Two honest consequences, stated here so no one
-is surprised: (1) the studio reads ONLY a boardroom report that the boardroom's own process has already released (status approved). It does not read a draft, because that would route around the boardroom's
-gate; whether commercial boardroom reports should still wait for staff is a decision for the owner, and is not changed here. (2) Nothing checks the chapters' facts: the prompts forbid invented figures and the
+is surprised: (1) the studio reads ONLY a boardroom report that the boardroom's own process has already released: status "delivered" (a subscriber's, once the COO gate passed) or "approved" (an internal
+report, once the CEO released it). It does not read a draft, because that would route around the boardroom's gate. A boardroom WITHOUT the 1.22 fix never produces "delivered", so there only an approved report
+can be used. (2) Nothing checks the chapters' facts: the prompts forbid invented figures and the
 report carries an AI-generated notice, but a person has not reviewed it.
 
 COST (Law 3). Before anything runs the report is ESTIMATED (app/studio/cost.py) and refused with 402 when the estimate is over STUDIO_MAX_COST (default $5.00); the run then stops writing chapters when the
@@ -39,6 +40,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 ALLOWED_TIERS = ("consultation", "internal")
+RELEASED_STATUSES = ("approved", "delivered")  # the boardroom job states in which final_report exists: "delivered" (a subscriber's report, once the COO gate passed) and "approved" (an internal report, once the CEO released it). Plain strings on purpose: boardroom.DELIVERED belongs to the Track 1 fix, which may merge after this
 MAX_ACTIVE_REPORTS = 2  # queued + running at once: each is up to ~15 model calls
 MAX_QUERY_CHARS = 4000
 SESSION_ID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -67,7 +69,7 @@ def boardroom_report_for(session_id: str, user_id: str) -> str:
     job = boardroom.boardroom_jobs.get(session_id)
     if job is None or job.user_id != user_id:
         raise HTTPException(status_code=404, detail="No such boardroom session for this user.")
-    if job.status != boardroom.APPROVED or not (job.final_report or "").strip():
+    if job.status not in RELEASED_STATUSES or not (job.final_report or "").strip():
         raise HTTPException(status_code=409, detail=f"The boardroom session is {job.status}; a report can be built only from a session whose report has been released.")
     return job.final_report
 
