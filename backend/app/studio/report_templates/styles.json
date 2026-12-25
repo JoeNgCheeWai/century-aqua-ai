@@ -1,0 +1,30 @@
+{
+  "brand": {
+    "name": "Century Aqua AI",
+    "product": "DeepAqua Studio",
+    "tagline": "Aquaculture intelligence, reviewed by you",
+    "navy": "0B3C5D",
+    "teal": "1B7F8C",
+    "gold": "D9A94E",
+    "slate": "7C8C9C",
+    "light": "F1F6FA"
+  },
+  "fonts": {
+    "docx_body": "Calibri",
+    "docx_heading": "Calibri",
+    "pdf_family": "DejaVuSans"
+  },
+  "sizes": {
+    "body_pt": 10.5,
+    "h1_pt": 20,
+    "h2_pt": 14,
+    "h3_pt": 11.5,
+    "cover_title_pt": 28,
+    "cover_subtitle_pt": 14
+  },
+  "page": {
+    "size": "A4",
+    "margin_cm": 2.3
+  },
+  "footer": "Century Aqua AI \u00b7 DeepAqua Studio \u00b7 AI-generated report. Check every decision against your own data and advisers."
+}

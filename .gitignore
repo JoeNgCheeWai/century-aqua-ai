@@ -33,3 +33,7 @@ backend/var/
 # TEMPORARY: the git workflow for approved hotfixes is a later step. The README alone is tracked.
 backend/emergency_fixes/*
 !backend/emergency_fixes/README.md
+
+# DeepAqua Studio: generated reports (runtime output; never committed)
+backend/app/studio/reports/
+backend/reports/

@@ -142,6 +142,16 @@ services:
         value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
       - key: BOARDROOM_MAX_COST
         value: "5.00"  # dollars one session may be estimated to cost (an estimate from provisional allowances, not an invoice)
+      # DEEPAQUA STUDIO (Track 2A, SYSTEM_MANUAL 5.7): the multi-pass report generator (outline, a model call per chapter, charts and tables, a Word and a PDF file). OFF: with the switch off every studio route
+      # answers 503. It needs INTERNAL_STUDIO_KEY too. Turn it on in STAGING first and build ONE report against a real model before production: nothing here has run on a real model.
+      - key: ENABLE_DEEPAQUA_STUDIO
+        value: "false"
+      - key: STUDIO_MAX_COST
+        value: "5.00"  # dollars one report may be ESTIMATED to cost before it is refused with 402, and the ceiling the run itself stops writing chapters at
+      - key: STUDIO_DEFAULT_REPORT_TYPE
+        value: "strategic_brief"  # investment | feasibility | market_analysis | strategic_brief
+      - key: INTERNAL_STUDIO_KEY
+        sync: false          # secret; required to use DeepAqua Studio (X-Internal-Studio-Key). Without it every studio route answers 503 (64-char hex, different from the other keys)
       - key: ENABLE_QWEN_ROUTING
         value: "false"
       - key: ENABLE_CLAUDE_ROUTING
@@ -296,6 +306,16 @@ services:
         value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
       - key: BOARDROOM_MAX_COST
         value: "5.00"  # dollars one session may be estimated to cost (an estimate from provisional allowances, not an invoice)
+      # DEEPAQUA STUDIO (Track 2A, SYSTEM_MANUAL 5.7): the multi-pass report generator (outline, a model call per chapter, charts and tables, a Word and a PDF file). OFF: with the switch off every studio route
+      # answers 503. It needs INTERNAL_STUDIO_KEY too. Turn it on in STAGING first and build ONE report against a real model before production: nothing here has run on a real model.
+      - key: ENABLE_DEEPAQUA_STUDIO
+        value: "false"
+      - key: STUDIO_MAX_COST
+        value: "5.00"  # dollars one report may be ESTIMATED to cost before it is refused with 402, and the ceiling the run itself stops writing chapters at
+      - key: STUDIO_DEFAULT_REPORT_TYPE
+        value: "strategic_brief"  # investment | feasibility | market_analysis | strategic_brief
+      - key: INTERNAL_STUDIO_KEY
+        sync: false          # secret; required to use DeepAqua Studio (X-Internal-Studio-Key). Without it every studio route answers 503 (64-char hex, different from the other keys)
       - key: ENABLE_QWEN_ROUTING
         value: "false"
       - key: ENABLE_CLAUDE_ROUTING

@@ -67,6 +67,9 @@ CEO_KEY_HEADER = "X-Internal-CEO-Key"
 # The founder console (GET /api/agents/status, /api/system/pulse, /api/audit/recent): its own READ-ONLY key. It opens nothing else, and no other key opens those three.
 FOUNDER_KEY_ENV = "INTERNAL_FOUNDER_KEY"
 FOUNDER_KEY_HEADER = "X-Internal-Founder-Key"
+# DeepAqua Studio (POST /api/studio/generate-report, GET /api/studio/reports/...): its own key, for the platform's own server, which makes the tier and user claims (as for the boardroom). It opens nothing else.
+STUDIO_KEY_ENV = "INTERNAL_STUDIO_KEY"
+STUDIO_KEY_HEADER = "X-Internal-Studio-Key"
 _ACTOR = re.compile(r"^[A-Za-z0-9_.:@+\-]{1,100}$")
 
 
@@ -150,6 +153,11 @@ def require_dr_aqua_key(provided: str | None) -> None:
 def require_boardroom_key(provided: str | None) -> None:
     """The Boardroom endpoints' gate: INTERNAL_BOARDROOM_KEY in X-Internal-Boardroom-Key. Fails closed (503) if unset, 401 if missing or wrong."""
     require_internal_key(provided, BOARDROOM_KEY_ENV, BOARDROOM_KEY_HEADER)
+
+
+def require_studio_key(provided: str | None) -> None:
+    """DeepAqua Studio's gate: INTERNAL_STUDIO_KEY in X-Internal-Studio-Key. Fails closed (503) if unset, 401 if missing or wrong."""
+    require_internal_key(provided, STUDIO_KEY_ENV, STUDIO_KEY_HEADER)
 
 
 def require_ceo_key(provided: str | None) -> None:
