@@ -189,7 +189,7 @@ class StartTests(BoardroomBase):
 
 class TierAndKeyTests(BoardroomBase):
     async def test_every_tier_but_consultation_is_403_and_nothing_is_queued_or_run(self):
-        for tier in ("free", "pro", "enterprise", "internal", "admin", "Free", "unknown", "consultation-plus", "ceo"):
+        for tier in ("free", "pro", "enterprise", "admin", "Free", "unknown", "consultation-plus", "ceo"):  # "internal" is accepted since 1.22: tests/test_boardroom_approval.py
             response = await self.start(tier=tier)
             self.assertEqual(response.status_code, 403, tier)
             self.assertNotIn("job_id", response.json())
@@ -246,14 +246,14 @@ class CompletionTests(BoardroomBase):
         job = boardroom.boardroom_jobs[job_id]
         self.assertEqual(self.orchestrate_calls, [(QUESTION, "user-1")])
         self.assertEqual(job.draft_report, REPORT)  # the synthesized output is stored...
-        self.assertEqual(job.status, "pending_approval")  # ...and held for the CEO
-        self.assertIsNone(job.final_report)  # nothing is final until the CEO approves
+        self.assertEqual(job.status, "delivered")  # ...and a consultation caller is their own CEO: the COO gate passed, so it is theirs
+        self.assertEqual(job.final_report, REPORT)
         self.assertEqual(job.gate["status"], "passed")
         self.assertIsNotNone(job.started_at)
         self.assertIsNotNone(job.finished_at)
 
-    async def test_a_passed_gate_leaves_the_job_pending_approval_with_the_note_and_no_report_for_the_user(self):
-        job_id = await self.run_session()
+    async def test_a_passed_gate_leaves_an_internal_job_pending_approval_with_the_note_and_no_report_for_the_caller(self):
+        job_id = await self.run_session(tier="internal")
         body = (await self.status(job_id)).json()
         self.assertEqual(body["status"], "pending_approval")
         self.assertEqual(body["note"], "Report is awaiting CEO review.")
@@ -266,7 +266,7 @@ class CompletionTests(BoardroomBase):
         job_id = await self.run_session()
         body = (await self.status(job_id)).json()
         self.assertEqual(body["audit_id"], 101)
-        self.assertEqual(self.audits[0][0], "boardroom_session")
+        self.assertEqual(self.audits[0][0], "boardroom_session")  # then the decision row (boardroom_delivered)
 
     async def test_the_gate_is_given_the_query_the_executives_answers_and_the_report(self):
         await self.run_session()
@@ -282,6 +282,11 @@ class CompletionTests(BoardroomBase):
 
 
 class ApprovalTests(BoardroomBase):
+    """The CEO's approval is the INTERNAL flow (since 1.22 a consultation caller is delivered at once): these sessions are internal ones unless a test says otherwise."""
+
+    async def run_session(self, **kwargs) -> str:
+        return await super().run_session(**{"tier": "internal", **kwargs})
+
     async def test_the_ceo_approval_releases_the_report_and_the_user_then_sees_it(self):
         job_id = await self.run_session()
         self.assertIsNone((await self.status(job_id)).json()["final_report"])  # before: no report
@@ -479,7 +484,7 @@ class GateCodeCheckTests(BoardroomBase):
     async def test_a_failed_executive_that_the_report_names_goes_on_to_the_coo_model(self):
         self.plan = make_plan(results=[result("cao"), result("cmo"), result("coo", "failed")])  # REPORT names the COO in its Confidence section
         job_id = await self.run_session()
-        self.assertEqual(boardroom.boardroom_jobs[job_id].status, "pending_approval")
+        self.assertEqual(boardroom.boardroom_jobs[job_id].status, "delivered")
         self.assertEqual(self.call_model.await_count, 1)
         self.assertIn("- COO: failed", self.gate_prompt_seen)
 
@@ -515,10 +520,10 @@ class GateCodeCheckTests(BoardroomBase):
 class AuditTests(BoardroomBase):
     async def test_every_session_writes_a_boardroom_session_row_with_the_query_the_job_id_and_the_final_token_count(self):
         job_id = await self.run_session()
-        self.assertEqual(len(self.audits), 1)
+        self.assertEqual([a[0] for a in self.audits], ["boardroom_session", "boardroom_delivered"])  # the session row, then the delivery decision
         action, actor, target, details = self.audits[0]
         self.assertEqual((action, actor, target), ("boardroom_session", "ai_boardroom", job_id))
-        self.assertEqual((details["job_id"], details["query"], details["user_id"], details["tier"], details["status"]), (job_id, QUESTION, "user-1", "consultation", "pending_approval"))
+        self.assertEqual((details["job_id"], details["query"], details["user_id"], details["tier"], details["status"]), (job_id, QUESTION, "user-1", "consultation", "delivered"))
         self.assertIsInstance(details["final_token_count"], int)
         self.assertGreater(details["final_token_count"], 0)
         self.assertEqual(details["final_token_count"], details["token_count"]["total"])
@@ -554,7 +559,7 @@ class AuditTests(BoardroomBase):
 
         with mock.patch.object(boardroom, "_audit", none_audit):
             job_id = await self.run_session()
-        self.assertEqual(boardroom.boardroom_jobs[job_id].status, "pending_approval")
+        self.assertEqual(boardroom.boardroom_jobs[job_id].status, "delivered")
         self.assertIsNone((await self.status(job_id)).json()["audit_id"])
 
 

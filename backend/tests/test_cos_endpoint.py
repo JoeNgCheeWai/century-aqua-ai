@@ -482,11 +482,11 @@ class EscalationTests(OrchestrationCase):
         self.assertEqual(executes(out), [False])  # the plan-only call only: NO full run was made inline
         self.assertEqual((out.agents.calls, out.synth.calls, self.solo.await_count, self.recorded.await_count), ([], [], 0, 0))  # no specialist, no synthesis, no solo answer, no audit row of this endpoint
         for key in ("response", "reply", "final_report", "draft_report"):
-            self.assertNotIn(key, body)  # the response carries NO report: it exists only after the COO gate and the CEO's approval
+            self.assertNotIn(key, body)  # the response carries NO report: it exists only once the COO gate has passed (status delivered)
         self.assertEqual(launched.await_count, 1)
         self.assertTrue(launched.await_args.args[0].startswith(COMPLEX_QUERY))
 
-    def test_the_hand_off_makes_a_real_boardroom_job_owned_by_the_caller_that_holds_no_report(self):
+    def test_the_hand_off_makes_a_real_boardroom_job_owned_by_the_caller_that_holds_no_report_yet(self):
         # The REAL launch_session, enqueue_session and Job: only the background session body (the models) is replaced, so nothing runs and nothing is spent.
         from app.api import boardroom as boardroom_api
 
@@ -504,7 +504,7 @@ class EscalationTests(OrchestrationCase):
         (job,) = [boardroom_api.boardroom_jobs[j] for j in set(boardroom_api.boardroom_jobs) - before]
         self.assertEqual((job.job_id, job.user_id, job.status, job.final_report, job.draft_report), (job_id, "user_founder", boardroom_api.QUEUED, None, None))
         self.assertTrue(job.query.startswith(COMPLEX_QUERY))
-        view = boardroom_api._view(job, ceo=False)  # what the owner can read: no report until the CEO approves
+        view = boardroom_api._view(job, ceo=False)  # what the owner can read: no report until the session has run and the COO gate has passed
         self.assertIsNone(view["final_report"])
 
     def test_enterprise_is_still_answered_inline_and_never_handed_to_the_boardroom(self):
