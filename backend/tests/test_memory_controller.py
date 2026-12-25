@@ -1054,6 +1054,35 @@ class PredictionTests(unittest.TestCase):
             with self.assertRaises(mc.MemoryControlError, msg=str(over)):
                 self.record(**over)
 
+    def test_the_horizon_is_730_days_for_every_tier_but_3650_for_consultation_and_internal(self):  # Tier 4: 5 to 10 year forecasting (Doctrine 11.2)
+        self.assertEqual((mc.MAX_RESOLUTION_DAYS, mc.MAX_RESOLUTION_DAYS_LONG), (730, 3650))
+        for tier in ("consultation", "internal", " Consultation "):
+            self.assertEqual(mc.max_resolution_days(tier), 3650, tier)
+        for tier in ("enterprise", "pro", "free", "platinum", "", None, 5):
+            self.assertEqual(mc.max_resolution_days(tier), 730, repr(tier))  # an unknown tier or none is the short horizon: it fails closed
+
+    def test_a_consultation_prediction_can_be_recorded_with_a_3650_day_resolution_date(self):
+        due = T0 + timedelta(days=3650)
+        pid = self.record(tier="consultation", resolution_date=due)
+        saved = self.h.predictions.rows[pid].context
+        self.assertEqual((saved["status"], saved["tier"], saved["resolution_date"][:10]), ("open", "consultation", due.date().isoformat()))
+        self.record(tier="consultation", resolution_date=T0 + timedelta(days=5 * 365))  # the five-year case the example query asks for
+
+    def test_a_consultation_prediction_beyond_ten_years_is_refused(self):
+        with self.assertRaises(mc.MemoryControlError) as caught:
+            self.record(tier="consultation", resolution_date=T0 + timedelta(days=3651))
+        self.assertIn("3650 days", str(caught.exception))
+
+    def test_enterprise_keeps_the_730_day_limit_and_is_refused_a_five_year_date(self):
+        self.record(tier="enterprise", resolution_date=T0 + timedelta(days=730))
+        for days in (731, 5 * 365, 3650):
+            with self.assertRaises(mc.MemoryControlError, msg=str(days)) as caught:
+                self.record(tier="enterprise", resolution_date=T0 + timedelta(days=days))
+            self.assertIn("730 days", str(caught.exception))
+
+    def test_the_internal_console_may_forecast_as_far_as_consultation(self):
+        self.record(tier="internal", resolution_date=T0 + timedelta(days=3650))
+
     def test_only_enterprise_consultation_and_the_internal_console_may_store_predictions(self):
         for tier in ("free", "pro", "platinum", None):
             with self.assertRaises(mc.MemoryControlError, msg=str(tier)):

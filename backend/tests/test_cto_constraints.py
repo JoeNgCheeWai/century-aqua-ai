@@ -212,7 +212,7 @@ class TheCtosCapabilitiesAndRegistryAreUnchangedTests(unittest.TestCase):
     def test_the_registry_entry_is_exactly_what_it_was(self):
         spec = registry.spec("cto")
         self.assertEqual((spec.agent_id, spec.title, spec.key_env, spec.answer_path), ("cto", "Chief Technology Officer", "INTERNAL_CTO_KEY", "app.agents.cto_agent:get_cto_answer"))
-        self.assertEqual((spec.min_tier, spec.cost_per_query_usd, spec.max_output_tokens, spec.model_tier), ("internal", 0.01, 800, "sonnet"))
+        self.assertEqual((spec.min_tier, spec.cost_per_query_usd, spec.max_output_tokens, spec.model_tier), ("consultation", 0.01, 800, "sonnet"))  # min_tier was "internal"; consultation since the Tier 4 wiring. Nothing else about the entry changed
         self.assertEqual(spec.capabilities, ())
 
     def test_the_tools_and_the_loop_limits_are_what_they_were(self):

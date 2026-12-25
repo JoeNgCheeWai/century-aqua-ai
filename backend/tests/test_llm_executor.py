@@ -226,7 +226,7 @@ class PartialFailureTests(ExecutorTestCase):
     def test_a_failed_agent_is_still_in_the_labelled_response(self):
         fake = FakeAnthropic({"coo": [reply("x", stop="max_tokens")] * 3})
         result, _, _ = execute(STRATEGIC, "consultation", fake)
-        self.assertEqual(result["response"], "## CAO Analysis\nok\n\n## CMO Analysis\nok\n\n## COO Analysis\nAgent failed after retries")
+        self.assertEqual(result["response"], "## CAO Analysis\nok\n\n## CMO Analysis\nok\n\n## COO Analysis\nAgent failed after retries\n\n## CTO Analysis\nok")
 
     def test_an_api_error_fails_only_that_agent_and_is_not_retried(self):
         fake = FakeAnthropic({"cao": [RuntimeError("boom: sk-secret-123")]})
@@ -238,7 +238,7 @@ class PartialFailureTests(ExecutorTestCase):
         self.assertNotIn("sk-secret-123", json.dumps(result))  # the error text (it can hold a key) is never returned
 
     def test_every_agent_failing_is_status_failed_and_still_returns_a_result(self):
-        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo")})
+        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo", "cto")})
         result, _, _ = execute(STRATEGIC, "consultation", fake)
         self.assertEqual(result["status"], "failed")
         self.assertEqual({a["status"] for a in result["agents"]}, {"failed"})
@@ -255,7 +255,7 @@ class PartialFailureTests(ExecutorTestCase):
         execute(STRATEGIC, "consultation", fake)
         for call in fake.calls:
             self.assertEqual(call["messages"], [{"role": "user", "content": STRATEGIC}])
-        self.assertEqual(len(fake.calls), 3)  # one call each, and no synthesis call
+        self.assertEqual(len(fake.calls), 4)  # one call each (cao, cmo, coo, cto), and no synthesis call
 
     def test_agents_run_concurrently(self):
         async def go():
@@ -355,7 +355,7 @@ class SystemPromptTests(ExecutorTestCase):
         execute(STRATEGIC, "consultation", fake)
         for call in fake.calls:
             self.assertEqual(system_text(call["system"]), BASE_PROMPTS[call["agent"]])  # no JSON note: enforce_json_schema is False here
-        self.assertEqual({c["agent"] for c in fake.calls}, {"cao", "cmo", "coo"})
+        self.assertEqual({c["agent"] for c in fake.calls}, {"cao", "cmo", "coo", "cto"})
 
     def test_an_agent_without_a_prompt_module_fails_alone_with_no_api_call(self):
         with mock.patch.object(lx, "system_prompt_for", side_effect=lambda a, j=False: (_ for _ in ()).throw(ModuleNotFoundError("x"))
@@ -443,7 +443,7 @@ class ActualCostTrackingTests(ExecutorTestCase):
         result, _, _ = execute(STRATEGIC, "consultation", fake)
         by_name = {a["name"]: a for a in result["agents"]}
         self.assertEqual((by_name["cao"]["input_tokens"], by_name["cao"]["output_tokens"]), (1000, 700))
-        self.assertEqual((result["total_input_tokens"], result["total_output_tokens"]), (2700, 1500))
+        self.assertEqual((result["total_input_tokens"], result["total_output_tokens"]), (2800, 1550))  # the three scripted replies plus the CTO's default reply (100 in, 50 out)
 
     def test_the_cost_tracker_is_updated_with_the_actuals_and_keeps_the_estimate(self):
         fake = FakeAnthropic({"cao": [reply(tokens_in=1000, tokens_out=700)], "cmo": [reply(tokens_in=900, tokens_out=500)],
@@ -452,21 +452,21 @@ class ActualCostTrackingTests(ExecutorTestCase):
         (record,) = orch.cost_tracker.orchestrations
         self.assertTrue(result["cost_tracked"])
         self.assertEqual(record.orchestration_id, plan["orchestration_id"])
-        self.assertEqual((record.actual_input_tokens, record.actual_output_tokens), (2700, 1500))
+        self.assertEqual((record.actual_input_tokens, record.actual_output_tokens), (2800, 1550))  # the three scripted replies plus the CTO's default reply (100 in, 50 out)
         self.assertEqual(record.actual_cost_usd, result["total_cost_usd"])
         self.assertEqual(record.status, "completed")
-        self.assertEqual(record.estimated_tokens, 10000)  # the estimate is still there to compare against
-        self.assertEqual(record.estimated_cost_usd, 0.025)
+        self.assertEqual(record.estimated_tokens, 10800)  # 4000 + 4000 + 2000 + the CTO's 800  # the estimate is still there to compare against
+        self.assertEqual(record.estimated_cost_usd, 0.035)  # cao 0.01 + cmo 0.01 + coo 0.005 + cto 0.01
 
     def test_actual_spend_replaces_the_estimate_in_get_total_spend(self):
         orch = oa.OrchestratorV1()
         plan = orch.plan_orchestration(STRATEGIC, "consultation")
-        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.025)  # not run yet: the estimate
+        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.035)  # not run yet: the estimate
         # cmo needs two calls (one truncation), so the actual cost is above the estimate
         fake = FakeAnthropic({"cmo": [reply("x", stop="max_tokens"), reply()]})
         result = run(lx.execute_plan(plan, STRATEGIC, client=fake, cost_tracker=orch.cost_tracker))
-        self.assertEqual(result["total_cost_usd"], 0.035)  # cao 0.01 + cmo 2 x 0.01 + coo 0.005
-        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.035)  # replaced, not added to the 0.025
+        self.assertEqual(result["total_cost_usd"], 0.045)  # cao 0.01 + cmo 2 x 0.01 + coo 0.005 + cto 0.01
+        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.045)  # replaced, not added to the 0.035
 
     def test_each_agents_actuals_are_stored_per_agent(self):
         fake = FakeAnthropic({"cao": [reply(tokens_in=11, tokens_out=22)], "cmo": [reply(tokens_in=33, tokens_out=44)]})
@@ -493,7 +493,7 @@ class ActualCostTrackingTests(ExecutorTestCase):
         fake = FakeAnthropic({"cmo": [reply("x", stop="max_tokens")] * 3})
         _, _, orch = execute(STRATEGIC, "consultation", fake)
         self.assertEqual(orch.cost_tracker.orchestrations[0].status, "partial")
-        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo")})
+        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo", "cto")})
         _, _, orch = execute(STRATEGIC, "consultation", fake)
         self.assertEqual(orch.cost_tracker.orchestrations[0].status, "failed")
 

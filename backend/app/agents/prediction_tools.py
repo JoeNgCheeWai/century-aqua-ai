@@ -176,10 +176,10 @@ def check_metric_kind(role: str, metric_kind: Any) -> str | None:
     return metric_kind.strip().lower()
 
 
-def parse_date(resolution_date: Any, now: datetime | None = None) -> datetime:
+def parse_date(resolution_date: Any, now: datetime | None = None, tier: Any = None) -> datetime:
     """
     The resolution moment as a naive UTC datetime, or PredictionRejected. YYYY-MM-DD means the END of that day (23:59:59 UTC), so the day's data can arrive before it is checked.
-    Refused: not a real calendar date (2026-02-30), not a date at all, less than MIN_LEAD from now, or beyond the controller's horizon (MAX_RESOLUTION_DAYS).
+    Refused: not a real calendar date (2026-02-30), not a date at all, less than MIN_LEAD from now, or beyond the controller's horizon for the caller's tier (memory_controller.max_resolution_days: 730 days, 3650 for consultation and internal; with no tier, 730).
     """
     moment = now if now is not None else datetime.now(timezone.utc).replace(tzinfo=None)
     if not isinstance(resolution_date, str) or not resolution_date.strip():
@@ -196,7 +196,7 @@ def parse_date(resolution_date: Any, now: datetime | None = None) -> datetime:
         raise PredictionRejected("resolution_date is not a real date. Use YYYY-MM-DD, for example 2027-01-15.") from None
     if due < moment + MIN_LEAD:
         raise PredictionRejected("resolution_date must be in the future (at least an hour from now), or the forecast could never be checked in time.")
-    horizon = _mc().MAX_RESOLUTION_DAYS
+    horizon = _mc().max_resolution_days(tier)
     if due > moment + timedelta(days=horizon):
         raise PredictionRejected(f"resolution_date is too far away: forecasts are checked within {horizon} days.")
     return due
@@ -242,7 +242,7 @@ async def record_prediction(query_id: Any, prediction_text: Any, resolution_date
         raise PredictionNotAvailable(UNAVAILABLE_TEXT)
     claim = check_claim(prediction_text)
     parsed = parse_outcome(measurable_outcome, tolerance)
-    due = parse_date(resolution_date, now)
+    due = parse_date(resolution_date, now, tier)
     kind = check_metric_kind(role, metric_kind)
     place = " ".join(str(site).split())[:80] if isinstance(site, str) and site.strip() else None
     metric = {"kind": kind, "parameter": parsed["parameter"], **({"site": place} if place else {})} if kind else None

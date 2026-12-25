@@ -3,7 +3,7 @@ Integration tests for Tier 4 routing: the complexity classifier wired into the c
 
     cd backend; python -m unittest tests.test_tier4_integration
 
-The REAL pipeline runs (plan given, decompose, gate, four domain sub-tasks, synthesis, COO quality gate) against two scripted fakes: the Anthropic client (council._client, which records the model and the thinking
+The REAL pipeline runs (plan given, decompose, gate, five domain sub-tasks, synthesis, COO quality gate) against two scripted fakes: the Anthropic client (council._client, which records the model and the thinking
 setting of every request) and the OpenAI-style qwen4-max client (qwen_client._client, which answers each stage by its system prompt). No network, no real model, no database: the audit write is an in-memory recorder.
 What is proven:
   * ENABLE_TIER4_ROUTING OFF (the default, and any value but on/true/1/yes): the classifier is NEVER called, every call goes to council.COUNCIL_MODEL with the same thinking setting as before, qwen4-max is never
@@ -49,12 +49,12 @@ KEY_ENV = {"QWEN_API_KEY": "test-key", "QWEN_BASE_URL": "https://example.invalid
 CLEAN_ENV = {name: "" for name in ("ENABLE_TIER4_ROUTING", "ENABLE_TIER4_MODEL_CLASSIFIER", "TIER4_COMPLEXITY_THRESHOLD", "QWEN4_MAX_MODEL", "QWEN4_MAX_SPEND_CAP_USD", "ANTHROPIC_API_KEY",
                                 "QWEN_API_KEY", "DASHSCOPE_API_KEY", "QWEN_BASE_URL", "OPUS_MODEL", "HAIKU_MODEL")}
 PLAN = {"status": "planned", "refused": False, "required_approver": "coo", "classification": {"query_type": "strategic", "risk_level": "medium"},
-        "execution_plan": {"agents_in_order": ["cao", "cmo", "coo", "cto"]}}  # the planner's own four: the consultation adds the CSO, and the CTO is a tier gap
-CALLS = 4 + 1 + 1  # four domain sub-tasks (CAO, CMO, COO, CSO), one synthesis, one COO quality gate
+        "execution_plan": {"agents_in_order": ["cao", "cmo", "coo", "cto"]}}  # the planner's own four: the consultation adds the CSO; the CTO is reachable at consultation (the full executive team)
+CALLS = 5 + 1 + 1  # five domain sub-tasks (CAO, CMO, COO, CTO, CSO), one synthesis, one COO quality gate
 QWEN_TOKENS = (1000, 500)
 QWEN_COST_PER_CALL = (1000 * 1.50 + 500 * 4.50) / 1_000_000
 # SynthAwareModel's default tokens: 4 sub-tasks of (100 in, 40 out) is NOT its default here: FakeModel's usage is (50, 50), the synthesis is (400, 150) and the gate (300, 60).
-OPUS_INPUT, OPUS_OUTPUT = 4 * 50 + 400 + 300, 4 * 50 + 150 + 60
+OPUS_INPUT, OPUS_OUTPUT = 5 * 50 + 400 + 300, 5 * 50 + 150 + 60
 OPUS_COST = (OPUS_INPUT * 4.0 + OPUS_OUTPUT * 20.0) / 1_000_000  # Claude Opus at $4 / $20 per million input / output tokens (tier4_classifier.OPUS_USD_PER_MILLION)
 
 
@@ -133,7 +133,7 @@ class RoutingOffTests(Tier4IntegrationCase):
             for flag in ("", "false"):  # unset, and explicitly off
                 with self.subTest(flag=flag):
                     report = await self.consult(COMPLEX_QUERY, flag=flag)  # even a query the classifier would send to Opus
-                    self.assertEqual((report["status"], report["delivery"]), (consultation.PARTIAL, consultation.DELIVERY_SYNTHESISED))
+                    self.assertEqual((report["status"], report["delivery"]), (consultation.DONE, consultation.DELIVERY_SYNTHESISED))
             aclassify.assert_not_called()
             classify.assert_not_called()
         self.assertEqual(len(self.anthropic.requests), 2 * CALLS)
@@ -168,19 +168,19 @@ class RoutingOffTests(Tier4IntegrationCase):
 class RoutingOnTests(Tier4IntegrationCase):
     async def test_a_simple_query_is_routed_to_qwen4_max(self):
         report = await self.consult(SIMPLE_QUERY)
-        self.assertEqual((report["status"], report["delivery"]), (consultation.PARTIAL, consultation.DELIVERY_SYNTHESISED))  # the same outcome as the Anthropic run: only the CTO is a tier gap
+        self.assertEqual((report["status"], report["delivery"]), (consultation.DONE, consultation.DELIVERY_SYNTHESISED))  # the same outcome as the Anthropic run: every domain answered, no gap
         self.assertEqual(report["tier4_routing"]["model"], "qwen4-max")
         self.assertEqual(len(self.qwen.calls), CALLS)
         self.assertEqual(self.anthropic.requests, [])  # nothing went to Anthropic
         self.assertEqual({c["model"] for c in self.qwen.calls}, {"qwen4-max"})
         self.assertEqual({c["messages"][0]["role"] for c in self.qwen.calls}, {"system"})
-        self.assertEqual([d["agent_id"] for d in report["domains"]], ["cao", "cmo", "coo", "cso"])
+        self.assertEqual([d["agent_id"] for d in report["domains"]], ["cao", "cmo", "coo", "cto", "cso"])
         for call in self.agent_rows.await_args_list:
             self.assertEqual(call.kwargs["model"], "qwen4-max")
 
     async def test_a_complex_query_is_routed_to_claude_opus_with_no_thinking_parameter(self):
         report = await self.consult(COMPLEX_QUERY)
-        self.assertEqual((report["status"], report["delivery"]), (consultation.PARTIAL, consultation.DELIVERY_SYNTHESISED))
+        self.assertEqual((report["status"], report["delivery"]), (consultation.DONE, consultation.DELIVERY_SYNTHESISED))
         self.assertEqual(report["tier4_routing"]["model"], "claude-opus")
         self.assertEqual(self.qwen.calls, [])  # nothing went to qwen4-max
         self.assertEqual(len(self.anthropic.requests), CALLS)
@@ -331,7 +331,7 @@ class CostTests(Tier4IntegrationCase):
         models = self.models()
         self.assertEqual(models["claude-opus"], (0, 0.0))
         self.assertEqual(models["qwen4-max"][0], CALLS)
-        self.assertAlmostEqual(models["qwen4-max"][1], CALLS * QWEN_COST_PER_CALL, places=6)  # 6 calls of (1000 in, 500 out) at $1.50 / $4.50 per million
+        self.assertAlmostEqual(models["qwen4-max"][1], CALLS * QWEN_COST_PER_CALL, places=6)  # 7 calls of (1000 in, 500 out) at $1.50 / $4.50 per million
         self.assertAlmostEqual(self.tier4_report()["total"]["spend_today"], CALLS * QWEN_COST_PER_CALL, places=6)
 
     async def test_opus_calls_are_metered_under_claude_opus_only(self):
@@ -339,7 +339,7 @@ class CostTests(Tier4IntegrationCase):
         models = self.models()
         self.assertEqual(models["qwen4-max"], (0, 0.0))
         self.assertEqual(models["claude-opus"][0], CALLS)
-        self.assertAlmostEqual(OPUS_COST, 0.0118, places=6)  # hand-derived: 900 input and 410 output tokens at $4 / $20 per million
+        self.assertAlmostEqual(OPUS_COST, 0.0130, places=6)  # hand-derived: 950 input and 460 output tokens at $4 / $20 per million
         self.assertAlmostEqual(models["claude-opus"][1], OPUS_COST, places=6)
 
     async def test_two_consultations_add_up_per_model(self):
@@ -367,7 +367,7 @@ class CostTests(Tier4IntegrationCase):
     async def test_routing_changes_the_model_not_the_flat_cost_basis(self):
         off = await self.consult(COMPLEX_QUERY, flag="false")
         on = await self.consult(COMPLEX_QUERY, flag="true")
-        self.assertEqual((off["totals"]["flat_cost_usd"], on["totals"]["flat_cost_usd"]), (0.035, 0.035))  # CAO 0.01 + CMO 0.01 + COO 0.005 + CSO 0.01: the registry's flat prices, as before
+        self.assertEqual((off["totals"]["flat_cost_usd"], on["totals"]["flat_cost_usd"]), (0.045, 0.045))  # CAO 0.01 + CMO 0.01 + COO 0.005 + CTO 0.01 + CSO 0.01: the registry's flat prices, as before
 
 
 if __name__ == "__main__":

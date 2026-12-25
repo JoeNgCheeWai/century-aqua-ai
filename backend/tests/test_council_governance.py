@@ -126,14 +126,19 @@ class KillSwitchIsReadBeforeEveryStageTests(GovernedBase):
 
 class TierGateTests(GovernedBase):
     async def test_the_caps_are_unchanged(self):
-        self.assertEqual({a: registry.spec(a).min_tier for a in ALL}, {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation"})
+        self.assertEqual({a: registry.spec(a).min_tier for a in ALL}, {"cao": "enterprise", "coo": "pro", "cto": "consultation", "cmo": "consultation"})  # the CTO is consultation (it was internal): Tier 4 is the full executive team
 
-    async def test_a_consultation_session_keeps_the_cto_out_and_says_so(self):
+    async def test_a_consultation_session_seats_the_cto_with_no_gap(self):
         result, model = await self.session(Switch({}), tier="consultation")
         self.assertEqual(result["status"], "RESOLVED", result["escalation_reason"])
-        self.assertEqual(result["participating_agents"], ["cao", "coo", "cmo"])
+        self.assertEqual(sorted(result["participating_agents"]), sorted(ALL))  # all four seats, the CTO included
         self.assertEqual(result["requested_agents"], ALL)
-        self.assertEqual(model.kinds()[:3], ["turn"] * 3)
+        self.assertEqual(model.kinds()[:4], ["turn"] * 4)
+        self.assertIn("cto", {c["agent"] for c in model.calls})
+        self.assertEqual(result["governance_gaps"], [])
+
+    async def test_an_enterprise_session_still_keeps_the_cto_out_and_says_so(self):
+        result, model = await self.session(Switch({}), tier="enterprise")
         self.assertNotIn("cto", {c["agent"] for c in model.calls})
         self.assertIn({"agent_id": "cto", "stage": "initial_positions", "reason": "tier"}, result["governance_gaps"])
 
@@ -162,7 +167,7 @@ class TierGateTests(GovernedBase):
     async def test_no_kill_read_is_made_for_agents_the_tier_already_refused(self):
         switch = Switch({})
         with mock.patch.object(kill_switch, "killed_agents", switch):
-            decision = await gov.gate_stage("x", ["cto"], tier="consultation", log=[])
+            decision = await gov.gate_stage("x", ["cto"], tier="enterprise", log=[])
         self.assertEqual((decision.allowed, decision.blocked, switch.reads), ([], {"cto": "tier"}, []))
 
     def test_unknown_agents_and_unknown_tiers_fail_closed(self):
@@ -191,8 +196,8 @@ class AuditRowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["governance_audited"])
         ((session_id, details),) = self.written
         self.assertEqual(session_id, result["session_id"])
-        self.assertEqual((details["status"], details["tier"], details["seated_agents"]), ("RESOLVED", "consultation", ["cao", "coo", "cmo"]))
-        self.assertEqual(details["gaps"], [{"agent_id": "cto", "stage": "initial_positions", "reason": "tier"}])
+        self.assertEqual((details["status"], details["tier"], details["seated_agents"]), ("RESOLVED", "consultation", ["cao", "coo", "cto", "cmo"]))  # all four seats: the CTO is reachable at consultation
+        self.assertEqual(details["gaps"], [])
         self.assertEqual([g["stage"] for g in details["stages_gated"]], STAGES)
         self.assertEqual(details["model_calls"], result["model_calls"])
         self.assertGreater(details["flat_cost_usd"], 0)

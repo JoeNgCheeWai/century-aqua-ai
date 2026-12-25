@@ -104,7 +104,7 @@ class RegistryTests(CsoCase):
         self.assertNotIn("cso", registry.PUBLIC_AGENTS)
         self.assertEqual(set(registry.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})  # the Chief of Staff joined so the kill switch can reach it
         self.assertEqual({a: registry.spec(a).min_tier for a in ("cao", "coo", "cto", "cmo")},
-                         {"cao": "enterprise", "coo": "pro", "cto": "internal", "cmo": "consultation"})
+                         {"cao": "enterprise", "coo": "pro", "cto": "consultation", "cmo": "consultation"})  # the CTO is consultation (was internal): Tier 4 is the full team
         for other in ("cao", "coo", "cto", "cmo"):
             self.assertEqual(registry.spec(other).capabilities, ())  # the new field is empty for the agents that predate it
         self.assertEqual(len({registry.spec(a).key_env for a in registry.AGENTS}), 6)  # every executive has its own key, the Chief of Staff's included
@@ -448,7 +448,7 @@ class TierEnforcementTests(CsoCase):
 
     def test_the_other_agents_tier_ladder_is_unchanged(self):
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
-        for tier, expected in (("pro", []), ("enterprise", ["cao", "coo"]), ("consultation", ["cao", "cmo", "coo"]), ("internal", ["cao", "cmo", "coo", "cto"])):
+        for tier, expected in (("pro", []), ("enterprise", ["cao", "coo"]), ("consultation", ["cao", "cmo", "coo", "cto"]), ("internal", ["cao", "cmo", "coo", "cto"])):
             plan = oa.enforce_tier_limits(oa.classify_query("5-year viability of a RAS farm", tier)).suggested_agents
             self.assertEqual(plan, expected, tier)  # the CSO is in none of the PLANNER's plans: the consultation adds it itself (consultation.CONSULTATION_EXTRA_AGENTS), so this path is untouched
 

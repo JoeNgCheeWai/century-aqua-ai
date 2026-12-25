@@ -50,10 +50,12 @@ AGENTS: dict[str, AgentSpec] = {
         "coo", "Chief Operating Officer", "INTERNAL_COO_KEY", "app.agents.coo_agent:get_coo_answer",
         min_tier="pro", cost_per_query_usd=0.005, max_output_tokens=2000, model_tier="haiku",
     ),
-    # Phase 3 of the AI Executive Team. Its own key (INTERNAL_CTO_KEY) gates POST /api/cto.
+    # Phase 3 of the AI Executive Team. Its own key (INTERNAL_CTO_KEY) gates POST /api/cto. min_tier is "consultation" (it was "internal"): Tier 4 is the full executive team, CAO + CMO + COO + CTO
+    # (Doctrine 11.2), and the consultation, the boardroom and the parallel executor all read this field. The CTO's OWN endpoint is unchanged (it is key-gated and internal-only by its caller). In an
+    # orchestrated run the CTO answers through get_cto_answer: a NO-TOOLS review (no hotfix, no pull request, no file read), so raising the tier gives a consultation the CTO's analysis and nothing else.
     "cto": AgentSpec(
         "cto", "Chief Technology Officer", "INTERNAL_CTO_KEY", "app.agents.cto_agent:get_cto_answer",
-        min_tier="internal", cost_per_query_usd=0.01, max_output_tokens=800,
+        min_tier="consultation", cost_per_query_usd=0.01, max_output_tokens=800,
     ),
     # Phase 4 of the AI Executive Team. Its own key (INTERNAL_CMO_KEY) gates POST /api/cmo.
     "cmo": AgentSpec(

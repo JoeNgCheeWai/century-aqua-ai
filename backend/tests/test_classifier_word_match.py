@@ -113,14 +113,14 @@ class RiskLevelUsesTheSameMatcherTests(unittest.TestCase):
 
 
 class ThePlannerFollowsTheClassifierTests(unittest.TestCase):
-    def test_the_doc_example_now_reaches_the_boardroom_at_consultation_but_never_the_cto(self):
+    def test_the_doc_example_reaches_the_full_boardroom_at_consultation_the_cto_included(self):
         plan = oa.orchestrator.plan_orchestration("Write a description of the 5-year strategic market plan", "consultation")
         self.assertEqual(plan["classification"]["query_type"], "strategic")
-        self.assertEqual(plan["execution_plan"]["agents_in_order"], ["cao", "cmo", "coo"])  # tier caps unchanged: no CTO
+        self.assertEqual(plan["execution_plan"]["agents_in_order"], ["cao", "cmo", "coo", "cto"])  # the CTO joined at consultation (Tier 4: the full executive team)
 
     def test_tier_caps_are_untouched(self):
         self.assertEqual(oa.TIER_HIERARCHY, {"free": 0, "pro": 1, "enterprise": 2, "consultation": 3, "internal": 4})
-        self.assertEqual(oa.spec("cto").min_tier, "internal")
+        self.assertEqual(oa.spec("cto").min_tier, "consultation")  # was "internal"
         self.assertEqual(oa.spec("cmo").min_tier, "consultation")
 
 

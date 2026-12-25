@@ -367,7 +367,7 @@ class OrchestratorBoundaryTests(unittest.TestCase):
 
     def test_the_existing_plans_are_exactly_as_before(self):
         q = "5-year viability of a RAS farm"
-        self.assertEqual([agents(q, t) for t in ("pro", "enterprise", "consultation", "internal")], [[], ["cao", "coo"], ["cao", "cmo", "coo"], ["cao", "cmo", "coo", "cto"]])
+        self.assertEqual([agents(q, t) for t in ("pro", "enterprise", "consultation", "internal")], [[], ["cao", "coo"], ["cao", "cmo", "coo", "cto"], ["cao", "cmo", "coo", "cto"]])  # consultation gained the CTO (Tier 4: the full executive team)
         self.assertEqual(agents("Analyze the risks of switching to Brand X feed", "enterprise"), ["cao", "coo"])
         self.assertEqual(agents("What is the optimal salinity for marine tilapia?", "free"), ["dr_aqua"])
         self.assertEqual(agents("Add a comment to enforce brevity in cto_prompt.py", "internal"), ["cto"])

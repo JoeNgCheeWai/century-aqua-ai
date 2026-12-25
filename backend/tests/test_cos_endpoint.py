@@ -471,14 +471,67 @@ class EscalationTests(OrchestrationCase):
         self.assertTrue(body["reply"].rstrip().splitlines()[-1].startswith("Recommendation for human review:"))
         self.assertEqual(set(body), STANDARD_KEYS)
 
-    def test_a_consultation_complex_query_is_orchestrated_too(self):
-        out = self.ask(tier="consultation")
+    def test_a_consultation_complex_query_is_handed_to_the_boardroom_and_never_answered_inline(self):
+        # Tier 4 governance: the plan-only call decides it IS a decomposition, then the request is queued as a boardroom session (202 + a job id) instead of running here.
+        launched = mock.AsyncMock(return_value=SimpleNamespace(job_id="job-1", status="queued"))
+        with mock.patch.object(cos_api.boardroom_api, "launch_session", launched):
+            out = self.ask(tier="consultation")
+        body = out.response.json()
+        self.assertEqual(out.response.status_code, 202, out.response.text)
+        self.assertEqual((body["status"], body["job_id"], body["governed_by"], body["poll"]), ("queued", "job-1", "boardroom", "/api/boardroom/job-1"))
+        self.assertEqual(executes(out), [False])  # the plan-only call only: NO full run was made inline
+        self.assertEqual((out.agents.calls, out.synth.calls, self.solo.await_count, self.recorded.await_count), ([], [], 0, 0))  # no specialist, no synthesis, no solo answer, no audit row of this endpoint
+        for key in ("response", "reply", "final_report", "draft_report"):
+            self.assertNotIn(key, body)  # the response carries NO report: it exists only after the COO gate and the CEO's approval
+        self.assertEqual(launched.await_count, 1)
+        self.assertTrue(launched.await_args.args[0].startswith(COMPLEX_QUERY))
+
+    def test_the_hand_off_makes_a_real_boardroom_job_owned_by_the_caller_that_holds_no_report(self):
+        # The REAL launch_session, enqueue_session and Job: only the background session body (the models) is replaced, so nothing runs and nothing is spent.
+        from app.api import boardroom as boardroom_api
+
+        ran = []
+
+        async def fake_session(job):
+            ran.append(job.job_id)
+
+        before = set(boardroom_api.boardroom_jobs)
+        with mock.patch.object(boardroom_api, "_session", fake_session):
+            out = self.ask(tier="consultation", headers={"X-User-Id": "user_founder"})
+        self.assertEqual(out.response.status_code, 202, out.response.text)
+        job_id = out.response.json()["job_id"]
+        self.addCleanup(boardroom_api.boardroom_jobs.pop, job_id, None)
+        (job,) = [boardroom_api.boardroom_jobs[j] for j in set(boardroom_api.boardroom_jobs) - before]
+        self.assertEqual((job.job_id, job.user_id, job.status, job.final_report, job.draft_report), (job_id, "user_founder", boardroom_api.QUEUED, None, None))
+        self.assertTrue(job.query.startswith(COMPLEX_QUERY))
+        view = boardroom_api._view(job, ceo=False)  # what the owner can read: no report until the CEO approves
+        self.assertIsNone(view["final_report"])
+
+    def test_enterprise_is_still_answered_inline_and_never_handed_to_the_boardroom(self):
+        launched = mock.AsyncMock()
+        with mock.patch.object(cos_api.boardroom_api, "launch_session", launched):
+            out = self.ask(tier="enterprise")
         self.assertEqual(out.response.status_code, 200, out.response.text)
-        self.assertEqual((executes(out), self.solo.await_count), ([False, True], 0))
-        self.assertTrue(out.response.json()["reply"].startswith("Bottom line: scripted synthesis"))
+        launched.assert_not_awaited()
+        self.assertEqual(executes(out), [False, True])
+
+    def test_a_consultation_request_over_budget_is_a_402_and_a_busy_boardroom_a_429_never_a_502(self):
+        for refusal, code in ((HTTPException(status_code=402, detail={"message": "over budget"}), 402), (HTTPException(status_code=429, detail="busy"), 429)):
+            with mock.patch.object(cos_api.boardroom_api, "launch_session", mock.AsyncMock(side_effect=refusal)):
+                out = self.ask(tier="consultation")
+            self.assertEqual(out.response.status_code, code, out.response.text)
+            self.assertEqual((out.agents.calls, self.solo.await_count), ([], 0))
+        rate_limit.cos_limiter.reset()
+        self.assertEqual(self.ask(tier="free").response.status_code, 200)  # a refusal did not use up the caller's slots: the limiter was refunded
+
+    def test_a_consultation_question_too_long_for_the_boardroom_is_a_422(self):
+        with mock.patch.object(cos_api.boardroom_api, "MAX_QUERY_CHARS", 10), mock.patch.object(cos_api.boardroom_api, "launch_session", mock.AsyncMock()) as launched:
+            out = self.ask(tier="consultation")
+        self.assertEqual(out.response.status_code, 422, out.response.text)
+        launched.assert_not_awaited()
 
     def test_the_answer_is_synthesized_from_several_agents_reading_the_same_whiteboard(self):
-        out = self.ask(tier="consultation")
+        out = self.ask(tier="enterprise")  # an enterprise run is still inline; a consultation run is a boardroom session (the test above)
         self.assertEqual(sorted(c["agent"] for c in out.agents.calls), ["cao", "coo"])  # both specialists really ran
         self.assertEqual(len(out.synth.calls), 1)  # one synthesis call
         asked = out.synth.calls[0]["messages"][0]["content"]
@@ -676,7 +729,7 @@ class ErrorHandlingTests(OrchestrationCase):
 
     def test_a_specialist_that_is_switched_off_still_gives_an_answer_with_the_gap_named(self):
         agents = FakeAgents(killed={"coo": {"killed_at": "now", "reason": "blocked_by_kill_switch"}})
-        out = self.ask(tier="consultation", agents=agents)
+        out = self.ask(tier="enterprise", agents=agents)
         self.assertEqual(out.response.status_code, 200, out.response.text)
         orchestration = out.response.json()["executionMeta"]["orchestration"]
         self.assertEqual((orchestration["parallel_status"], orchestration["completed_count"], orchestration["gaps"]), ("partial", 1, [{"agent": "coo", "status": "blocked_by_kill_switch"}]))

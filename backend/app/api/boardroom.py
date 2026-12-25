@@ -32,7 +32,10 @@ total is an ESTIMATE (characters / 4) and says so.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import math
+import os
 import re
 import time
 import uuid
@@ -46,6 +49,7 @@ from pydantic import BaseModel, Field
 from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
+from app.orchestration import orchestration_ledger as cost_ledger
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -57,6 +61,8 @@ MAX_JOBS = 500  # jobs kept in memory; the oldest finished ones go first
 MAX_QUERY_CHARS = 4000  # council.MAX_QUERY_CHARS, the pipeline's own limit
 AUDIT_QUERY_CHARS = 1000
 AUDIT_ACTION, APPROVAL_ACTION = "boardroom_session", "boardroom_approval"
+COST_ESTIMATE_ACTION = "boardroom_cost_estimate"  # one row per launch attempt when cost tracking is on: the estimate, the budget and whether the session was let through
+MAX_COST_ENV, DEFAULT_MAX_COST_USD = "BOARDROOM_MAX_COST", 5.0  # dollars one session may be ESTIMATED to cost before it is refused with HTTP 402
 AUDIT_ACTOR, AUDIT_TARGET = "ai_boardroom", "BoardroomJob"
 AUDIT_TIMEOUT_SECONDS = 3.0
 CHARS_PER_TOKEN = 4
@@ -309,6 +315,79 @@ async def _session(job: Job) -> None:
         await _fail(job, FAILED_GENERIC, details={"reason": "error", "error_type": type(exc).__name__, "elapsed_seconds": _elapsed(began)})
 
 
+# ----------------------------------------------------------------------------------------------------------------------- the pre-launch cost check
+# Doctrine 1.3 Law 3. ENABLE_ORCHESTRATION_COST_TRACKING (default OFF, read on every call) turns it on; with it off nothing here runs and a launch is exactly what it was.
+def max_cost_usd() -> float:
+    """The most one session may be ESTIMATED to cost: BOARDROOM_MAX_COST dollars, default 5.00. Unset, not a number, not finite or not above zero is the default (a typo never lifts the limit). Read on every call."""
+    try:
+        value = float(os.getenv(MAX_COST_ENV, "").strip())
+    except ValueError:
+        return DEFAULT_MAX_COST_USD
+    return value if math.isfinite(value) and value > 0 else DEFAULT_MAX_COST_USD
+
+
+def session_estimate() -> dict[str, Any]:
+    """
+    The ESTIMATED cost of one session, made BEFORE it starts and with NO model call. The real plan does not exist yet (the decomposer is a model call inside the run), so this prices the FULL TEAM the
+    consultation tier can reach: every specialist the decomposer may name, at the limits code gives a sub-task by default, then the synthesis. It is an upper-ish estimate of the plan the decomposer
+    proposes (it may name fewer), from the ledger's PROVISIONAL allowances (orchestration_ledger.ESTIMATE_*). It leaves out the COO gate's one small call. Not a measured price and not an invoice.
+    """
+    from app.orchestration.chief_of_staff import _constraints_for, _decomposer_agents  # imported when used, like _orchestrate: a failed import is a skipped check, never a failed app
+    from app.orchestration.parallel_executor import MAX_SUB_TASKS
+
+    agents = _decomposer_agents(REQUIRED_TIER)[:MAX_SUB_TASKS]
+    plan = [{"sub_task_id": f"st-{index}", "assigned_agent": agent, "dependencies": [], "constraints": _constraints_for(agent)} for index, agent in enumerate(agents, 1)]
+    return cost_ledger.estimate_plan_cost(plan, synthesize=True, tier=REQUIRED_TIER)
+
+
+async def check_launch_cost(query: str, job_id: str) -> None:
+    """
+    The pre-launch cost check. With cost tracking on: estimate the session, compare it with max_cost_usd(), write ONE AdminAuditLog row (action ``boardroom_cost_estimate``: the numbers, the decision and the
+    question only as a length and a short hash), and RAISE HTTPException 402 with the estimate when it is over the budget. With it off: a no-op. If the estimate itself cannot be made (a bug, never a user
+    error) the failure is logged and the session goes ahead: whether that should refuse instead is an owner decision (SYSTEM_MANUAL 10.5). The audit write never raises and never blocks the launch.
+    """
+    if not cost_ledger.cost_tracking_enabled():
+        return
+    try:
+        estimate, budget = session_estimate(), max_cost_usd()
+    except Exception as exc:
+        logger.error("boardroom: the pre-launch cost estimate failed (%s); the session goes ahead", type(exc).__name__)
+        return
+    total = estimate["projected_run_usd"]
+    allowed = total <= budget
+    text = query if isinstance(query, str) else ""
+    await _audit(COST_ESTIMATE_ACTION, AUDIT_ACTOR, job_id, {
+        "job_id": job_id, "decision": "allowed" if allowed else "refused", "tier": REQUIRED_TIER, "budget_usd": budget, "estimated_usd": total, "specialists_usd": estimate["specialists_usd"],
+        "synthesis_usd": estimate["synthesis_usd"], "sub_task_count": estimate["sub_task_count"], "agents": [row["agent"] for row in estimate["sub_tasks"]], "tokens_total": estimate["tokens_total"],
+        "basis": estimate["basis"], "query_chars": len(text), "query_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else None})
+    if not allowed:
+        raise HTTPException(status_code=402, detail={"message": f"This boardroom session is estimated at ${total:.4f}, over the ${budget:.2f} budget for one session. No model call was made.",
+                                                     "estimated_cost_usd": total, "budget_usd": budget, "estimate": estimate})
+
+
+def enqueue_session(query: str, user_id: str, job_id: str | None = None) -> Job:
+    """Make the job, remember it and start its background session. The one place a session is queued (POST /api/boardroom and a consultation request to POST /api/cos both call it)."""
+    _evict()
+    job = Job(job_id=job_id or str(uuid.uuid4()), user_id=user_id, query=query.strip(), created_at=_now())
+    boardroom_jobs[job.job_id] = job
+    task = asyncio.create_task(_session(job))
+    _tasks.add(task)  # the loop holds only a weak reference to a task
+    task.add_done_callback(_tasks.discard)
+    return job
+
+
+async def launch_session(query: str, user_id: str) -> Job:
+    """
+    Queue one session on behalf of ANOTHER endpoint (POST /api/cos, for a consultation caller: every consultation-tier question goes through this module's governance). The same capacity limit and
+    the same pre-launch cost check as POST /api/boardroom. RAISES HTTPException 429 (busy) or 402 (over budget). The caller has already screened the question (the immune system) and checked its key.
+    """
+    if active_count() >= MAX_ACTIVE_JOBS:
+        raise HTTPException(status_code=429, detail="The boardroom is busy with other sessions. Try again shortly.", headers={"Retry-After": "60"})
+    job_id = str(uuid.uuid4())
+    await check_launch_cost(query, job_id)
+    return enqueue_session(query, user_id, job_id)
+
+
 # ----------------------------------------------------------------------------------------------------------------------- the endpoints
 class BoardroomRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=MAX_QUERY_CHARS)  # the strategic question
@@ -352,12 +431,9 @@ async def start_boardroom(request: BoardroomRequest, x_internal_boardroom_key: s
     # A no-op while ENABLE_IMMUNE_SYSTEM is off (cos_gateway.immune_blocked). The full run screens again (orchestrate_request, execute=True): the second look is defence in depth.
     if await cos_gateway.immune_blocked(request.query.strip(), REQUIRED_TIER):
         raise HTTPException(status_code=400, detail=cos_gateway.IMMUNE_BLOCK_DETAIL)
-    _evict()
-    job = Job(job_id=str(uuid.uuid4()), user_id=request.user_id, query=request.query.strip(), created_at=_now())
-    boardroom_jobs[job.job_id] = job
-    task = asyncio.create_task(_session(job))
-    _tasks.add(task)  # the loop holds only a weak reference to a task
-    task.add_done_callback(_tasks.discard)
+    job_id = str(uuid.uuid4())
+    await check_launch_cost(request.query.strip(), job_id)  # Law 3: the estimate against the budget, BEFORE a job is made or a model is called (a no-op unless cost tracking is on)
+    job = enqueue_session(request.query.strip(), request.user_id, job_id)
     return {"job_id": job.job_id, "status": QUEUED}
 
 

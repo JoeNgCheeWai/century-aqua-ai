@@ -145,7 +145,7 @@ class TheRegistryAgreesWithTheLiveSystemTests(unittest.TestCase):
 
     def test_the_only_tier_difference_is_the_documented_one(self):
         differs = {a: (reg.get_agent(a).max_tier, live.spec(a).min_tier) for a in CORE if reg.get_agent(a).max_tier != live.spec(a).min_tier}
-        self.assertEqual(differs, {"cto": ("enterprise", "internal")})  # the brief routes enterprise routine code to the CTO; see the agent_registry module note
+        self.assertEqual(differs, {"cto": ("enterprise", "consultation")})  # the brief routes enterprise routine code to the CTO; see the agent_registry module note. The live gate is consultation since the Tier 4 wiring (the full executive team)
 
     def test_the_tool_lists_are_the_real_ones(self):
         for role in ("cao", "coo"):
@@ -527,7 +527,7 @@ class NothingElseIsTouchedTests(unittest.TestCase):
 
         self.assertIs(oa.AGENTS, live.AGENTS)
         self.assertEqual(set(live.AGENTS), {"cao", "coo", "cto", "cmo", "cso", "cos"})  # "cos" is registered for the kill switch only: it has no answer function, so it is never a routed specialist
-        self.assertEqual(live.spec("cto").min_tier, "internal")
+        self.assertEqual(live.spec("cto").min_tier, "consultation")  # Tier 4 is the full executive team (it was "internal")
 
 
 COMPLEX_QUERY = "Analyze the impact of streptococcosis on our Q3 marketing strategy"
@@ -637,7 +637,8 @@ class DecomposeQueryFallsBackToOneTaskTests(unittest.TestCase):
         self.assertNotIn("cmo", cos._decomposer_agents("enterprise"))
         self.assertIn("cmo", cos._decomposer_agents("consultation"))
         self.assertNotIn("dr_aqua", cos._decomposer_agents("consultation"))
-        self.assertNotIn("cto", cos._decomposer_agents("consultation"))  # the live registry gates the CTO at internal
+        self.assertIn("cto", cos._decomposer_agents("consultation"))  # the live registry gates the CTO at consultation: Tier 4 has the full executive team
+        self.assertNotIn("cto", cos._decomposer_agents("enterprise"))
 
     def test_an_unknown_agent_or_a_single_agent_plan_falls_back(self):
         def two(a, b):

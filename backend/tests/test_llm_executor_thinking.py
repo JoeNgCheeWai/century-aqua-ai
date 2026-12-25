@@ -146,7 +146,7 @@ class AuditRowLogsThinkingTests(GovernanceTestCase):
         fake = FakeAnthropic({"cao": [thinking_reply(thinking=300, tokens_out=900)], "cmo": [thinking_reply(thinking=0, tokens_out=400)],
                               "coo": [thinking_reply(thinking=50, tokens_out=200)]})
         self.execute(STRATEGIC, "consultation", fake)
-        self.assertEqual({r["agentId"]: r["executionMeta"]["thinking_tokens"] for r in self.pg.audit_rows}, {"cao": 300, "cmo": 0, "coo": 50})
+        self.assertEqual({r["agentId"]: r["executionMeta"]["thinking_tokens"] for r in self.pg.audit_rows}, {"cao": 300, "cmo": 0, "coo": 50, "cto": 0})
 
     def test_execution_meta_defaults_the_field_to_zero_for_older_callers(self):
         base = dict(orchestration_id="o", status="success", input_tokens=1, output_tokens=2, cost_usd=0.1, attempts=1, error=None,

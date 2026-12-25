@@ -180,9 +180,20 @@ class DateTests(unittest.TestCase):
 
     def test_the_horizon_is_the_controllers(self):
         edge = self.NOW + timedelta(days=mc.MAX_RESOLUTION_DAYS)
-        self.assertEqual(pt.parse_date(edge.isoformat(), self.NOW), edge)
+        self.assertEqual(pt.parse_date(edge.isoformat(), self.NOW), edge)  # no tier given: the short horizon, as before
         with self.assertRaises(pt.PredictionRejected):
             pt.parse_date((edge + timedelta(seconds=1)).isoformat(), self.NOW)
+
+    def test_the_horizon_follows_the_callers_tier_ten_years_for_consultation_and_internal(self):
+        long_edge = self.NOW + timedelta(days=mc.MAX_RESOLUTION_DAYS_LONG)
+        for tier in ("consultation", "internal"):
+            self.assertEqual(pt.parse_date(long_edge.isoformat(), self.NOW, tier), long_edge, tier)
+            with self.assertRaises(pt.PredictionRejected, msg=tier) as caught:
+                pt.parse_date((long_edge + timedelta(seconds=1)).isoformat(), self.NOW, tier)
+            self.assertIn("3650 days", str(caught.exception))
+        for tier in ("enterprise", "pro", None):
+            with self.assertRaises(pt.PredictionRejected, msg=str(tier)):
+                pt.parse_date((self.NOW + timedelta(days=731)).isoformat(), self.NOW, tier)
 
 
 class MetricKindTests(unittest.TestCase):
