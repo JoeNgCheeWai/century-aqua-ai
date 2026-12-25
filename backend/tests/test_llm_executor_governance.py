@@ -265,14 +265,14 @@ class ExecutorKillSwitchTests(GovernanceTestCase):
         self.assertEqual(fake.calls_for("cmo"), [])
         cmo = next(a for a in result["agents"] if a["name"] == "cmo")
         self.assertEqual((cmo["input_tokens"], cmo["output_tokens"], cmo["cost_usd"], cmo["attempts"]), (0, 0, 0.0, []))
-        self.assertEqual(result["total_cost_usd"], 0.015)  # cao 0.01 + coo 0.005 only
+        self.assertEqual(result["total_cost_usd"], 0.025)  # cao 0.01 + coo 0.005 + cto 0.01; the killed CMO costs nothing
 
     def test_the_other_agents_still_run_normally(self):
         self.kill("cao")
         fake = FakeAnthropic()
         result, _, _ = self.execute(STRATEGIC, "consultation", fake)
-        self.assertEqual({c["agent"] for c in fake.calls}, {"cmo", "coo"})
-        self.assertEqual(result["response"], "## CAO Analysis\nAgent blocked by the kill switch\n\n## CMO Analysis\nok\n\n## COO Analysis\nok")
+        self.assertEqual({c["agent"] for c in fake.calls}, {"cmo", "coo", "cto"})
+        self.assertEqual(result["response"], "## CAO Analysis\nAgent blocked by the kill switch\n\n## CMO Analysis\nok\n\n## COO Analysis\nok\n\n## CTO Analysis\nok")
 
     def test_the_kill_switch_is_checked_before_any_api_call(self):
         order = []
@@ -294,22 +294,22 @@ class ExecutorKillSwitchTests(GovernanceTestCase):
             self.execute(STRATEGIC, "consultation", fake)
         self.assertEqual(order[0], "kill check")
         self.assertEqual(order.count("kill check"), 1)  # asked once for the whole plan
-        self.assertEqual(order.count("api call"), 3)
+        self.assertEqual(order.count("api call"), 4)
 
     def test_the_cost_tracker_counts_only_what_ran(self):
         self.kill("cmo")
         _, _, orch = self.execute(STRATEGIC, "consultation", FakeAnthropic())
-        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.015)
+        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.025)
 
     def test_an_agent_the_plan_never_listed_does_not_matter(self):
-        self.kill("cto")  # the plan below has no CTO
+        self.kill("dr_aqua")  # the plan below (cao, cmo, coo, cto) does not list Dr. Aqua
         result, _, _ = self.execute(STRATEGIC, "consultation", FakeAnthropic())
         self.assertEqual(result["status"], "completed")
 
 
 class AllAgentsBlockedTests(GovernanceTestCase):
     def test_all_agents_killed_returns_failed_with_zero_cost_and_zero_api_calls(self):
-        for agent in ("cao", "cmo", "coo"):
+        for agent in ("cao", "cmo", "coo", "cto"):
             self.kill(agent)
         fake = FakeAnthropic()
         result, _, orch = self.execute(STRATEGIC, "consultation", fake)
@@ -401,7 +401,7 @@ class AuditEntryTests(GovernanceTestCase):
         fake = FakeAnthropic({"cao": [reply("cao says", tokens_in=1000, tokens_out=700)], "cmo": [reply(tokens_in=900, tokens_out=500)],
                               "coo": [reply(tokens_in=800, tokens_out=300)]})
         result, plan, _ = self.execute(STRATEGIC, "consultation", fake)
-        self.assertEqual(sorted(r["agentId"] for r in self.pg.audit_rows), ["cao", "cmo", "coo"])
+        self.assertEqual(sorted(r["agentId"] for r in self.pg.audit_rows), ["cao", "cmo", "coo", "cto"])
         meta = self.pg.meta("cao")
         self.assertEqual(set(meta), META_KEYS)
         self.assertEqual(meta["orchestration_id"], plan["orchestration_id"])
@@ -454,7 +454,7 @@ class AuditEntryTests(GovernanceTestCase):
         self.execute(STRATEGIC, "consultation", FakeAnthropic())
         meta = self.pg.meta("cmo")
         self.assertEqual((meta["status"], meta["attempts"], meta["cost_usd"], meta["error"]), ("blocked_by_kill_switch", 0, 0.0, "blocked_by_kill_switch"))
-        self.assertEqual(len(self.pg.audit_rows), 3)  # blocked agents are audited too
+        self.assertEqual(len(self.pg.audit_rows), 4)  # blocked agents are audited too
 
     def test_a_run_with_no_agent_to_run_writes_no_audit_rows(self):
         self.execute(STRATEGIC, "free", FakeAnthropic())  # refused
@@ -516,29 +516,29 @@ class ExecutionMetaForRunKindsTests(GovernanceTestCase):
     def test_a_successful_orchestration(self):
         result, plan, _ = self.execute(STRATEGIC, "consultation", FakeAnthropic())
         self.assertEqual(result["status"], "completed")
-        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "success", "coo": "success"})
+        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "success", "coo": "success", "cto": "success"})
         self.assertEqual({r["executionMeta"]["orchestration_id"] for r in self.pg.audit_rows}, {plan["orchestration_id"]})
         total = round(sum(r["executionMeta"]["cost_usd"] for r in self.pg.audit_rows), 4)
         self.assertEqual(total, result["total_cost_usd"])  # the per-agent rows add up to the orchestration's cost
 
     def test_a_failed_orchestration(self):
-        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo")})
+        fake = FakeAnthropic({a: [reply("x", stop="max_tokens")] * 3 for a in ("cao", "cmo", "coo", "cto")})
         result, _, _ = self.execute(STRATEGIC, "consultation", fake)
         self.assertEqual(result["status"], "failed")
-        self.assertEqual(self.statuses(), {"cao": "failed", "cmo": "failed", "coo": "failed"})
+        self.assertEqual(self.statuses(), {"cao": "failed", "cmo": "failed", "coo": "failed", "cto": "failed"})
 
     def test_a_partial_orchestration(self):
         fake = FakeAnthropic({"cmo": [reply("x", stop="max_tokens")] * 3})
         result, _, _ = self.execute(STRATEGIC, "consultation", fake)
         self.assertEqual(result["status"], "partial")
-        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "failed", "coo": "success"})
+        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "failed", "coo": "success", "cto": "success"})
 
     def test_a_partial_orchestration_with_a_blocked_agent(self):
         self.kill("coo")
         fake = FakeAnthropic({"cmo": [reply("x", stop="max_tokens")] * 3})
         result, _, _ = self.execute(STRATEGIC, "consultation", fake)
         self.assertEqual(result["status"], "partial")
-        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "failed", "coo": "blocked_by_kill_switch"})
+        self.assertEqual(self.statuses(), {"cao": "success", "cmo": "failed", "coo": "blocked_by_kill_switch", "cto": "success"})
 
     def test_the_execution_meta_is_valid_json_with_plain_types(self):
         self.execute(CODE_EDIT, "internal", FakeAnthropic({"cto": [reply(VALID_CTO_JSON)]}))
@@ -562,9 +562,9 @@ class AuditIsNonBlockingTests(GovernanceTestCase):
         self.pg.fail_audit = True
         result, _, orch = self.execute(STRATEGIC, "consultation", FakeAnthropic())
         self.assertEqual(result["status"], "completed")
-        self.assertEqual([a["response"] for a in result["agents"]], ["ok", "ok", "ok"])  # the answers are all there
-        self.assertEqual(result["total_cost_usd"], 0.025)
-        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.025)
+        self.assertEqual([a["response"] for a in result["agents"]], ["ok", "ok", "ok", "ok"])  # the answers are all there
+        self.assertEqual(result["total_cost_usd"], 0.035)
+        self.assertEqual(orch.cost_tracker.get_total_spend(), 0.035)
         self.assertEqual(self.pg.audit_rows, [])  # nothing was saved
 
     def test_the_failure_is_logged_without_leaking_the_error_text(self):
@@ -608,8 +608,8 @@ class AuditIsNonBlockingTests(GovernanceTestCase):
 
         with mock.patch.object(lx.audit, "record_execution", flaky):
             self.execute(STRATEGIC, "consultation", FakeAnthropic())
-        self.assertEqual(sorted(calls), ["cao", "cmo", "coo"])
-        self.assertEqual(sorted(r["agentId"] for r in self.pg.audit_rows), ["cao", "coo"])
+        self.assertEqual(sorted(calls), ["cao", "cmo", "coo", "cto"])
+        self.assertEqual(sorted(r["agentId"] for r in self.pg.audit_rows), ["cao", "coo", "cto"])
 
     def test_a_failing_audit_still_runs_the_audit_for_a_blocked_agent_without_error(self):
         self.pg.fail_audit = True

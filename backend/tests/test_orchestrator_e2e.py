@@ -66,35 +66,36 @@ class CodeEditInternalTierTests(OrchestratorE2ETestCase):
 
 
 class StrategicConsultationTierTests(OrchestratorE2ETestCase):
-    def test_routes_to_cao_cmo_coo_and_excludes_the_internal_only_cto(self):
+    def test_routes_to_cao_cmo_coo_and_cto_at_the_consultation_tier(self):
         plan = self.plan(STRATEGIC_QUERY_LONG, "consultation")
         self.assertEqual(plan["classification"]["query_type"], "strategic")
-        self.assertEqual(self.agents(plan), ["cao", "cmo", "coo"])
-        self.assertNotIn("cto", self.agents(plan))
+        self.assertEqual(self.agents(plan), ["cao", "cmo", "coo", "cto"])  # Tier 4 is the full executive team
         self.assertEqual(self.constraints(plan)["max_output_tokens"], 4000)
         self.assertFalse(self.constraints(plan)["enforce_json_schema"])
         self.assertFalse(plan["refused"])
 
-    def test_cost_estimate_sums_all_three_agents(self):
+    def test_cost_estimate_sums_all_four_agents(self):
         plan = self.plan(STRATEGIC_QUERY_LONG, "consultation")
         expected = (
             registry.AGENTS["cao"].cost_per_query_usd
             + registry.AGENTS["cmo"].cost_per_query_usd
             + registry.AGENTS["coo"].cost_per_query_usd
+            + registry.AGENTS["cto"].cost_per_query_usd
         )
-        self.assertAlmostEqual(expected, 0.025)
+        self.assertAlmostEqual(expected, 0.035)
         self.assertEqual(plan["cost_estimate"]["estimated_cost_usd"], round(expected, 4))
 
-    def test_token_estimate_is_4000_plus_4000_plus_2000_with_cto_excluded(self):
+    def test_token_estimate_is_4000_plus_4000_plus_2000_plus_the_ctos_800(self):
         plan = self.plan(STRATEGIC_QUERY_LONG, "consultation")
-        # The query asks for 4000 per agent; the registry caps the COO at 2000.
-        self.assertEqual(plan["cost_estimate"]["estimated_tokens"], 4000 + 4000 + 2000)
-        self.assertEqual(plan["cost_estimate"]["estimated_tokens"], 10_000)
+        # The query asks for 4000 per agent; the registry caps the COO at 2000 and the CTO at 800.
+        self.assertEqual(plan["cost_estimate"]["estimated_tokens"], 4000 + 4000 + 2000 + 800)
+        self.assertEqual(plan["cost_estimate"]["estimated_tokens"], 10_800)
 
-    def test_the_cto_is_withheld_and_the_notes_say_so(self):
-        plan = self.plan(STRATEGIC_QUERY_LONG, "consultation")
+    def test_the_cto_is_withheld_below_consultation_and_the_notes_say_so(self):
+        plan = self.plan(STRATEGIC_QUERY_LONG, "enterprise")
+        self.assertNotIn("cto", self.agents(plan))
         self.assertIn("cto", plan["tier_notes"])
-        self.assertIn("internal", plan["tier_notes"])
+        self.assertIn("consultation", plan["tier_notes"])
 
 
 class StrategicFreeTierRefusedTests(OrchestratorE2ETestCase):
@@ -256,7 +257,7 @@ class CostTrackerAccuracyTests(OrchestratorE2ETestCase):
         runs = [
             (FACTUAL_QUERY, "free"),                 # 0.001 (dr_aqua)
             (CODE_EDIT_QUERY, "internal"),           # 0.01 (cto)
-            (STRATEGIC_QUERY_LONG, "consultation"),  # 0.025 (cao + cmo + coo)
+            (STRATEGIC_QUERY_LONG, "consultation"),  # 0.035 (cao + cmo + coo + cto)
             (ANALYTICAL_QUERY, "enterprise"),        # 0.015 (cao + coo)
             (ANALYTICAL_QUERY, "pro"),               # 0.001 (dr_aqua, downgraded)
             (STRATEGIC_QUERY_SHORT, "free"),         # 0.0 (refused)
@@ -267,7 +268,7 @@ class CostTrackerAccuracyTests(OrchestratorE2ETestCase):
         self.assertEqual(len(tracker.orchestrations), len(runs))
         expected = round(sum(p["cost_estimate"]["estimated_cost_usd"] for p in plans), 4)
         self.assertEqual(tracker.get_total_spend(), expected)
-        self.assertEqual(tracker.get_total_spend(), 0.052)
+        self.assertEqual(tracker.get_total_spend(), 0.062)
 
     def test_total_spend_grows_by_exactly_each_estimate(self):
         tracker = self.orch.cost_tracker

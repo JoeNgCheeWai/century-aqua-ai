@@ -93,7 +93,9 @@ class FlagTests(unittest.TestCase):
     def test_the_gaussian_optimizer_and_scenario_modelling_are_off_by_the_owners_decision_and_not_set_in_render_yaml(self):
         for env in self.services.values():
             self.assertNotIn("ENABLE_GAUSSIAN_RAG_OPTIMIZATION", env)  # unset = off: the owner decided to turn it on himself (backlog B-082)
-            self.assertNotIn("ENABLE_SCENARIO_MODELING", env)
+            # ENABLE_SCENARIO_MODELING is DECLARED as "false" since the Tier 4 wiring (B-092: the dormant layers are listed so the owner can see and flip them in the dashboard). Declared false is still off:
+            # what this pins is the owner's decision that it is never ON in render.yaml, not that the name is absent.
+            self.assertIn(env.get("ENABLE_SCENARIO_MODELING"), (None, "false"))  # env maps each variable to its value
             self.assertNotIn("ORCHESTRATION_MEMORY_ARCHIVE", env)  # raw episodes are never archived unless the owner says so
 
     def test_the_orchestration_policy_layer_is_not_in_render_yaml_so_its_code_default_applies(self):

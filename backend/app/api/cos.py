@@ -22,6 +22,8 @@ AgentAuditLog as agent 'cos'. Phase 1 has no document search, no memory and no t
 THE CHIEF OF STAFF'S ORCHESTRATION (app/api/cos_gateway.py; ships OFF). Only when BOTH ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_COS are on (read on every request) does this endpoint ask the
 Chief of Staff for a PLAN ONLY first (``cos_gateway.prepare``), waiting at most PLAN_TIMEOUT_DECOMPOSING_SECONDS (90) for an ENTERPRISE or CONSULTATION caller, the only tiers that are decomposed, and
 PLAN_TIMEOUT_DEFAULT_SECONDS (10) for any other. The caller's tier is the optional body field ``user_tier``; left out it is "pro", so a request that does not state a tier is answered solo.
+  * CONSULTATION (Tier 4): such a request is NOT run inline. It is handed to the boardroom (api/boardroom.launch_session) and answered 202 {job_id}: the same pre-launch cost check, COO quality gate and CEO
+    approval as POST /api/boardroom. Enterprise keeps the inline escalation below.
   * The plan is a decomposition (two or more sub-tasks) AND the tier is enterprise or consultation: the request is ESCALATED to a full run, ``orchestrate_request(..., execute=True)``, the call
     POST /api/boardroom makes: the specialists in parallel on a Shared Context, then the synthesis. The synthesis is the answer. It is recorded as ONE AgentAuditLog row for agent 'cos'
     (each specialist records its own too).
@@ -40,11 +42,13 @@ import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.agents.chat_reply import strip_boilerplate, vetted_chat_reply
 from app.agents.cos_agent import AGENT_ID, DEFAULT_FLAT_COST_USD, MAX_CONTEXT_CHARS, get_cos_result, question_with_context, render_context
 from app.agents.model_tiers import ModelTier, tier_model
+from app.api import boardroom as boardroom_api
 from app.api import cos_gateway
 from app.api.security import require_actor, require_agent_active, require_cos_key
 from app.governance import audit
@@ -59,6 +63,7 @@ MAX_HISTORY = 40
 RATE_LIMIT_BUCKET = "cos"
 MAX_TIER_CHARS = 32  # the same bound as the other executives' user_tier
 
+GOVERNED_TIER = "consultation"  # Tier 4: a question from this tier is NEVER answered inline. It is handed to the boardroom (api/boardroom.py), which has the pre-launch cost check, the COO quality gate and the CEO's approval
 ESCALATION_TIERS = frozenset({"enterprise", "consultation"})  # the tiers that are decomposed (chief_of_staff.DECOMPOSE_TIERS) and synthesized (synthesizer.SYNTHESIS_TIERS)
 MIN_SUB_TASKS = 2  # a plan with fewer is one job: nothing to orchestrate
 PLAN_TIMEOUT_DECOMPOSING_SECONDS = 90.0  # the decomposer is a Sonnet call, often slower than the gateway's 10 s default (COS_TIMEOUT_SECONDS, which is not set in render.yaml)
@@ -126,6 +131,19 @@ async def _plan(asked: str, tier: str, history: list[dict[str, Any]], user_id: s
     except Exception as exc:  # includes asyncio.TimeoutError: the request is still answered, solo. Only the type is logged: the message can carry request data.
         logger.warning("AI_COS: the Chief of Staff plan could not be made (%s); answering solo", type(exc).__name__)
         return cos_gateway.Prepared(message=asked, tier=tier)
+
+
+async def _hand_to_boardroom(asked: str, user_id: str) -> JSONResponse:
+    """
+    Tier 4 GOVERNANCE (Doctrine 11.2): a consultation caller's decomposed question is not run inline. It is queued as a boardroom session (api/boardroom.launch_session: the same capacity limit and the
+    pre-launch cost check as POST /api/boardroom), and the COO quality gate and the CEO's approval follow there. Answers 202 {status, job_id, ...}: there is NO report in this response. The caller polls
+    GET /api/boardroom/{job_id} (the boardroom key and the same X-User-Id); the report exists only once the CEO approves it. RAISES HTTPException 422 (too long for a boardroom question), 429 or 402.
+    """
+    if len(asked) > boardroom_api.MAX_QUERY_CHARS:
+        raise HTTPException(status_code=422, detail=f"A consultation question may be at most {boardroom_api.MAX_QUERY_CHARS} characters (the boardroom's limit), context included.")
+    job = await boardroom_api.launch_session(asked, user_id)
+    return JSONResponse(status_code=202, content={"status": job.status, "job_id": job.job_id, "governed_by": "boardroom", "poll": f"/api/boardroom/{job.job_id}",
+                                                  "note": "Consultation questions run as a boardroom session: the COO checks the report and the CEO approves it before anyone can read it. This response carries no report."})
 
 
 async def _orchestrated(query: str, asked: str, tier: str, history: list[dict[str, Any]], user_id: str, started: float, *, context_supplied: bool) -> COSResponse | None:
@@ -203,6 +221,8 @@ async def cos(
         # the CoS answers solo, as before. The plan is made from the question as the CoS will be asked it (with the caller's context block, when there is one) and the whole history sent.
         prepared = await _plan(asked, cos_gateway.effective_tier(request.user_tier), history, user_id)
         if _should_escalate(prepared):
+            if prepared.tier == GOVERNED_TIER:  # Tier 4: governed like POST /api/boardroom, never answered inline
+                return await _hand_to_boardroom(asked, user_id)
             orchestrated = await _orchestrated(query, asked, prepared.tier, history, user_id, started, context_supplied=bool(context_text))
             if orchestrated is not None:
                 return orchestrated
@@ -219,6 +239,9 @@ async def cos(
             model=result.model,
             executionMeta=result.execution_meta,
         )
+    except HTTPException:  # the boardroom's own refusals (402 over budget, 429 busy) and the 422 above reach the caller as they are, not as a 502
+        cos_limiter.refund(RATE_LIMIT_BUCKET)  # nothing ran, so no slot is charged
+        raise
     except Exception as exc:
         cos_limiter.refund(RATE_LIMIT_BUCKET)  # no answer was given, so no slot is charged
         # Do not log message content: the founder's questions may be sensitive.

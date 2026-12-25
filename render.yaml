@@ -127,6 +127,21 @@ services:
       # Tier 2 (Qwen) and Tier 3 (Claude) stay OFF until the Qwen base URL, model id and prices are verified (backlog B-017); with them off the screen is exactly Tier 1 + Tier 4.
       - key: ENABLE_IMMUNE_SYSTEM
         value: "true"
+      # TIER 4 BOARDROOM LAYERS (SYSTEM_MANUAL 5.6 and 10.5). Every one is built, tested and OFF: set it to "true" in the STAGING dashboard first, run one boardroom question, read the result, then production.
+      # Read on every call, so a dashboard change takes effect at once. Each one adds model calls (and cost) to a boardroom session; none changes the tier gate, the COO quality gate or the CEO approval.
+      - key: ENABLE_CONFLICT_DETECTION
+        value: "false"  # a Haiku check for contradictions between the executives; a "## Conflict Analysis" section in the synthesis
+      - key: ENABLE_SCENARIO_MODELING
+        value: "false"  # a what-if model (one Haiku and one Sonnet call) for a question that reads as a what-if; a "## Scenario Analysis" section
+      - key: ENABLE_CONSCIOUS_LAYER
+        value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
+      - key: ENABLE_STRATEGIC_LAYER
+        value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      # Pre-launch cost check for POST /api/boardroom and for a consultation question to POST /api/cos: with the switch on, a session ESTIMATED over BOARDROOM_MAX_COST dollars is refused with HTTP 402 before any model call.
+      - key: ENABLE_ORCHESTRATION_COST_TRACKING
+        value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
+      - key: BOARDROOM_MAX_COST
+        value: "5.00"  # dollars one session may be estimated to cost (an estimate from provisional allowances, not an invoice)
       - key: ENABLE_QWEN_ROUTING
         value: "false"
       - key: ENABLE_CLAUDE_ROUTING
@@ -266,6 +281,21 @@ services:
         sync: false
       - key: ENABLE_IMMUNE_SYSTEM
         value: "true"
+      # TIER 4 BOARDROOM LAYERS (SYSTEM_MANUAL 5.6 and 10.5). Every one is built, tested and OFF: set it to "true" in the STAGING dashboard first, run one boardroom question, read the result, then production.
+      # Read on every call, so a dashboard change takes effect at once. Each one adds model calls (and cost) to a boardroom session; none changes the tier gate, the COO quality gate or the CEO approval.
+      - key: ENABLE_CONFLICT_DETECTION
+        value: "false"  # a Haiku check for contradictions between the executives; a "## Conflict Analysis" section in the synthesis
+      - key: ENABLE_SCENARIO_MODELING
+        value: "false"  # a what-if model (one Haiku and one Sonnet call) for a question that reads as a what-if; a "## Scenario Analysis" section
+      - key: ENABLE_CONSCIOUS_LAYER
+        value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
+      - key: ENABLE_STRATEGIC_LAYER
+        value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      # Pre-launch cost check for POST /api/boardroom and for a consultation question to POST /api/cos: with the switch on, a session ESTIMATED over BOARDROOM_MAX_COST dollars is refused with HTTP 402 before any model call.
+      - key: ENABLE_ORCHESTRATION_COST_TRACKING
+        value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
+      - key: BOARDROOM_MAX_COST
+        value: "5.00"  # dollars one session may be estimated to cost (an estimate from provisional allowances, not an invoice)
       - key: ENABLE_QWEN_ROUTING
         value: "false"
       - key: ENABLE_CLAUDE_ROUTING

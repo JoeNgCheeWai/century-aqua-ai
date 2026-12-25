@@ -99,7 +99,9 @@ MISS_STEP = 0.10  # a MEASURED miss is stronger evidence than a person's reactio
 CONFIRMED_AT = 0.5  # an accuracy at or above this means the claim held
 MAX_OPEN_PREDICTIONS = 200
 KEEP_RESOLVED = 200
-MAX_RESOLUTION_DAYS = 730
+MAX_RESOLUTION_DAYS = 730  # the horizon for every tier that is not in LONG_HORIZON_TIERS (and for a call that names no tier)
+MAX_RESOLUTION_DAYS_LONG = 3650  # Tier 4 (Doctrine 11.2): 5 to 10 year forecasting, so a strategic forecast can be filed with a resolution date up to ten years out
+LONG_HORIZON_TIERS = frozenset({"consultation", "internal"})  # consultation is Tier 4; internal is the founder's own console, above it (it may do what consultation may). Enterprise keeps 730 days
 EXPIRE_AFTER_DAYS = 60
 MAX_PER_CYCLE = 100
 MAX_CLAIM_CHARS = 200
@@ -207,6 +209,11 @@ def apply_component(entry: Any, *, reception: float | None = None, prediction: f
 def tier_allowed(tier: Any) -> bool:
     """True for the tiers that get full memory consolidation and epistemic calibration. An unknown tier is 'free' (never allowed)."""
     return normalize_tier(tier) in FULL_MEMORY_TIERS
+
+
+def max_resolution_days(tier: Any = None) -> int:
+    """How many days ahead a prediction may be resolved for this tier: MAX_RESOLUTION_DAYS_LONG (3650) for consultation and internal, MAX_RESOLUTION_DAYS (730) for anyone else, an unknown tier and no tier at all."""
+    return MAX_RESOLUTION_DAYS_LONG if normalize_tier(tier) in LONG_HORIZON_TIERS else MAX_RESOLUTION_DAYS
 
 
 def prediction_tier_allowed(tier: Any) -> bool:
@@ -573,7 +580,7 @@ class MemoryController:
         """
         Store a prediction with a RESOLUTION DATE and a MEASURABLE outcome. ``predicted`` is a bool, a number (then ``tolerance``, an absolute error > 0, is required) or a short label;
         ``metric`` ({kind, parameter, site?}) says which FarmRecord resolves it (omit it when a person will supply the outcome); ``source_id`` is the knowledge source whose weight the
-        result will move. Raises MemoryControlError for a bad argument, a tier below Enterprise, a date that is not in the future (or is over MAX_RESOLUTION_DAYS away) or a full queue.
+        result will move. Raises MemoryControlError for a bad argument, a tier below Enterprise, a date that is not in the future (or is further away than max_resolution_days(tier): 730 days, 3650 for consultation and internal) or a full queue.
         Returns the id. In SHADOW mode nothing is stored (the id has a 'shadow-' prefix); in OFF mode it raises.
 
         A THRESHOLD prediction ("Ammonia < 1.0 mg/L") passes ``condition`` ({operator, threshold, unit?}) and ``predicted`` True (or None): the stored prediction is "this will hold" and
@@ -589,8 +596,9 @@ class MemoryController:
         who, text, source = _text(user_id), _text(claim, MAX_CLAIM_CHARS), _text(source_id)
         if not who or not text or not source:
             raise MemoryControlError("a prediction needs a user, a claim and the source it rests on")
-        if due is None or due <= moment or due > moment + timedelta(days=MAX_RESOLUTION_DAYS):
-            raise MemoryControlError(f"the resolution date must be in the future and within {MAX_RESOLUTION_DAYS} days")
+        horizon = max_resolution_days(tier)
+        if due is None or due <= moment or due > moment + timedelta(days=horizon):
+            raise MemoryControlError(f"the resolution date must be in the future and within {horizon} days")
         checked_condition = _valid_condition(condition) if condition is not None else None
         if condition is not None and checked_condition is None:
             raise MemoryControlError("the condition needs an operator (<, <=, > or >=) and a numeric threshold")

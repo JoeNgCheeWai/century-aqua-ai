@@ -63,13 +63,14 @@ class TierEnforcementTests(unittest.TestCase):
         q = "5-year viability of a RAS farm"
         self.assertEqual(self.plan(q, "pro"), [])  # the CAO is required and needs enterprise: refused
         self.assertEqual(self.plan(q, "enterprise"), ["cao", "coo"])
-        self.assertEqual(self.plan(q, "consultation"), ["cao", "cmo", "coo"])
+        self.assertEqual(self.plan(q, "consultation"), ["cao", "cmo", "coo", "cto"])  # the CTO joined at consultation (Tier 4: the full executive team)
         self.assertEqual(self.plan(q, "internal"), ["cao", "cmo", "coo", "cto"])
 
-    def test_code_edits_reach_the_cto_only_at_the_internal_tier(self):
-        self.assertEqual(self.plan("refactor this script", "internal"), ["cto"])
-        for tier in ("free", "pro", "enterprise", "consultation"):
-            self.assertEqual(self.plan("refactor this script", tier), ["dr_aqua"])
+    def test_code_edits_reach_the_cto_from_the_consultation_tier_up(self):
+        for tier in ("consultation", "internal"):
+            self.assertEqual(self.plan("refactor this script", tier), ["cto"], tier)
+        for tier in ("free", "pro", "enterprise"):
+            self.assertEqual(self.plan("refactor this script", tier), ["dr_aqua"], tier)
 
     def test_the_decision_comes_from_the_registry_not_from_a_copy(self):
         q = "5-year viability of a RAS farm"
