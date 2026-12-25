@@ -37,6 +37,14 @@ synthesizer and (through llm_cache.create) every specialist call are recorded wi
 ledger bound (the switch off, or any call made outside a run) record_response does nothing and returns 0.0. NOT recorded: calls that do not go through those four places (the conflict detector,
 the scenario modeller, the Conscious Layer, the immune screen) and a call that failed before a reply (a timed-out call may still have been billed).
 
+PER SUB-TASK (Doctrine 1.3, Law 3). parallel_executor wraps each specialist's answer in ``sub_task_scope(sub_task_id, agent)``, so every call a sub-task makes (through llm_cache.create) is filed
+under that sub-task as well as under its phase: ``get_breakdown()['by_sub_task']`` is {sub_task_id: {agent, calls, tokens_in, tokens_out, cost_usd, unpriced_calls}} for the tagged calls only (the
+router, decomposer and synthesizer are not a sub-task's). It is the SAME ledger, so the parallel sub-tasks accumulate into one total whatever thread or task made the call.
+
+THE PLAN'S ESTIMATE. ``estimate_plan_cost(sub_tasks)`` prices a PROPOSED plan before anything runs, from PROVISIONAL planning allowances (the ESTIMATE_* constants below: not measured). The Chief
+of Staff stores it on the ledger (``set_plan_estimate``) when it writes the ``plan_created`` audit row (``set_plan_audit_id``), so the breakdown carries the estimate, the audit id and the
+actuals together and the estimate can be checked against what the run really cost.
+
 HONEST LIMITS. Every figure is an ESTIMATE, not an invoice. The prices in PRICING are typed by hand: no code checks them against a provider's price list, and they are by TIER, not by exact model id
 (a HAIKU_MODEL or SONNET_MODEL override to another id is still priced as claude-haiku-5-5 / claude-sonnet-5-5). They are NOT the figures cost_governance (a flat per-check price for the immune screen's
 Haiku) and qwen_client (the screen's Qwen) use, and those two are left alone, so the same call can be priced differently there. Cache reads are charged at the full input rate (an overstatement) and
@@ -46,6 +54,7 @@ cache writes get no write premium (an understatement, if the provider charges on
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import math
 import os
@@ -64,6 +73,7 @@ PHASES = (ROUTER, DECOMPOSER, SPECIALIST, SYNTHESIZER)
 MILLION = 1_000_000
 DECIMALS = 8  # dollars are rounded to eight places, as cost_governance does
 MAX_RUN_ID_CHARS = 64
+MAX_TAG_CHARS = 32  # a sub-task id or an agent id kept on a recorded call
 
 # Centralized pricing for current models (Dec 2026), US dollars per million tokens. Typed by hand from the owner's table of 2026-12-17: no code checks it against a provider's price list, so
 # update it here when a price list changes. Qwen's figure is a PLACEHOLDER (the same as qwen_client.py's, which says it is not read from a price list).
@@ -116,6 +126,89 @@ def _roll(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "cost_usd": round(math.fsum(r["cost_usd"] for r in rows), DECIMALS), "unpriced_calls": sum(1 for r in rows if not r["priced"])}
 
 
+def _tag(value: Any) -> str | None:
+    """A sub-task id or an agent id kept on a call: text, trimmed and cut, or None."""
+    text = value.strip()[:MAX_TAG_CHARS] if isinstance(value, str) else ""
+    return text or None
+
+
+# ---------------------------------------------------------------------------------------------------- the estimate of a PROPOSED plan
+# PROVISIONAL planning allowances (not measured: tune them from the plan_created rows against the real cost of the same runs). A specialist is priced as Sonnet (every specialist's default
+# model is claude-sonnet-5-5) except the ones listed in ESTIMATE_HAIKU_AGENTS; the estimate is an EXPECTED cost, not a ceiling (see estimate_plan_cost).
+ESTIMATE_INPUT_TOKENS_PER_SUB_TASK = 4000  # the constitution (about 900 tokens), the role prompt, the instruction and the library excerpts of ONE specialist call
+ESTIMATE_UPSTREAM_TOKENS = 1000  # one dependency's answer handed on (parallel_executor.MAX_UPSTREAM_CHARS is 4000 characters)
+ESTIMATE_DEFAULT_OUTPUT_TOKENS = 2500  # a sub-task that names no output size (parallel_executor.DEFAULT_MAX_OUTPUT_TOKENS)
+ESTIMATE_MAX_OUTPUT_TOKENS = 8000  # no sub-task is estimated above this, whatever a caller asked for
+ESTIMATE_MAX_SUB_TASKS = 5  # the executor's limit (parallel_executor.MAX_SUB_TASKS): more are skipped, not priced
+ESTIMATE_MAX_UPSTREAM = 4
+ESTIMATE_SYNTH_OVERHEAD_TOKENS = 1500  # the synthesizer's own prompt and framing, on top of the answers it reads
+ESTIMATE_SYNTH_OUTPUT_TOKENS = 4096  # synthesizer.SYNTH_MAX_TOKENS
+ESTIMATE_SYNTH_MIN_SUB_TASKS = 2  # synthesizer.MIN_FINDINGS_TO_SYNTHESIZE
+ESTIMATE_HAIKU_AGENTS = frozenset({"dr_aqua"})
+ESTIMATE_BASIS = ("An EXPECTED cost from provisional planning allowances, not a measured price and not a ceiling: each specialist is priced at its sub-task's output size and a fixed input allowance. "
+                  "The router and decomposer are already in spent_usd. Estimates only, not an invoice.")
+
+
+def _whole(value: Any, low: int, high: int, default: int) -> int:
+    """A whole number within [low, high]; the default for anything else (a bool, a float, text)."""
+    return min(high, max(low, value)) if isinstance(value, int) and not isinstance(value, bool) else default
+
+
+def _money(value: Any) -> float:
+    return round(float(value), DECIMALS) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0 else 0.0
+
+
+def _estimate_rows(sub_tasks: Any) -> tuple[list[dict[str, Any]], int]:
+    """(one priced row per usable sub-task, how many were skipped). NEVER RAISES."""
+    rows: list[dict[str, Any]] = []
+    skipped = 0
+    try:
+        items = list(sub_tasks) if isinstance(sub_tasks, (list, tuple)) else []
+        for index, item in enumerate(items, 1):
+            agent = _tag((item.get("assigned_agent") or item.get("agent")) if isinstance(item, dict) else None)
+            if agent is None or len(rows) >= ESTIMATE_MAX_SUB_TASKS:
+                skipped += 1
+                continue
+            constraints = item.get("constraints") if isinstance(item.get("constraints"), dict) else {}
+            out = _whole(constraints.get("max_output_tokens", item.get("max_output_tokens")), 1, ESTIMATE_MAX_OUTPUT_TOKENS, ESTIMATE_DEFAULT_OUTPUT_TOKENS)
+            deps = item.get("dependencies", item.get("depends_on"))
+            upstream = len(deps) if isinstance(deps, (list, tuple)) else 0
+            tin = ESTIMATE_INPUT_TOKENS_PER_SUB_TASK + ESTIMATE_UPSTREAM_TOKENS * min(upstream, ESTIMATE_MAX_UPSTREAM)
+            model = HAIKU if agent in ESTIMATE_HAIKU_AGENTS else SONNET
+            cost, _ = price_call(model, tin, out)
+            rows.append({"sub_task_id": _tag(item.get("sub_task_id")) or f"st-{index}", "agent": agent, "model": model, "tokens_in": tin, "tokens_out": out, "cost_usd": round(cost, DECIMALS)})
+    except Exception as exc:  # a malformed plan costs the estimate its rows, never the caller an error; only the type is logged
+        logger.error("orchestration_ledger: a plan could not be estimated (%s)", type(exc).__name__)
+        return [], skipped + 1
+    return rows, skipped
+
+
+def estimate_plan_cost(sub_tasks: Any, *, synthesize: bool = False, spent_usd: Any = 0.0, tier: Any = None) -> dict[str, Any]:
+    """
+    The ESTIMATED dollars of a PROPOSED plan, priced from the ESTIMATE_* allowances above with the same PRICING table the ledger records real calls with. Pure: no model, no database, no
+    ledger needed. ``sub_tasks`` is the plan's list (items with ``assigned_agent`` or ``agent``, optional ``constraints.max_output_tokens`` or ``max_output_tokens``, optional ``dependencies``);
+    an item with no usable agent, and any past ESTIMATE_MAX_SUB_TASKS, is counted in ``skipped`` and priced at 0. ``synthesize`` adds one synthesis when there are two or more sub-tasks.
+    ``spent_usd`` is what the run has already cost (the router and decomposer), so ``projected_run_usd`` is the whole run. NEVER RAISES.
+    Returns {basis, tier, sub_tasks: [{sub_task_id, agent, model, tokens_in, tokens_out, cost_usd}], sub_task_count, skipped, synthesis, specialists_usd, synthesis_usd, total_usd, spent_usd,
+    projected_run_usd, tokens_in, tokens_out, tokens_total, pricing_note}.
+    """
+    rows, skipped = _estimate_rows(sub_tasks)
+    synthesis = None
+    if synthesize is True and len(rows) >= ESTIMATE_SYNTH_MIN_SUB_TASKS:
+        tin = ESTIMATE_SYNTH_OVERHEAD_TOKENS + sum(r["tokens_out"] for r in rows)
+        cost, _ = price_call(SONNET, tin, ESTIMATE_SYNTH_OUTPUT_TOKENS)
+        synthesis = {"model": SONNET, "tokens_in": tin, "tokens_out": ESTIMATE_SYNTH_OUTPUT_TOKENS, "cost_usd": round(cost, DECIMALS)}
+    specialists = round(math.fsum(r["cost_usd"] for r in rows), DECIMALS)
+    synth_usd = synthesis["cost_usd"] if synthesis else 0.0
+    spent = _money(spent_usd)
+    tokens_in = sum(r["tokens_in"] for r in rows) + (synthesis["tokens_in"] if synthesis else 0)
+    tokens_out = sum(r["tokens_out"] for r in rows) + (synthesis["tokens_out"] if synthesis else 0)
+    return {"basis": ESTIMATE_BASIS, "tier": tier.strip().lower() if isinstance(tier, str) and tier.strip() else None, "sub_tasks": rows, "sub_task_count": len(rows), "skipped": skipped,
+            "synthesis": synthesis, "specialists_usd": specialists, "synthesis_usd": synth_usd, "total_usd": round(specialists + synth_usd, DECIMALS), "spent_usd": spent,
+            "projected_run_usd": round(spent + specialists + synth_usd, DECIMALS), "tokens_in": tokens_in, "tokens_out": tokens_out, "tokens_total": tokens_in + tokens_out,
+            "pricing_note": PRICING_NOTE}
+
+
 class OrchestrationLedger:
     """One orchestration run's calls and what they cost. In memory; see the module note for what it does and does not do."""
 
@@ -125,6 +218,8 @@ class OrchestrationLedger:
         self._calls: list[dict[str, Any]] = []
         self._rejected = 0
         self._warned: set[str] = set()
+        self._plan_estimate: dict[str, Any] | None = None  # the plan's estimate, set by the Chief of Staff when it writes the plan_created row
+        self._plan_audit_id: str | None = None  # that row's id (None: no database, or the write failed)
 
     def record_call(self, model: str, phase: str, tokens_in: int, tokens_out: int) -> float:
         """
@@ -142,8 +237,10 @@ class OrchestrationLedger:
             return 0.0
         cost, priced = price_call(name, tin, tout)
         warn = False
+        scope = _SUB_TASK.get()  # (sub_task_id, agent) when parallel_executor bound one for this sub-task, else None
         with self._lock:
-            self._calls.append({"model": name, "phase": step, "tokens_in": tin, "tokens_out": tout, "cost_usd": cost, "priced": priced})
+            self._calls.append({"model": name, "phase": step, "tokens_in": tin, "tokens_out": tout, "cost_usd": cost, "priced": priced,
+                                "sub_task": scope[0] if scope else None, "agent": scope[1] if scope else None})
             if not priced and name not in self._warned:
                 self._warned.add(name)
                 warn = True
@@ -169,6 +266,12 @@ class OrchestrationLedger:
             used = {c["model"] for c in calls if c["phase"] == phase}
             if used:
                 by_phase_model[phase] = {m: _roll([c for c in calls if c["phase"] == phase and c["model"] == m]) for m in MODELS if m in used}
+        by_sub_task: dict[str, Any] = {}
+        for sub_task in dict.fromkeys(c["sub_task"] for c in calls if c.get("sub_task")):
+            rows = [c for c in calls if c.get("sub_task") == sub_task]
+            by_sub_task[sub_task] = {"agent": rows[0].get("agent"), **_roll(rows)}
+        with self._lock:
+            estimate, audit_id = copy.deepcopy(self._plan_estimate), self._plan_audit_id
         return {
             "run_id": self.run_id,
             "calls": len(calls),
@@ -176,10 +279,29 @@ class OrchestrationLedger:
             "by_phase": {p: _roll([c for c in calls if c["phase"] == p]) for p in PHASES},
             "by_model": {m: _roll([c for c in calls if c["model"] == m]) for m in MODELS},
             "by_phase_model": by_phase_model,
+            "by_sub_task": by_sub_task,
+            "plan_estimate": estimate,
+            "plan_audit_id": audit_id,
             "unpriced_models": sorted({c["model"] for c in calls if not c["priced"]}),
             "rejected_calls": rejected,
             "pricing_note": PRICING_NOTE,
         }
+
+    def set_plan_estimate(self, estimate: Any) -> None:
+        """Keep the plan's estimate (see estimate_plan_cost) beside the actuals. Only a dict is kept. NEVER RAISES."""
+        with self._lock:
+            self._plan_estimate = copy.deepcopy(estimate) if isinstance(estimate, dict) else None
+
+    def set_plan_audit_id(self, audit_id: Any) -> None:
+        """Keep the id of the ``plan_created`` audit row, as text (None when it was not written). NEVER RAISES."""
+        with self._lock:
+            self._plan_audit_id = str(audit_id)[:MAX_RUN_ID_CHARS] if audit_id is not None and str(audit_id).strip() else None
+
+    def get_remaining_budget(self, budget_usd: Any) -> float | None:
+        """``budget_usd`` minus what this run has spent so far (never below 0.0), or None when the budget is not a number of dollars, 0 or more. NEVER RAISES."""
+        if not (isinstance(budget_usd, (int, float)) and not isinstance(budget_usd, bool) and math.isfinite(budget_usd) and budget_usd >= 0):
+            return None
+        return round(max(0.0, budget_usd - self.get_total_cost()), DECIMALS)
 
     def reset(self) -> None:
         """Clear every recorded call, the rejected count and the unpriced warnings, for a new run. The run id is kept."""
@@ -187,6 +309,8 @@ class OrchestrationLedger:
             self._calls.clear()
             self._rejected = 0
             self._warned.clear()
+            self._plan_estimate = None
+            self._plan_audit_id = None
 
     def sync_to_governor(self, models_to_sync: list[str] | None = None) -> None:
         """
@@ -198,6 +322,22 @@ class OrchestrationLedger:
 
 # ---------------------------------------------------------------------------------------------------- the ledger of the current run
 _CURRENT: ContextVar[OrchestrationLedger | None] = ContextVar("orchestration_ledger", default=None)
+
+
+_SUB_TASK: ContextVar[tuple[str, str | None] | None] = ContextVar("orchestration_sub_task", default=None)
+
+
+@contextlib.contextmanager
+def sub_task_scope(sub_task_id: Any, agent: Any = None) -> Iterator[None]:
+    """Tag every call recorded inside the ``with`` block (in this context, so inside the asyncio task of ONE sub-task) with that sub-task's id and agent, then restore the previous tag. With no
+    usable id it tags nothing. A pure label: it records nothing itself, so with no ledger bound it does nothing at all."""
+    sid = _tag(sub_task_id)
+    token = _SUB_TASK.set((sid, _tag(agent))) if sid else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _SUB_TASK.reset(token)
 
 
 def current_ledger() -> OrchestrationLedger | None:
