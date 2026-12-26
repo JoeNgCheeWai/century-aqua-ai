@@ -33,6 +33,7 @@ from anthropic import AsyncAnthropic
 from app.agents import cto_tools, exec_checks, exec_retrieval, exec_tools, image_tool, language_guard, operational_approval, tools as github_tools
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
+from app.agents import specialist_debug
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
@@ -337,8 +338,10 @@ async def get_cmo_result(
                                                                       user_id=user_id, **({"user_tier": user_tier} if user_tier else {}))
     else:  # a review of another executive's recommendation: no tools, exactly as before
         log_tools_available([])
-        response = await llm_cache.create(
+        response = await specialist_debug.logged_create(
+            "cmo",
             _get_client(),
+            call="review-no-tools",
             model=model_id,
             max_tokens=CMO_MAX_TOKENS,
             system=system,

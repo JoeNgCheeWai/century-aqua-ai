@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.agents import execution_plan as plan_rules
+from app.agents import specialist_debug  # the [CAO/COO/CMO DEBUG] diagnostic lines: logging only, see that module
 from app.agents import coo_emergency_tools, coo_tools, cto_tools, doc_review_tools, internal_rag_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
 from app.governance import admin_store, db, farm_records, operations_log
 from app.memory import controller as memory_controller
@@ -502,7 +503,7 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     """
     outcome = ExecOutcome(role, user_tier=user_tier, user_id=user_id or "", rag_sources=list(rag_sources or []))
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
-        return await llm_cache.create(client, model=model, max_tokens=max_tokens, system=system, messages=list(messages), **specialist_thinking_kwargs(model)), outcome
+        return await specialist_debug.logged_create(role, client, call="no-tools", model=model, max_tokens=max_tokens, system=system, messages=list(messages), **specialist_thinking_kwargs(model)), outcome
 
     predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
     modelling = scenario_modeler.tool_offered(role, user_tier)  # [] unless ENABLE_SCENARIO_MODELING is on and this role and tier may run a what-if model
@@ -521,7 +522,8 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     removed_note = f" (removed by the orchestration plan: {outcome.plan_tools_removed})" if outcome.plan_tools_removed else ""
     log_tools_available(role, [t["name"] for t in extra_tools or []], log_suffix + (" (prediction tracking on)" if predictive else "") + removed_note)
     convo = list(messages)
-    response = await llm_cache.create(client, messages=convo, **common)
+    create = specialist_debug.creator(role)  # llm_cache.create plus one diagnostic line per call, labelled initial / tool-round-N / final-tools-off
+    response = await create(client, messages=convo, **common)
     for _ in range(MAX_TOOL_ROUNDS):
         if response.stop_reason != "tool_use":
             return response, outcome
@@ -541,10 +543,10 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
         if not results:
             return response, outcome
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": results}]
-        response = await llm_cache.create(client, messages=convo, **common)
+        response = await create(client, messages=convo, **common)
     if response.stop_reason == "tool_use":
         pending = [{"type": "tool_result", "tool_use_id": b.id, "is_error": True, "content": "Tool limit reached. Write your final answer now."}
                    for b in response.content if getattr(b, "type", None) == "tool_use"]
         convo = [*convo, {"role": "assistant", "content": response.content}, {"role": "user", "content": pending}]
-        response = await llm_cache.create(client, messages=convo, tool_choice={"type": "none"}, **common)
+        response = await create(client, messages=convo, tool_choice={"type": "none"}, **common)
     return response, outcome
