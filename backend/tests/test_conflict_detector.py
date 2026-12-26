@@ -14,6 +14,8 @@ No network, no database, no real model: the Haiku client is a scripted fake that
   * the records, the on/off switch, the data fences and that the model is the Haiku TIER (through model_tiers, never a hard-coded id).
 """
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -164,6 +166,62 @@ class ClaimExtractionTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cd.extract_claims(CAO_TEXT, "cao", client=fake)
 
+
+
+class TheDebugLineTests(unittest.TestCase):
+    """``[CONFLICT DEBUG]``: one line per Haiku call (stop_reason, usage, thinking_tokens, seconds), so "the claims of cao could not be read from the model's reply" can be told apart from
+    a reply cut off at EXTRACT_MAX_TOKENS. LOGGING ONLY."""
+
+    def run_detection(self, fake, **kwargs):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertLogs("app.orchestration.conflict_detector", level="WARNING") if kwargs.pop("warns", False) else contextlib.nullcontext():
+            claims = cd.extract_claims(CAO_TEXT, "cao", client=fake)
+        return claims, [line for line in out.getvalue().splitlines() if "[CONFLICT DEBUG]" in line]
+
+    def test_an_extraction_prints_one_line_with_the_stop_reason_usage_and_seconds(self):
+        fake = FakeHaiku(extractions={"cao": CAO_CLAIMS})
+        _, lines = self.run_detection(fake)
+        self.assertEqual(len(lines), 1, lines)
+        for needle in ("Response complete.", "stop_reason=end_turn", "usage=", "thinking_tokens=", "call=extract-claims:cao", f"model={tier_model('haiku')}", f"max_tokens={cd.EXTRACT_MAX_TOKENS}", "seconds="):
+            self.assertIn(needle, lines[0], needle)
+
+    def test_a_reply_cut_off_at_the_token_cap_shows_max_tokens_beside_the_unreadable_warning(self):
+        class Cut(FakeHaiku):
+            def _create(self, **kwargs):
+                response = super()._create(**kwargs)
+                response.stop_reason = "max_tokens"
+                response.usage = SimpleNamespace(input_tokens=900, output_tokens=cd.EXTRACT_MAX_TOKENS, output_tokens_details=SimpleNamespace(thinking_tokens=0))
+                return response
+
+        claims, lines = self.run_detection(Cut(extractions={"cao": '{"claims": [{"type": "fact", "content": "cut off here'}), warns=True)
+        self.assertEqual(claims, [])
+        self.assertIn("stop_reason=max_tokens", lines[0])
+        self.assertIn(f"output_tokens={cd.EXTRACT_MAX_TOKENS}", lines[0])
+
+    def test_a_comparison_is_labelled_too_and_a_failure_prints_the_exception_type_only(self):
+        fake = FakeHaiku(comparisons={frozenset({"cao", "cmo"}): reply(conflicts=[])})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cd.compare_claims([claim("cao")], [claim("cmo")], client=fake)
+        self.assertIn("call=compare-claims", out.getvalue())
+        failing = FakeHaiku(extractions={"cao": RuntimeError("SECRET-DETAIL-777")})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(RuntimeError):
+            cd.extract_claims(CAO_TEXT, "cao", client=failing)
+        self.assertIn("[CONFLICT DEBUG] Call failed: RuntimeError", out.getvalue())
+        self.assertNotIn("SECRET-DETAIL-777", out.getvalue())
+
+    def test_the_line_never_contains_the_answer_or_the_claims(self):
+        _, lines = self.run_detection(FakeHaiku(extractions={"cao": CAO_CLAIMS}))
+        for forbidden in ("Marine tilapia", "salinity", "Expand to brackish"):
+            self.assertNotIn(forbidden, lines[0], forbidden)
+
+    def test_a_diagnostic_that_breaks_never_costs_the_check_and_the_request_is_unchanged(self):
+        fake = FakeHaiku(extractions={"cao": CAO_CLAIMS})
+        with mock.patch.object(cd.specialist_debug, "response_line", side_effect=RuntimeError("diagnostic broke")), contextlib.redirect_stdout(io.StringIO()):
+            claims = cd.extract_claims(CAO_TEXT, "cao", client=fake)
+        self.assertEqual(len(claims), 2)
+        self.assertEqual(set(fake.calls[0][2]) - {"model", "max_tokens", "system", "messages", "thinking"}, set())  # no label leaked into the request
 
 
 class WhatTheLiveRunsTaughtTests(unittest.TestCase):
