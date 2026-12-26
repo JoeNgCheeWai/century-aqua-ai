@@ -29,10 +29,12 @@ import json
 import logging
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from typing import Any
 
+from app.agents import specialist_debug
 from app.agents.model_tiers import tier_model
 from app.models.conflict import CLAIM_TYPES, SEVERITIES, Claim, Conflict, ConflictReport
 
@@ -121,8 +123,12 @@ def strip_boilerplate(text: str) -> str:
     return body.strip()
 
 
-def _ask(system: str, prompt: str, max_tokens: int, client: Any) -> str:
-    """ONE Haiku call -> its text. RAISES on an API error (the callers count it as a failed check)."""
+def _ask(system: str, prompt: str, max_tokens: int, client: Any, call: str = "ask") -> str:
+    """
+    ONE Haiku call -> its text. RAISES on an API error (the callers count it as a failed check).
+    It prints one ``[CONFLICT DEBUG]`` line per call (stop_reason, usage, thinking_tokens, seconds: the same line the specialists print, specialist_debug.response_line), because
+    "the claims of cao could not be read from the model's reply" cannot otherwise be told apart from a reply cut off at EXTRACT_MAX_TOKENS. LOGGING ONLY: the request and the result are unchanged.
+    """
     params: dict[str, Any] = {"model": tier_model(TIER), "max_tokens": max_tokens, "system": system, "messages": [{"role": "user", "content": prompt}]}
     try:
         from app.orchestration.llm_executor import thinking_for  # the measured per-model thinking setting (a wrong value is a 400)
@@ -132,7 +138,19 @@ def _ask(system: str, prompt: str, max_tokens: int, client: Any) -> str:
             params["thinking"] = thinking
     except Exception as exc:
         logger.warning("conflict_detector: no thinking setting (%s); sending none", type(exc).__name__)
-    response = client.messages.create(**params)
+    started = time.perf_counter()
+    try:
+        response = client.messages.create(**params)
+    except BaseException as exc:
+        try:
+            print(specialist_debug.failure_line("conflict", exc, call=call, params=params, seconds=time.perf_counter() - started), flush=True)
+        except Exception:
+            pass
+        raise
+    try:
+        print(specialist_debug.response_line("conflict", response, call=call, params=params, seconds=time.perf_counter() - started), flush=True)
+    except Exception:  # a diagnostic must never cost the check
+        pass
     return "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
 
 
@@ -186,7 +204,7 @@ def extract_claims(agent_response: str, agent_role: str, *, client: Any = None) 
     if not text or not role:  # an answer that is only a footer or a notice has nothing to extract: no model call
         return []
     prompt = f"The specialist's role: {_clean(role.upper())}\nThe specialist's answer:\n<<<ANSWER\n{_clean(text[:MAX_RESPONSE_CHARS])}\nANSWER>>>"
-    data = _parse_json(_ask(_EXTRACT_SYSTEM, prompt, EXTRACT_MAX_TOKENS, client or _get_client()))
+    data = _parse_json(_ask(_EXTRACT_SYSTEM, prompt, EXTRACT_MAX_TOKENS, client or _get_client(), call=f"extract-claims:{role}"))
     entries = data.get("claims") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         logger.warning("conflict_detector: the claims of %s could not be read from the model's reply", role)
@@ -246,7 +264,7 @@ def compare_claims(claims_a: list[Claim], claims_b: list[Claim], *, client: Any 
         return []
     prompt = (f"Specialist A ({_clean(claims_a[0].agent_role.upper())}) claims:\n<<<CLAIMS_A\n{_numbered(claims_a)}\nCLAIMS_A>>>\n\n"
               f"Specialist B ({_clean(claims_b[0].agent_role.upper())}) claims:\n<<<CLAIMS_B\n{_numbered(claims_b)}\nCLAIMS_B>>>")
-    data = _parse_json(_ask(_COMPARE_SYSTEM, prompt, COMPARE_MAX_TOKENS, client or _get_client()))
+    data = _parse_json(_ask(_COMPARE_SYSTEM, prompt, COMPARE_MAX_TOKENS, client or _get_client(), call="compare-claims"))
     entries = data.get("conflicts") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         raise ValueError("unreadable comparison reply")

@@ -116,10 +116,12 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed.response, STRATEGIC["response"])  # the recommendation survives
 
     def test_scenario_missing_a_field_or_with_bad_confidence_is_rejected(self):
+        # 0.7 used to be in this list. It is now READ as 70 (a fraction between 0 and 1: see test_scenario_names_and_confidence.py). Still rejected: the
+        # ambiguous '0.7%', a value over 100, a word, a bool, and every missing or empty field. Nothing is ever filled in.
         for field, bad in (
             ("risks", []),
             ("timeline", ""),
-            ("confidence_percentage", 0.7),
+            ("confidence_percentage", "0.7%"),
             ("confidence_percentage", 150),
             ("confidence_percentage", "high"),
             ("confidence_percentage", True),
