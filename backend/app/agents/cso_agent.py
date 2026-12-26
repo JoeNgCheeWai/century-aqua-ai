@@ -36,7 +36,7 @@ from typing import Any
 
 from anthropic import AsyncAnthropic
 
-from app.agents import exec_tools, internal_rag_tools, language_guard, llm_cache, memory_tools
+from app.agents import exec_tools, internal_rag_tools, language_guard, llm_cache, memory_tools, specialist_debug
 from app.agents.base_constitution import build_system_prompt
 from app.agents.cao_agent import FRAMING_NOTICE
 from app.agents.model_tiers import resolve_model
@@ -429,7 +429,7 @@ async def get_cso_result(
             outcome.plan_tools_offered = [*(spec["name"] for spec in memory_specs), *(spec["name"] for spec in internal_on_offer)]
             outcome.plan_tools_removed = [name for name in memory_tools.TOOL_NAMES if name in memory_disabled]
         response = await internal_rag_tools.run_tool_loop(_get_client(), AGENT_ID, user_tier if record else None, model=model_id, max_tokens=CSO_MAX_TOKENS, system=system, messages=messages,
-                                                          create=llm_cache.create, extra_tools=memory_specs or None,
+                                                          create=specialist_debug.creator("cso"), extra_tools=memory_specs or None,
                                                           extra_handler=_memory_handler(outcome, memory_disabled) if memory_specs else None,
                                                           **specialist_thinking_kwargs(model_id))  # thinking off: it spent the whole 4000 and wrote nothing
         raw = "".join(block.text for block in response.content if block.type == "text")

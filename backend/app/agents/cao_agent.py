@@ -14,6 +14,7 @@ from anthropic import AsyncAnthropic
 from app.agents.base_constitution import build_system_prompt
 from app.agents import llm_cache
 from app.agents import cto_tools, exec_checks, exec_requests, exec_retrieval, exec_tools, language_guard, operational_approval, prediction_tools
+from app.agents import specialist_debug
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
@@ -232,8 +233,10 @@ async def get_cao_result(
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages,
                                                        user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources), execution_plan=execution_plan)
     else:
-        response = await llm_cache.create(
+        response = await specialist_debug.logged_create(
+            "cao",
             _get_client(),
+            call="review-no-tools",
             model=model_id,
             max_tokens=CAO_MAX_TOKENS,
             system=system,
