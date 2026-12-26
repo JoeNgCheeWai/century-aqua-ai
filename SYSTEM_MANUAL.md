@@ -3,7 +3,7 @@
 ## 0. Preamble
 
 - **Purpose:** This is the living constitution of the DeepAqua system. AI agents reference it during reasoning. Humans reference it to understand operations.
-- **Version:** 1.22
+- **Version:** 1.23
 - **Date:** December 25, 2026
 - **Last-Verified Commit:** `4de48cb8283646383ea6c773167b155d9d894384` (`origin/main`, PR #94). Every code claim below was checked against the tree at this commit unless it is marked `TODO: verify`.
 - **Replaces:** `PROJECT_CONTEXT.md` (renamed with `git mv`). The old phase-by-phase record is at `git show 4de48cb:PROJECT_CONTEXT.md`.
@@ -25,12 +25,12 @@
 | Item | Value | Verified in |
 |---|---|---|
 | Backend | FastAPI, Python 3.12 (Docker), pg8000 to Postgres (Neon) | `backend/Dockerfile`, `backend/requirements.txt` |
-| Pinned libraries | fastapi 0.162.0, uvicorn 0.54.0, anthropic 2.6.0, pinecone 10.3.0, openai 3.46.0, pg8000 1.31.6 | `backend/requirements.txt` |
+| Pinned libraries | fastapi 0.162.0, uvicorn 0.54.0, anthropic 2.6.0, pinecone 10.3.0, openai 3.46.0, pg8000 1.31.6, matplotlib 3.11.2, pandas 3.1.2, reportlab 5.2.0 (the last three for DeepAqua Studio) | `backend/requirements.txt` |
 | Vector store | Pinecone, one index, several namespaces (section 6) | `backend/app/rag/vector_db.py` |
 | Frontend | Next.js with Prisma 7 and Clerk, hosted on Vercel | `frontend/next.config.ts`, `frontend/prisma/schema.prisma` |
 | Backend host | Render web service `caip-backend` (production), `caip-backend-staging`, cron `caip-sustainable-fetcher` | `render.yaml` |
 | Models (code defaults) | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | `backend/app/agents/model_tiers.py` |
-| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (162 `test_*.py` files) |
+| Test runner | `python -m unittest` from `backend/` (pytest is not installed) | `backend/tests/` (177 `test_*.py` files) |
 | Entry point | `uvicorn app.main:app` | `backend/Dockerfile`, `backend/app/main.py` |
 
 ### 0.3 Operating rules for any agent that edits this repository
@@ -318,6 +318,54 @@ What this does NOT do, and what is still open (section 14.2 and `docs/BACKLOG.md
 - **The boardroom job store is still in process memory,** so a restart loses every job, and a consultation request handed over from `POST /api/cos` is lost the same way.
 
 Sources: `agents/registry.py`, `api/cos.py`, `api/boardroom.py`, `orchestration/orchestration_ledger.py`, `orchestration/synthesizer.py`, `orchestration/memory_controller.py`, `agents/prediction_tools.py`, `render.yaml`, `backend/.env.example`, `tests/test_orchestration_audit_wiring.py`.
+
+### 5.7 DeepAqua Studio: the multi-pass report generator (1.23, Track 2A, B-094)
+
+**What it is.** A new package (`app/studio/`) and three routes (`api/studio.py`) that turn a RELEASED boardroom report into a branded Word and PDF report of many pages. It exists because the synthesizer is
+capped at 4096 output tokens (about 3,000 words), far short of the 30 to 60 page report a Tier 4 engagement is sold on. It is OFF by default (`ENABLE_DEEPAQUA_STUDIO`).
+
+**The pipeline** (`studio/pipeline.py`, all under ONE orchestration ledger):
+
+| # | Phase | What it does | Where | Cost |
+|---|---|---|---|---|
+| 1 | Plan | One Sonnet call returns a JSON outline: chapters (title, target words, key points), assets (a chart or table tied to a chapter) and metadata. Code validates every field; an unusable reply falls back to the report type's STANDARD outline | `document_planner.py`, `outline_schema.py`, `report_types.py` | 1 call |
+| 2 | Chapters | One Sonnet call PER chapter, in order, each given the boardroom report, the outline and a short code-made summary of the chapters before it. Each is saved to `chapters/<nn>_<slug>.md` | `chapter_generator.py`, `chapter_prompt.py`, `chapter_loop.py` | 1 call each, metered by sub-task `chapter-NN` |
+| 3 | Assets | Charts (matplotlib, PNG) and tables (pandas, markdown) drawn ONLY from numbers and tables found in the boardroom report. No match, no asset: it is skipped and the reason is listed | `asset_generator.py`, `asset_data.py`, `asset_render.py` | local, $0 |
+| 4 | Assemble | `final/report.docx` (python-docx) and `final/report.pdf` (ReportLab): cover, contents, header and footer with page numbers, chapters, assets where the writer marked them, an Appendix of what is missing. One markdown reader feeds both | `document_assembler.py`, `docx_builder.py`, `pdf_builder.py`, `markdown_blocks.py`, `template.py` | local, $0 |
+| 5 | Deliver | The job becomes `completed` (everything written) or `partial`; one `report_generated` audit row; download links | `report_delivery.py` | none |
+
+**Routes** (key `INTERNAL_STUDIO_KEY` in `X-Internal-Studio-Key`; the platform's own server holds it and makes the tier and user claims, as for the boardroom; each is 503 until the flag and the key are set):
+`POST /api/studio/generate-report {query, boardroom_session_id, report_type?, user_tier, user_id}` answers 202 `{report_id, status: "queued", estimated_cost_usd}`; `GET /api/studio/reports/{id}` polls (owner only,
+`X-User-Id`); `GET /api/studio/reports/{id}/download/{docx|pdf}`. Tier `consultation` or `internal` only (403). `report_type`: `investment`, `feasibility`, `market_analysis`, `strategic_brief` (the default). At most 2 reports run at once (429).
+
+**Cost governance (Law 3).** Before anything runs the report is ESTIMATED from the ledger's own price table (`studio/cost.py`) and refused with 402 when it is over `STUDIO_MAX_COST` (default 5.00); the estimate prices
+the type's maximum chapter count, so it is on the high side (about $0.50 to $0.85 on the allowances typed there). During the run each call is a ledger entry and a chapter is written only while the ledger says one more
+fits: the rest become labelled placeholders. After the run the ledger's breakdown is the report's cost record. All dollars are ESTIMATES from the provisional `PRICING` table, not an invoice. The studio's switch and budget are
+its own: they do not depend on `ENABLE_ORCHESTRATION_COST_TRACKING`.
+
+**Audit (Law 1).** `AdminAuditLog` rows, actor `ai_studio`, target `StudioReport`: `studio_cost_estimate` (every launch attempt), `studio_outline`, `studio_chapter` (one each, with its tokens and cost), `studio_assets`,
+`studio_assembly`, `report_generated` or `report_failed`. Rows hold ids, numbers and statuses; the question appears only as a length and a short hash, and no report text is stored.
+
+**Graceful degradation (Law 4).** A chapter whose call fails, is cut off, comes back empty or is over budget is a labelled placeholder and the report still delivers. A skipped asset is dropped and listed. If one file format
+fails the other is still delivered. Only a report with NO written chapter, or neither file, is a failure.
+
+**The approval model.** The studio adds NO approval step: no staff gate, no CEO gate. The user is their own CEO. It reads ONLY a boardroom report the boardroom has already released, never a draft, because reading a draft
+would route around the boardroom's own gate. "Released" means a boardroom job in status `delivered` (a subscriber's report: the COO gate passed, no CEO step, since the boardroom's 1.22 fix, section 5.8) or `approved` (an internal
+report the CEO released). `api/studio.py::RELEASED_STATUSES` holds those two as plain strings, not as `boardroom.DELIVERED`, so this branch works whichever of the two branches merges first. **Merge order matters for what
+works:** without the 1.22 boardroom fix no job is ever `delivered`, so a subscriber's report is not usable here until that fix is merged.
+
+**What it does NOT do, and what is open** (backlog B-094 and B-093):
+
+- **It has never run on a real model.** Every test uses a scripted client. Whether a real Sonnet returns an outline in the shape the validator wants, writes good chapters, stays inside the source and keeps to length is unmeasured. Run ONE report in staging and read it end to end before anyone is told this works.
+- **Nothing checks a chapter's facts.** The prompts forbid invented figures and every chapter is told to say "the boardroom analysis does not establish this" where the source is silent, and charts and tables come only from the source's own numbers. But no gate reads the chapters, and there is no human review. The report carries an "AI-generated, not verified" notice.
+- **It is only as rich as the boardroom report.** The boardroom keeps the synthesis (about 3,000 words), not the five executives' separate analyses, so 30 pages are elaboration of that synthesis. A thin source gives a padded or a short report; there is no market-data source, so no new facts enter.
+- **Files are not durable.** Reports are written under `STUDIO_REPORTS_DIR` (default: the system temp folder) and the job registry is in memory, so a Render restart or deploy loses both. A download after that answers 410. Durable storage (the blob store) is a later step.
+- **The Word contents page is a field.** Word fills the real table on open; a plain list is shown until then. The PDF's contents has page numbers.
+- **The estimate is a planning figure.** The brief guessed $0.50 to $2.00 a report; this code's allowances give about $0.61 for a strategic brief and $0.85 for the largest investment report. A real chapter may use more or fewer tokens than the allowances.
+- **Not built, on purpose** (the brief defers them): no image or video model (Track 2B), no PowerPoint (2C), no weekly token quotas (2D), no multilingual prompts (B-093; the PDF font does draw Vietnamese).
+- **No client exists.** Nothing in `frontend/` calls these routes yet. They were exercised through the real FastAPI app with a scripted model, never from a browser.
+
+Sources: `app/studio/*`, `api/studio.py`, `api/security.py` (the studio key), `tests/test_studio.py`, `tests/studio_support.py`, `tests/studio_sample.py`.
 
 ### 5.8 Boardroom approval model: a subscriber is their own CEO (1.22, a Track 1 fix, B-097)
 
@@ -938,6 +986,11 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `ENABLE_CONSCIOUS_LAYER` | Sentiment and tone adaptation | off | `false` (declared since 1.20) | YES | `orchestration/sentiment_detector.py` |
 | `ENABLE_STRATEGIC_LAYER` | Strategic principles and tone polisher | off | `false` (declared since 1.20) | YES | `orchestration/strategic_layer.py` |
 | `ENABLE_ORCHESTRATION_COST_TRACKING` | Per-run ledger, `plan_created` and `orchestration_plan` audit rows, CoS cost tools, the boardroom pre-launch cost check | off | `false` (declared since 1.20) | YES | `orchestration/orchestration_ledger.py`, `api/boardroom.py` |
+| `ENABLE_DEEPAQUA_STUDIO` | DeepAqua Studio, the multi-pass report generator: `POST /api/studio/generate-report` and `GET /api/studio/reports/...` (section 5.7). Off: every route answers 503 | off | `false` (since 1.23) | YES | `api/studio.py`, `studio/common.py` |
+| `STUDIO_MAX_COST` | Dollars one studio report may be ESTIMATED to cost before it is refused with 402, and the ceiling the run stops writing chapters at. Not a number above zero is the default | `5.00` | `5.00` (since 1.23) | no (a budget) | `studio/common.py::max_cost_usd` |
+| `STUDIO_DEFAULT_REPORT_TYPE` | The report type used when a request names none (`investment`, `feasibility`, `market_analysis`, `strategic_brief`). Anything else is the default | `strategic_brief` | `strategic_brief` (since 1.23) | no | `studio/common.py::default_report_type` |
+| `STUDIO_REPORTS_DIR` | Where studio reports are written. Not durable on Render | system temp folder | not set | no | `studio/common.py::reports_root` |
+| `INTERNAL_STUDIO_KEY` | Secret key for the studio routes (`X-Internal-Studio-Key`; 64-character hex, different from every other key). Unset: 503 | none | secret on both services (since 1.23) | YES (unset closes the routes) | `api/security.py::require_studio_key` |
 | `BOARDROOM_MAX_COST` | Dollars one boardroom session may be ESTIMATED to cost before it is refused with 402 (used only with the switch above). A value that is not a number above zero is the default | `5.00` | `5.00` (since 1.20) | no (a budget, not a switch) | `api/boardroom.py::max_cost_usd` |
 | `ENABLE_TIER4_ROUTING` | Route each consultation to qwen4-max or Opus | off | not set | YES | `agents/tier4_routing.py` |
 | `ENABLE_TIER4_MODEL_CLASSIFIER` | One Haiku tie-break for the Tier 4 classifier | off | not set | YES | `governance/tier4_classifier.py` |
@@ -1367,7 +1420,7 @@ Differences from Doctrine Appendix B (current reality):
 | `agents/base_constitution.py` holds `PILLARS` and `ROLE_SPECIFIC` | It holds `EXECUTIVE_CONSTITUTION` (Clauses 0 to 15), `COUNCIL_CLAUSE_17` and `build_system_prompt` |
 | `agents/cto_emergency_tools.py` is async functions `propose_hotfix`, `run_sandbox_tests` | Yes, plus the git half in `hotfix_git.py`, the file and process half in `hotfix_io.py`, the pure half in `hotfix_support.py`, and the child in `sandbox_runner.py` |
 
-Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (162 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 25 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
+Outside `backend/app/`: `backend/scripts/` (48 files: ingestion, fetchers, red team, audits, live `try_*` runs, `memory_decision_report.py`, `migrate_json_*.py`), `backend/tests/` (177 `test_*.py` files), `backend/docs/` (design notes), `backend/var/` (git-ignored JSON state), `backend/emergency_fixes/` (git-ignored hotfix proposals), `frontend/` (Next.js, Prisma schema and 25 migrations), `.github/workflows/` (3 files), `.github/PULL_REQUEST_TEMPLATE.md`, `render.yaml`, `BUILD_LOG.md`.
 
 ```
 backend/app/
@@ -1470,7 +1523,8 @@ backend/app/
     operations.py  (37)  GET /api/operations/summary
     orchestrate.py  (60)  POST /api/orchestrate/execute
     webhooks.py  (62)  POST /api/webhooks/github: signed GitHub webhook of the documentation automator (flag-gated, B-073)
-    security.py  (221)  Key checks (require_*_key), actor header, kill-switch gate require_agent_active
+    security.py  (229)  Key checks (require_*_key, including the studio's), actor header, kill-switch gate require_agent_active
+    studio.py  (151)  POST /api/studio/generate-report, GET /api/studio/reports/{id}[/download/{fmt}]: DeepAqua Studio (off by default)
     admin/
       __init__.py  (1)  package marker
       audit.py  (72)  GET /api/admin/audit (AdminAuditLog, redacted details)
@@ -1609,13 +1663,38 @@ backend/app/
     vector_db.py  (227)  Pinecone store
     web_ingest.py  (228)  ingest_to_rag: put one public web page into the knowledge base (only the COO's fetch queue calls it)
     web_search.py  (144)  Tavily search with Wikipedia fallback
+  studio/
+    __init__.py  (1)  DeepAqua Studio package note
+    common.py  (95)  switches, ids, prompt-data fencing
+    llm.py  (62)  the one Sonnet call, recorded on the ledger
+    audit.py  (40)  AdminAuditLog rows, actor ai_studio
+    cost.py  (62)  pre-launch estimate and the per-chapter budget stop
+    report_types.py  (61)  the four report types and their standard outlines
+    outline_schema.py  (101)  the planner's prompt and the validator
+    document_planner.py  (41)  phase 1: the outline
+    chapter_prompt.py  (75)  the chapter writer's prompt and helpers
+    chapter_generator.py  (50)  phase 2: one chapter, one call
+    chapter_loop.py  (41)  the chapters in order, saved and audited one by one
+    asset_data.py  (107)  finds tables and number lists in the boardroom report
+    asset_render.py  (70)  matplotlib charts and pandas tables
+    asset_generator.py  (86)  phase 3: assets from the source's own data
+    markdown_blocks.py  (97)  the markdown reader both file builders share
+    template.py  (51)  brand, styles and cover fields
+    docx_builder.py  (207)  the Word file
+    pdf_builder.py  (204)  the PDF (ReportLab, DejaVu fonts)
+    document_assembler.py  (81)  phase 4: saves files and builds both formats
+    report_delivery.py  (65)  phase 5: completion, failure, links, audit
+    report_storage.py  (123)  the report folder and the job record
+    registry.py  (38)  the in-memory job registry
+    pipeline.py  (71)  phases 1 to 4 under one ledger
+    report_templates/  styles.json and default_cover.md
   shared/
     __init__.py  (0)  package marker
     constants.py  (35)  TIER_HIERARCHY: the one tier ladder (consultation above enterprise), TIERS, normalize_tier, tier_level
     utils.py  (30)  naive_utc: datetime or ISO text as naive UTC (replaced three private copies)
 ```
 
-Sources: a walk of `backend/app/` (215 files) checked against `docs` of each module, `backend/scripts/`, `backend/tests/`, `.github/workflows/`, `render.yaml`, `git show origin/main~1` (the pre-PR #94 line counts), Doctrine Appendix B.
+Sources: a walk of `backend/app/` (252 files) checked against `docs` of each module, `backend/scripts/`, `backend/tests/`, `.github/workflows/`, `render.yaml`, `git show origin/main~1` (the pre-PR #94 line counts), Doctrine Appendix B.
 
 ## 14. What's Built / What's Next
 
@@ -1767,7 +1846,8 @@ Newest first. One line per change to THIS manual. Add a line in the same PR as t
 
 | Date | Version | Verified at | Change |
 |---|---|---|---|
-| 2026-12-25 | 1.22 | branch `fix/boardroom-commercial-self-service` (hash `TODO: verify` after merge) | Backlog B-097, a Track 1 fix, on the founder's directive that a commercial subscriber is their own CEO. `api/boardroom.py`: a CONSULTATION caller's report is now DELIVERED (new status `delivered`, `final_report` returned) as soon as the COO quality gate passes, with no CEO approval; an INTERNAL caller's report is still held (`pending_approval`, then the CEO's `approve`). The decision is one fail-closed function, `needs_ceo_approval(tier)`: only `pro`, `enterprise` and `consultation` skip the CEO; internal, unknown, blank and non-text tiers are held, and a `Job` with no tier defaults to held. `POST /api/boardroom` now accepts `internal` as well as `consultation`; the pipeline still runs at `consultation` for both. New audit rows `boardroom_delivered` and `boardroom_awaiting_ceo_approval` after the session row; the session row now names the caller's tier. `api/cos.py`: wording only (it hands over to the boardroom). New section 5.8. UNCHANGED: the COO gate, cost governance, the immune screen, the keys, `approve`. Tests: 27 new in `tests/test_boardroom_approval.py`; 7 test changes in `tests/test_boardroom.py` and 3 comments in `tests/test_cos_endpoint.py`. Version 1.21 is DeepAqua Studio (branch `feat/deepaqua-studio-foundation`, not merged when written), so this changelog has no 1.21 row until that merges. Not run on a real model. Not merged when written |
+| 2026-12-25 | 1.23 | branch `feat/deepaqua-studio-foundation` (hash `TODO: verify` after merge) | Backlog B-094, Track 2A: DeepAqua Studio foundation. New package `app/studio/` (23 Python files and 2 template files) and `api/studio.py`, new section 5.7. A multi-pass report generator: one Sonnet call plans an outline, one call per chapter writes it, matplotlib and pandas draw charts and tables from the boardroom report's own numbers, python-docx and ReportLab build a branded Word file and PDF. Routes `POST /api/studio/generate-report` (202 and a report id), `GET /api/studio/reports/{id}` and `.../download/{docx|pdf}`; key `INTERNAL_STUDIO_KEY`; tier `consultation` or `internal`. Cost: estimated before launch and refused with 402 over `STUDIO_MAX_COST` (default 5.00); every call is a ledger entry (each chapter tagged `chapter-NN`); the run stops writing chapters when the budget is spent. Audit: `studio_cost_estimate`, `studio_outline`, `studio_chapter`, `studio_assets`, `studio_assembly`, `report_generated`, `report_failed` (actor `ai_studio`). Law 4: a failed chapter is a labelled placeholder, a skipped asset is listed, one failed file format leaves the other. NO approval step in the studio; it reads ONLY a boardroom report the boardroom has released (never a draft). Off by default: `ENABLE_DEEPAQUA_STUDIO=false`, declared in `render.yaml` (both services) and `.env.example`, with `STUDIO_MAX_COST`, `STUDIO_DEFAULT_REPORT_TYPE` and a secret `INTERNAL_STUDIO_KEY`. New pinned libraries: matplotlib 3.11.2, pandas 3.1.2, reportlab 5.2.0 (no system packages: WeasyPrint was not used because the slim image has no pango or cairo). 56 new tests in `tests/test_studio.py` (scripted model; matplotlib, pandas, python-docx, ReportLab and the real FastAPI app run for real). NOT done: any real-model run, durable file storage, a client, VIM, PowerPoint, token quotas, multilingual prompts. Not merged when written Numbering: this work was first written as 1.21; it was rebased onto the merged Track 1 fix (1.22) and renumbered 1.23, so there is no 1.21 row. |
+| 2026-12-25 | 1.22 | branch `fix/boardroom-commercial-self-service` (hash `TODO: verify` after merge) | Backlog B-097, a Track 1 fix, on the founder's directive that a commercial subscriber is their own CEO. `api/boardroom.py`: a CONSULTATION caller's report is now DELIVERED (new status `delivered`, `final_report` returned) as soon as the COO quality gate passes, with no CEO approval; an INTERNAL caller's report is still held (`pending_approval`, then the CEO's `approve`). The decision is one fail-closed function, `needs_ceo_approval(tier)`: only `pro`, `enterprise` and `consultation` skip the CEO; internal, unknown, blank and non-text tiers are held, and a `Job` with no tier defaults to held. `POST /api/boardroom` now accepts `internal` as well as `consultation`; the pipeline still runs at `consultation` for both. New audit rows `boardroom_delivered` and `boardroom_awaiting_ceo_approval` after the session row; the session row now names the caller's tier. `api/cos.py`: wording only (it hands over to the boardroom). New section 5.8. UNCHANGED: the COO gate, cost governance, the immune screen, the keys, `approve`. Tests: 27 new in `tests/test_boardroom_approval.py`; 7 test changes in `tests/test_boardroom.py` and 3 comments in `tests/test_cos_endpoint.py`. DeepAqua Studio was first written as 1.21 and is now 1.23 (it was rebased onto this fix); 1.21 was never used, so this changelog has no 1.21 row. Not run on a real model. Not merged when written |
 | 2026-12-25 | 1.20 | branch `feat/tier4-boardroom-wiring` (hash `TODO: verify` after merge) | Backlog B-092, the last wiring gaps the Tier 4 boardroom audit found (Doctrine 11.2). Version 1.19 was not used. New section 5.6. (1) The CTO's live registry gate is `consultation` (was `internal`): a consultation run seats five executives, CAO, COO, CMO, CTO and CSO, with no gap; enterprise is unchanged; the CTO answers as the no-tools review it always did in an orchestrated run. (2) A prediction may be dated up to 3,650 days out for `consultation` and `internal` (`memory_controller.max_resolution_days`), 730 for every other tier. (3) A consultation-tier question that `POST /api/cos` would have escalated is handed to the boardroom (`launch_session`, answered 202 with a job id and no report): the COO quality gate and the CEO's approval now apply on that path too. Enterprise keeps the inline escalation. (4) Pre-launch cost check, behind `ENABLE_ORCHESTRATION_COST_TRACKING`: `check_launch_cost` prices the whole consultation team from the ledger's provisional allowances, refuses with 402 above `BOARDROOM_MAX_COST` (default 5.00) and writes one `boardroom_cost_estimate` audit row. (5) The synthesizer prompt asks for a `## Trade-Off Analysis` table (Factor, Biological Risk, Market Reward, Operational Cost; 3 to 5 rows) and code checks its shape (`trade_off_table`), noting a missing table instead of inventing one. (6) `render.yaml` and `.env.example` declare the four dormant layers, the cost-tracking switch and `BOARDROOM_MAX_COST` as off. Also: `test_consultation_decomposition` no longer reads the developer's `ENABLE_TIER4_ROUTING` (it failed 27 and errored 3 on a machine whose `.env` turns routing on); the tests that pinned the CTO at `internal` and four-domain consultations were updated on purpose (17 existing test files were touched: 15 had a pin changed on purpose (the consultation, council, orchestrator, executor, CSO, CTO-registry, `/api/cos`, Tier 4 routing and render-flag pins) and 2, `test_memory_controller` and `test_prediction_tools`, only gained tests; no test was deleted or loosened except that `test_memory_layers_activation` now accepts `ENABLE_SCENARIO_MODELING` declared `false` where it used to require the name to be absent). `test_cto_agent::test_no_executed_code_leaks_out_as_a_result` is FLAKY and is not caused by this change: it fails about 1 run in 10 on an unchanged `main` when the developer's `backend/.env` has `ENABLE_STRATEGIC_LAYER=true` (the strategic layer's polish sometimes writes "has been applied"), and never with the layer off. New tests in `tests/test_orchestration_audit_wiring.py` (70 in the file, 32 of them new), plus 5 in `test_memory_controller`, 1 in `test_prediction_tools`, 1 in `test_council_governance`, 4 in `test_cos_endpoint` and 2 in `test_consultation_decomposition`. NOT changed: any production value, the tier ladder, the COO gate, the CEO approval, `PRICING`. Nothing ran on a real model. Not merged when written |
 | 2026-12-24 | 1.18 | branch `feat/orchestration-audit-wiring` (hash `TODO: verify` after merge) | Backlog B-090, the final core wiring task: the orchestration cost ledger and the plan audit (Doctrine 1.3 Law 3 and Part 6.1). New section 10.5. Audited first: the ledger, the CoS report tool and the per-run `orchestration_plan` row already existed (PR #92, #93), but a run's spend was not split by sub-task, nothing priced a plan before it ran, the CoS could not ask what a plan would cost, and the only audit row was written AFTER the run. Fixed, all behind `ENABLE_ORCHESTRATION_COST_TRACKING` (default off): `parallel_executor` wraps each specialist call in `orchestration_ledger.sub_task_scope`, so `get_breakdown()` gains `by_sub_task`, `plan_estimate` and `plan_audit_id`; new `orchestration_ledger.estimate_plan_cost` (provisional allowances) and `get_remaining_budget`; `chief_of_staff._log_plan_created` writes ONE `plan_created` `AdminAuditLog` row (sub-tasks, limits, estimated dollars, never the question) BEFORE `execute_plan`, and the finished run's `orchestration_plan` row now carries its id; the CoS is offered two more read-only tools, `estimate_plan_cost` and `get_query_cost` (`cos_cost_tools.PLANNING_SPECS`, at most 6 reads per answer), beside `get_routing_cost_report`; the write tools are still never offered. New `tests/test_orchestration_audit_wiring.py` (38); two tool-list pins in `test_orchestration_cost_tracking` updated for the two new tools. NOT changed: any production flag, the three routing tools, `PRICING`, `admin_store.DETAIL_KEYS`. Owner decisions (B-091): should a failed `plan_created` write block the run, and should an estimate over a budget refuse or trim the plan. Not merged when written |
 | 2026-12-24 | 1.17 | branch `feat/memory-lifecycle` (hash `TODO: verify` after merge) | Backlog B-088, Item 6 of the wiring audit: dynamic RAG parameter injection (Doctrine 4.4 and 7.2). New section 5.5 Part 3. `knowledge_retriever.get_dynamic_rag_params(tier, query_type)` and `with_knowledge(..., tier=, query_type=)` size the `knowledge_base` search (`top_k`, similarity floor, excerpt cap) by the end user's tier and the plan's query type: the tier's static defaults (`TIER_RAG_POLICY`; paid tiers keep exactly the old 3 / 0.25 / 4000, Free is 2 / 0.35 / 1500) or, with `ENABLE_GAUSSIAN_RAG_OPTIMIZATION` and the optimizer `on`, the optimizer's tuned values from `OptimizationEngine.gaussian_for`, always clamped to the tier (top_k to the optimizer's tier cap, the floor only raised). Empty, expired, corrupt, raising or switched-off store: the static defaults. CAO, COO, CMO, CTO and CSO pass `knowledge_args_for(user_tier, execution_plan)`; with no tier the call is the old one. New `tests/test_rag_parameter_wiring.py` (38); `test_knowledge_retriever` pin updated for the new call text. NOT changed: any production flag, the agent's own library search (Parts 1 and 2), `chunk_size` (acts at ingestion), the CoS. Owner decision B-089: Dr. Aqua (the Free tier's only agent) takes no tier by a pinned test, so the Free clamp is not live yet. Not merged when written |

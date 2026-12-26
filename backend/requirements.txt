@@ -12,3 +12,6 @@ requests==2.34.2
 vercel-blob==0.6.0
 python-docx==1.1.2
 openpyxl==3.1.5
+matplotlib==3.11.2
+pandas==3.1.2
+reportlab==5.2.0

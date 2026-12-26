@@ -37,6 +37,7 @@ from app.api.cao import router as cao_router
 from app.api.ceo_notifications import router as ceo_notifications_router
 from app.api.cmo import router as cmo_router
 from app.api.boardroom import router as boardroom_router
+from app.api.studio import router as studio_router
 from app.api.consult import router as consult_router
 from app.api.coo_decisions import router as coo_decisions_router
 from app.api.coo import router as coo_router
@@ -135,6 +136,8 @@ app.include_router(founder_console_router)
 # The Boardroom Execution Path (POST /api/boardroom, GET /api/boardroom/{job_id}, POST /api/boardroom/{job_id}/approve): async, consultation tier only, a report is held for the CEO.
 # INTERNAL_BOARDROOM_KEY opens the first two, INTERNAL_CEO_KEY the approval; each answers 503 until set.
 app.include_router(boardroom_router)
+# DeepAqua Studio (Track 2A): POST /api/studio/generate-report and GET /api/studio/reports/{id}[/download/{fmt}]. Gated by ENABLE_DEEPAQUA_STUDIO (off: 503) and INTERNAL_STUDIO_KEY (unset: 503).
+app.include_router(studio_router)
 # The Audited Documentation Automator's GitHub webhook (POST /api/webhooks/github, B-073 Part 1): OFF unless ENABLE_DOC_AUTOMATOR (then it answers 200 and does nothing). Its only key is GitHub's own HMAC
 # signature (GITHUB_WEBHOOK_SECRET); a merged pull request starts the CTO's documentation draft in a background task. Nothing is changed in the repository in Part 1.
 app.include_router(webhooks_router)
