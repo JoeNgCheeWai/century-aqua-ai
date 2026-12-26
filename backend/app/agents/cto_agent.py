@@ -43,6 +43,7 @@ from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
 from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
+from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
 from app.prompts.cto_prompt import CTO_REASONING_PROMPT, CTO_SYSTEM_PROMPT
@@ -97,6 +98,13 @@ PLAN_DROPPED_NOTE_REQUEST_KEPT = (
 # cannot silently undo the cap. To change it, edit this constant in code and review it.
 CTO_MAX_TOKENS_CEILING = 4000
 DEFAULT_CTO_MAX_TOKENS = CTO_MAX_TOKENS_CEILING
+# THE CTO'S NO-TOOLS REVIEW (reader=False: what get_cto_answer runs for the boardroom, a consultation and a cross-check) is a different job from the direct
+# /api/cto answer above. It is not held to a web host's 60 second limit (the boardroom runs as a background job with its own 240 s timeout, and the COO and CMO
+# already ask for 16384), and its verdict is one JSON object that the COO quality gate rejects if it is cut off. The Render logs showed 4000 spent 3429 tokens on
+# hidden thinking and cut the JSON off (stop_reason=max_tokens), so the review has its OWN ceiling. It is still a ceiling, not just a default: CTO_MAX_TOKENS
+# may lower it, never raise it above 16384. CTO_MAX_TOKENS_CEILING (4000) above is UNCHANGED and still governs every direct /api/cto call.
+CTO_REVIEW_MAX_TOKENS_CEILING = 16384
+DEFAULT_CTO_REVIEW_MAX_TOKENS = CTO_REVIEW_MAX_TOKENS_CEILING
 
 
 def _int_env(name: str, default: int) -> int:
@@ -108,6 +116,7 @@ def _int_env(name: str, default: int) -> int:
 
 
 CTO_MAX_TOKENS = min(_int_env("CTO_MAX_TOKENS", DEFAULT_CTO_MAX_TOKENS), CTO_MAX_TOKENS_CEILING)
+CTO_REVIEW_MAX_TOKENS = min(_int_env("CTO_MAX_TOKENS", DEFAULT_CTO_REVIEW_MAX_TOKENS), CTO_REVIEW_MAX_TOKENS_CEILING)  # the same variable, read against the review's own ceiling
 
 _client: AsyncAnthropic | None = None
 
@@ -1067,9 +1076,10 @@ async def get_cto_result(
             _get_client(),
             call="review-no-tools",
             model=model_id,
-            max_tokens=CTO_MAX_TOKENS,
+            max_tokens=CTO_REVIEW_MAX_TOKENS,  # its own ceiling (16384), not the direct endpoint's 4000
             system=system,
             messages=messages,
+            **specialist_thinking_kwargs(model_id),  # thinking off, as the CAO, COO, CMO and CSO already do: it spent 3429 of 4000 tokens on hidden thinking
         )
 
     # RESPONSE FORMAT, enforced in code (not only asked for in the prompt): one retry if the CEO's chat reply has forbidden sections, is too long, or the

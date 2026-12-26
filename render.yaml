@@ -28,7 +28,7 @@ services:
       - key: CTO_MODEL
         value: claude-sonnet-5-5
       - key: CTO_MAX_TOKENS
-        value: "4000"        # hard cap: the code treats this as a ceiling it can lower but never raise (cto_agent.CTO_MAX_TOKENS_CEILING)
+        value: "16384"       # the boardroom/consultation review's cap (cto_agent.CTO_REVIEW_MAX_TOKENS_CEILING). The direct /api/cto path clamps it to 4000 in code (CTO_MAX_TOKENS_CEILING), so 16384 here never raises that
       - key: CMO_MODEL
         value: claude-sonnet-5-5
       - key: CMO_MAX_TOKENS
@@ -228,7 +228,7 @@ services:
       - key: CTO_MODEL
         value: "claude-sonnet-5-5"
       - key: CTO_MAX_TOKENS
-        value: "4000"
+        value: "16384"
       - key: CMO_MODEL
         value: "claude-sonnet-5-5"
       - key: CMO_MAX_TOKENS
