@@ -487,5 +487,215 @@ class TheChecksAreWiredIntoTheSynthesisTests(unittest.TestCase):
         self.assertEqual(fake.calls[0]["system"], syn._SYSTEM)
         self.assertEqual(set(fake.calls[0]) - {"model", "max_tokens", "system", "messages", "thinking"}, set())
 
+# ================================================================================================ round 3: the confidence block, false negatives, and per-agent table tags
+from app.orchestration import shared_context as shared  # noqa: E402
+
+CAO_RUN = ("cao", "bio", "Recommendation for CEO review: confidence is below 60% on the Vietnam-specific numbers, so please decide.\n\nBottom line. Overall confidence is about 65% that the concept is viable "
+                         "and about 45% on the production numbers. Source: [1].")
+CTO_SRAC = ("cto", "tech", "Use the SRAC biofloc publication: standby power covers the aerators. Confidence: 65%.")
+CMO_MKT = ("cmo", "mkt", "Vietnam demand for tilapia is price-sensitive. Confidence: 55%. Source: [3].")
+COO_OPS = ("coo", "ops", "Premium export price is the main upside. Cold-chain cost is high. Confidence: 60%.")
+RAW3 = {"cto": CTO_SRAC[2], "cao": "Disease pressure is high on Mekong sites. Source: general knowledge.", "cmo": CMO_MKT[2], "coo": COO_OPS[2]}
+HEAD3 = "## Trade-Off Analysis\n| Factor | Biological Risk | Market Reward | Operational Cost |\n|---|---|---|---|\n"
+
+
+class TheConfidenceTheBlockStatesIsTheAnswersOwnTests(unittest.TestCase):
+    """The run showed the code-written block giving the CAO 60% while its answer, and the memo, said 65%: the shared reader took the first "confidence ... NN%" it met, which was a THRESHOLD."""
+
+    def test_a_threshold_is_not_a_stated_figure(self):
+        self.assertEqual(shared.stated_confidence(CAO_RUN[2]), 65)
+        for text in ("My confidence is below 60% here.", "Confidence stays under 70%.", "Confidence of at least 80% is needed.", "Confidence is above 50%.", "Our confidence is on the 60% line."):
+            self.assertIsNone(shared.stated_confidence(text), text)
+
+    def test_the_overall_figure_wins_and_otherwise_the_first_figure_stands_as_before(self):
+        self.assertEqual(shared.stated_confidence("Confidence: 60% for the operational structure, but only 35% for the dollar figures."), 60)  # the headline, as before
+        self.assertEqual(shared.stated_confidence("Confidence: 58%. Overall confidence is 45%."), 45)
+        self.assertEqual(shared.stated_confidence("Overall confidence is about 45%, which is below the 60% line."), 45)
+        self.assertEqual(shared.stated_confidence("I am 70% confident in this."), 70)
+        self.assertEqual(shared.stated_confidence("Analysis [1]. Confidence: 62%. Recommendation for human review: x."), 62)
+        for bad in (None, 7, "", [], {}, "Confidence: 140%."):
+            self.assertIsNone(shared.stated_confidence(bad), repr(bad))
+
+    def test_the_epistemic_tags_use_it_so_the_header_the_block_and_the_contributions_all_say_65(self):
+        self.assertEqual(shared.epistemic_tags(CAO_RUN[2])["confidence_pct"], 65)
+        found = findings_in(prompt_body([CAO_RUN, CTO_SRAC]))
+        self.assertIn("stated confidence: 65% (Medium)", found["CAO"][0])
+        result, _ = synthesize_with(board_with([CAO_RUN, CTO_SRAC]), fake=FakeSonnet(REPLY))
+        self.assertIn("- CAO: stated confidence: 65% (Medium)", result["text"])
+        self.assertEqual({c["agent"]: c["confidence_pct"] for c in result["contributions"]}, {"cao": 65, "cto": 65})
+
+    def test_the_weakest_link_line_is_worked_out_from_the_figures_the_block_shows(self):
+        result, _ = synthesize_with(board_with([CAO_RUN, CMO_MKT]), fake=FakeSonnet(REPLY))
+        self.assertIn("Weakest stated link: CMO at 55%.", result["text"])  # not CAO at 60%, which was a threshold
+
+    def test_the_block_does_not_contradict_the_models_text_when_the_model_reads_the_same_figure(self):
+        reply = "Bottom line: go.\n\n## Confidence & Evidence\nThe CAO states 65% overall.\n\nRecommendation for human review: decide."
+        result, logs = synthesize_checked([CAO_RUN, CTO_SRAC], reply)
+        self.assertIn("The CAO states 65% overall.", result["text"])
+        self.assertIn("- CAO: stated confidence: 65% (Medium)", result["text"])
+        self.assertEqual(logs, [])
+
+    def test_the_figures_the_finding_states_still_back_a_matching_figure_in_the_models_text(self):
+        out, logs = check("The CAO is 45% sure of the production numbers.", {"cao": CAO_RUN[2]})
+        self.assertEqual((out, logs), ("The CAO is 45% sure of the production numbers.", []))  # 45% is in the finding, so it is not invented
+
+    def test_the_constitutional_score_reader_is_left_as_it_was(self):
+        from app.governance.scoring import extract_confidence
+
+        self.assertEqual(extract_confidence("Analysis. Confidence: 62%."), 62)  # the score's own reader, used by score_response, is unchanged
+
+
+class TheSourceReaderTests(unittest.TestCase):
+    def test_a_marker_a_named_publication_a_link_and_an_author_year_are_sources(self):
+        for text in ("Per the trial [1].", "Per memory [M2].", "The SRAC biofloc publication gives 15 kg per cubic metre.", "Growth is 6 months (Boyd 2017).", "See https://example.org/study.",
+                     "Smith et al. found it.", "Sources: the FAO yearbook"):
+            self.assertTrue(shared.cites_sources(text), text)
+
+    def test_general_knowledge_a_retrieved_footer_a_role_label_and_a_date_are_not(self):
+        for text in ("This is general knowledge.", "Tilapia like warm water.", "Source: general knowledge.", "Plan it with the CTO (CTO 2026).", "Due in the quarter (March 2027).", "",
+                     "Tilapia like warm water.\n\n---\nKnowledge base documents retrieved for this answer:\n- The SRAC biofloc publication (public literature, p. 1)"):
+            self.assertFalse(shared.cites_sources(text), text)
+        self.assertFalse(shared.cites_sources(None))
+
+    def test_a_named_publication_is_recorded_as_evidence_so_the_header_does_not_say_no_sources_cited(self):
+        tags = shared.epistemic_tags(CTO_SRAC[2])
+        self.assertEqual(tags["evidence"], ["named publications or links"])
+        self.assertIn("evidence: named publications or links", findings_in(prompt_body([CTO_SRAC, CAO]))["CTO"][0])
+        self.assertEqual(shared.epistemic_tags("Per the trial [1]. general knowledge.")["evidence"], ["knowledge-base documents ([n])", "general knowledge"])  # as before
+
+
+class TheFalseNegativeCheckTests(unittest.TestCase):
+    def test_cites_no_sources_is_corrected_when_the_finding_cites_one(self):
+        for text, want in (("The CTO cites no sources.", "The CTO cites sources."), ("The CTO cited no sources, so treat it as general knowledge.", "The CTO cited sources, so treat it as general knowledge."),
+                           ("The CTO did not cite any sources.", "The CTO cited sources."), ("The CTO gave no source at all.", "The CTO gave a source."),
+                           ("The CTO offers analysis without citations.", "The CTO offers analysis with citations.")):
+            out, logs = check(text, RAW3)
+            self.assertEqual(out, want, text)
+            self.assertEqual(logs, ["synthesizer: corrected a false negative claim (agent=CTO, claim=no sources): the agent's finding contradicts it"], text)
+
+    def test_the_correction_is_true_to_the_finding_it_names_the_srac_publication_the_cto_did_cite(self):
+        self.assertIn("SRAC biofloc publication", RAW3["cto"])
+        self.assertTrue(shared.cites_sources(RAW3["cto"]))
+        self.assertEqual(check("Memo: the CTO cites no sources.", RAW3)[0], "Memo: the CTO cites sources.")
+
+    def test_a_true_negative_is_left_alone_and_silent(self):
+        for text in ("The CAO cites no sources.", "The CSO cites no sources.", "The CAO states no confidence."):  # the CAO's only source is general knowledge; the CSO has no finding
+            self.assertEqual(check(text, RAW3), (text, []), text)
+        self.assertEqual(check("The CMO states no confidence.", {**RAW3, "cmo": "Demand is price-sensitive. Source: [3]."}), ("The CMO states no confidence.", []))
+
+    def test_a_qualified_or_grouped_negative_is_not_judged(self):
+        # "no sources FOR the Vietnam figures" is narrower than a finding can contradict; a group claim is not about one specialist. Both stay exactly as the model wrote them.
+        for text in ("The CTO cites no sources for the Vietnam figures.", "The CTO cites no sources on Vietnam.", "The CTO cites no sources beyond the SRAC document.", "The CTO cites no sources for this.",
+                     "The CTO states no confidence figure for the Vietnam numbers.", "The CMO and CTO cite no sources.", "The CTO, CMO cite no sources."):
+            self.assertEqual(check(text, RAW3), (text, []), text)
+
+    def test_states_no_confidence_is_corrected_to_the_figure_the_finding_states(self):
+        for text, want in (("The CTO states no confidence.", "The CTO states a confidence of 65%."), ("The CTO did not state a confidence figure.", "The CTO stated a confidence figure of 65%."),
+                           ("No confidence figure was given by the CTO.", "Confidence figure of 65% was given by the CTO.")):
+            out, logs = check(text, RAW3)
+            self.assertEqual(out, want, text)
+            self.assertEqual(logs, ["synthesizer: corrected a false negative claim (agent=CTO, claim=no confidence): the agent's finding contradicts it"], text)
+
+    def test_the_figure_it_writes_is_the_shared_readers_figure_not_a_threshold(self):
+        out, _ = check("The CAO states no confidence.", {"cao": CAO_RUN[2]})
+        self.assertEqual(out, "The CAO states a confidence of 65%.")
+
+    def test_did_not_mention_is_corrected_only_when_one_sentence_of_the_finding_holds_the_whole_topic(self):
+        out, logs = check("The CTO did not mention standby power.", RAW3)
+        self.assertEqual((out, len(logs)), ("The CTO mentioned standby power.", 1))
+        self.assertIn("claim=no mention", logs[0])
+        self.assertEqual(check("The CTO makes no mention of aeration.", RAW3)[0], "The CTO mentions aeration.")
+        for text in ("The CTO did not mention disease.", "The CTO did not mention standby generators and disease."):  # absent, or only half of it there
+            self.assertEqual(check(text, RAW3), (text, []), text)
+        self.assertEqual(check("The CAO did not mention disease.", RAW3)[0], "The CAO mentioned disease.")
+
+    def test_an_agent_with_no_finding_cannot_be_contradicted(self):
+        self.assertEqual(check("The CSO cites no sources and states no confidence.", RAW3), ("The CSO cites no sources and states no confidence.", []))
+
+    def test_the_warning_never_carries_the_models_words(self):
+        _, logs = check("The CTO did not mention standby power, a secret plan.", RAW3)
+        for line in logs:
+            self.assertNotIn("standby", line)
+            self.assertNotIn("secret", line)
+
+    def test_a_corrected_text_is_stable_and_the_wired_report_carries_the_correction(self):
+        text = "The CTO cites no sources and the CAO is 45% sure."
+        first, _ = check(text, {**RAW3, "cao": CAO_RUN[2]})
+        self.assertEqual(check(first, {**RAW3, "cao": CAO_RUN[2]}), (first, []))
+        reply = reply_with(ROWS_PLAIN, "The CTO cites no sources.")
+        result, logs = synthesize_checked([CAO, CTO_SRAC], reply)
+        self.assertIn("The CTO cites sources.", result["text"])
+        self.assertNotIn("The CTO cites no sources.", result["text"])
+        self.assertEqual(len(logs), 1)
+        self.assertIn("- CTO: stated confidence: 65% (Medium); evidence: named publications or links", result["text"])
+
+    def test_the_checks_run_the_false_negative_first_so_a_figure_it_writes_is_itself_checked(self):
+        # the finding states 65%; the rewrite writes 65%, which the confidence check then finds backed: no second correction
+        result, logs = synthesize_checked([CAO, CTO_SRAC], reply_with(ROWS_PLAIN, "The CTO states no confidence."))
+        self.assertIn("The CTO states a confidence of 65%.", result["text"])
+        self.assertEqual(len(logs), 1)
+
+
+class TheEachAgentInATagIsJudgedAloneTests(unittest.TestCase):
+    CELL = "| Price | not stated | {} | High |\n"
+
+    def row(self, claim_and_tags):
+        return check(HEAD3 + self.CELL.format(claim_and_tags), RAW3)
+
+    def test_a_group_tag_drops_the_agent_whose_finding_does_not_back_the_claim_and_keeps_the_one_that_does(self):
+        out, logs = self.row("Cold-chain export price (COO, CMO)")  # the COO's text says cold-chain cost and export price; the CMO's only shares the word price
+        self.assertIn("Cold-chain export price (COO) |", out)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("agent=CMO", logs[0])
+        self.assertNotIn("agent=COO", logs[0])
+
+    def test_one_shared_word_is_not_support_for_a_longer_claim(self):
+        out, logs = self.row("Coastal price shock (CMO)")  # the CMO's finding shares only the word price with this three-word claim
+        self.assertEqual((out.count("(Not stated)"), len(logs)), (1, 1))
+        out, logs = self.row("Premium export margin (CMO)")  # none of these words is in the CMO's finding
+        self.assertEqual((out.count("(Not stated)"), len(logs)), (1, 1))
+
+    def test_a_group_tag_both_back_is_untouched_and_one_neither_backs_becomes_not_stated(self):
+        both = {**RAW3, "cmo": RAW3["cmo"] + " Premium export price is the upside."}  # now the CMO's finding says it too
+        cell = HEAD3 + self.CELL.format("Premium export price upside (COO, CMO)")
+        self.assertEqual(check(cell, both), (cell, []))
+        out, logs = self.row("Quarterly dividend policy (COO, CMO)")
+        self.assertIn("policy (Not stated) |", out)
+        self.assertEqual(len(logs), 2)
+
+    def test_every_separator_a_model_uses_is_split_and_each_agent_is_still_judged_alone(self):
+        for joined in ("(COO, CMO)", "(COO; CMO)", "(COO + CMO)", "(COO & CMO)", "(COO/CMO)", "(COO and CMO)"):
+            out, logs = self.row("Cold-chain export margin " + joined)
+            self.assertIn("margin (COO) |", out, joined)
+            self.assertEqual(len(logs), 1, joined)
+            self.assertIn("agent=CMO", logs[0], joined)
+
+    def test_adjacent_tags_share_the_one_claim_and_each_is_judged_alone(self):
+        out, logs = self.row("Cold-chain export margin (COO) (CMO)")
+        self.assertIn("margin (COO) (Not stated) |", out)
+        self.assertEqual(len(logs), 1)
+
+    def test_a_claim_of_one_distinctive_word_needs_only_that_word_and_a_levels_only_cell_is_left_alone(self):
+        out, logs = self.row("Premium (COO, CMO)")  # one word: the COO's finding has it, the CMO's does not
+        self.assertIn("Premium (COO) |", out)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("agent=CMO", logs[0])
+        out, logs = self.row("High (COO, CMO)")
+        self.assertEqual((out, logs), (HEAD3 + self.CELL.format("High (COO, CMO)"), []))  # only a level beside the tag: nothing to check
+
+    def test_the_prose_around_the_table_and_the_table_shape_are_untouched(self):
+        text = "Prose: the COO and CMO (COO, CMO) agree.\n\n" + HEAD3 + self.CELL.format("Cold-chain export margin (COO, CMO)") + "\n## Confidence & Evidence\nBody (COO, CMO).\n"
+        out, _ = check(text, RAW3)
+        self.assertTrue(out.startswith("Prose: the COO and CMO (COO, CMO) agree."))
+        self.assertIn("Body (COO, CMO).", out)
+        self.assertEqual(syn.trade_off_table(out), {"present": True, "rows": 1})
+
+    def test_the_wired_report_carries_the_split_tags(self):
+        rows = "| Price | not stated | Cold-chain export margin (COO, CMO) | High |\n| Feed | Low | not stated | Medium |\n| Water | Medium | not stated | Medium |\n"
+        result, logs = synthesize_checked([COO_OPS, CMO_MKT], reply_with(rows))
+        self.assertIn("margin (COO) |", result["text"])
+        self.assertEqual(len(logs), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
