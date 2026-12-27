@@ -521,6 +521,42 @@ class DetectConflictsTests(unittest.TestCase):
         self.assertEqual(len(inputs), cd.MAX_AGENTS)
 
 
+class TheExtractTokenCapTests(unittest.TestCase):
+    """The extract-claims cap: 3000 by default (the COO's long answer hit the old 1500, stop_reason=max_tokens, and its claims were lost), CONFLICT_EXTRACT_MAX_TOKENS overrides it,
+    and the compare-claims cap stays 1000."""
+
+    def extract_cap(self, env):
+        fake = FakeHaiku(extractions={"cao": CAO_CLAIMS})
+        with mock.patch.dict(os.environ, env, clear=False), contextlib.redirect_stdout(io.StringIO()):
+            cd.extract_claims(CAO_TEXT, "cao", client=fake)
+        return fake.calls[0][2]["max_tokens"]
+
+    def test_the_default_is_3000_when_the_variable_is_not_set(self):
+        self.assertEqual(cd.EXTRACT_MAX_TOKENS, 3000)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(cd.EXTRACT_MAX_TOKENS_ENV, None)
+            self.assertEqual(cd.extract_max_tokens(), 3000)
+            self.assertEqual(self.extract_cap({}), 3000)
+
+    def test_the_variable_overrides_the_cap_of_an_extraction(self):
+        self.assertEqual(cd.EXTRACT_MAX_TOKENS_ENV, "CONFLICT_EXTRACT_MAX_TOKENS")
+        self.assertEqual(self.extract_cap({cd.EXTRACT_MAX_TOKENS_ENV: "4500"}), 4500)
+        self.assertEqual(self.extract_cap({cd.EXTRACT_MAX_TOKENS_ENV: " 2000 "}), 2000)
+
+    def test_a_blank_zero_negative_or_unreadable_value_falls_back_to_the_default(self):
+        for value in ("", "   ", "0", "-5", "abc", "1.5", "3000 tokens"):
+            with mock.patch.dict(os.environ, {cd.EXTRACT_MAX_TOKENS_ENV: value}):
+                self.assertEqual(cd.extract_max_tokens(), 3000, repr(value))
+
+    def test_the_comparison_keeps_its_own_cap_whatever_the_variable_says(self):
+        self.assertEqual(cd.COMPARE_MAX_TOKENS, 1000)
+        fake = FakeHaiku(comparisons={frozenset({"cao", "cmo"}): reply(conflicts=[])})
+        with mock.patch.dict(os.environ, {cd.EXTRACT_MAX_TOKENS_ENV: "4500"}), contextlib.redirect_stdout(io.StringIO()):
+            cd.compare_claims([claim("cao")], [claim("cmo")], client=fake)
+        self.assertEqual(fake.calls[0][0], "compare")
+        self.assertEqual(fake.calls[0][2]["max_tokens"], 1000)
+
+
 class TheSwitchTests(unittest.TestCase):
     def test_it_is_off_unless_exactly_on(self):
         for value in ("on", "true", "1", "yes", " TRUE "):
