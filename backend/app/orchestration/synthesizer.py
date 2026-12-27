@@ -27,7 +27,8 @@ claims, the type and the severity, exactly as detected, so the model cannot soft
 decision is the human's. No report, no conflicts, or a report whose check did not run (status "unavailable") leaves the output exactly as it was. The section is also added to the labelled-join
 fallback, so a failed model call still tells the reader about the clash.
 
-ATTRIBUTION CHECKS. ``validate_and_correct_attributions`` runs on the model's reply (before code adds its sections), in code, with no model call. (1) A confidence percentage written beside a specialist
+ATTRIBUTION CHECKS. ``validate_and_correct_attributions`` runs on the model's reply (before code adds its sections), in code, with no model call. (3) A negative claim that a finding contradicts ("the CTO cites no
+sources") is rewritten to the true positive. (1) A confidence percentage written beside a specialist
 ("CTO 70%") must be one that specialist's finding states, else it becomes "Confidence: Not stated by agent". (2) A specialist tag ("(CTO)") in a Trade-Off Analysis cell must be backed by the words of
 that cell in that specialist's finding, else it becomes "(Not stated)". Each correction is a logged warning (agent and position only); the job never fails. Narrow on purpose: the prompt rules stay
 the first defence and the COO gate the last.
@@ -49,7 +50,7 @@ from app.models.conflict import SEVERITIES, ConflictReport
 from app.models.scenario import ScenarioReport
 from app.orchestration import orchestration_ledger
 from app.orchestration.scenario_modeler import scenario_section
-from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, epistemic_tags
+from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, cites_sources, epistemic_tags, stated_confidence
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +293,7 @@ ATTRIBUTION_AGENTS = ("CAO", "CMO", "COO", "CTO", "CSO")  # the labels the model
 NOT_STATED_CONFIDENCE = "Confidence: Not stated by agent"
 NOT_STATED_TAG = "(Not stated)"
 CONFIDENCE_TOLERANCE_PCT = 0.5  # a figure is in a finding when it is within half a point of one the finding states (69.8% for 70%): a rounding, not an invention
+TABLE_CLAIM_MIN_SHARED = 2  # ...AND at least this many of them (fewer when the claim has fewer): ONE shared word ("price") is not support for a three-word claim
 TABLE_CLAIM_MIN_OVERLAP = 0.25  # a tagged table cell is backed when at least this share of its distinctive words and numbers is in that specialist's finding: LOW on purpose, so a fair paraphrase keeps its tag and only a claim that is (nearly) absent loses it
 
 _AGENT = "(?:" + "|".join(ATTRIBUTION_AGENTS) + ")"
@@ -307,7 +309,7 @@ _CONFIDENCE_PHRASE = re.compile(
     rf"\b(?P<agent>{_AGENT})\b(?P<mid>(?:(?!\b{_AGENT}\b)[^.\n|;]){{0,40}}?)(?P<conf>(?i:confiden(?:ce|t))\b(?P<gap>[^\d%.\n|;]{{0,25}}?))(?P<num>{_NUMBER})\s*%(?P<close>\)?)")
 _STATED_PERCENT = re.compile(rf"(?P<a>{_NUMBER})(?:\s*(?:-|\u2013|\u2014|to)\s*(?P<b>{_NUMBER}))?\s*(?:%|(?i:per\s?cent)\b)")
 _STATED_FRACTION = re.compile(r"(?i:confiden(?:ce|t))\b[^\d.\n%]{0,25}?(?P<f>0?\.\d+|1\.0+)\b(?!\s*%)")
-_TABLE_TAG = re.compile(rf"\((?P<agents>{_AGENT}(?:\s*(?:,|/|&|and)\s*{_AGENT})*)\)")
+_TABLE_TAG = re.compile(rf"\((?P<agents>{_AGENT}(?:\s*(?:,|;|/|&|\+|and)\s*{_AGENT})*)\)")
 _AGENT_WORD = re.compile(_AGENT)
 _WORD = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
 _STOP_WORDS = frozenset(
@@ -374,27 +376,141 @@ def _correct_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
     return _CONFIDENCE_DIRECT.sub(direct, _CONFIDENCE_PHRASE.sub(phrase, text))
 
 
+# CHECK 3: a NEGATIVE claim about a specialist that the specialist's own finding contradicts ("the CTO cites no sources", "states no confidence", "did not mention X"). Only the UNQUALIFIED claim is judged:
+# "cites no sources for the Vietnam figures" is narrower than a finding can contradict, so it is left alone, as is a claim about a group ("the CMO and CTO cite no sources") and about an agent with no finding.
+_SRC_NOUN = r"(?:sources?|citations?|references?)\b"  # the \b matters: without it "sources" backs off to "source" and the qualifier below is looked for after the "s"
+_CONF_NOUN = r"confidence(?:\s+(?:figures?|levels?|scores?|percentages?|ratings?))?\b"
+_QUALIFIED = r"(?!\s+(?:figures?|levels?|scores?|percentages?|ratings?)\b)(?!\s+(?:for|on|about|regarding|to|in|of|beyond|other|besides|apart|from|that|which|behind|supporting|here|there)\b)"  # the first lookahead keeps "confidence figure" whole when it backs off to "confidence"
+_LEAD = rf"\b(?P<agent>{_AGENT})\b(?:(?!\b{_AGENT}\b)[^.\n|;]){{0,60}}?"
+_VERB_FORMS = {"cite": ("cited", "cites"), "name": ("named", "names"), "give": ("gave", "gives"), "provide": ("provided", "provides"), "list": ("listed", "lists"), "reference": ("referenced", "references"),
+               "state": ("stated", "states"), "report": ("reported", "reports"), "offer": ("offered", "offers"), "express": ("expressed", "expresses")}
+_NO_SOURCES = re.compile(
+    _LEAD + r"(?P<neg>(?i:"
+    r"\b(?P<v1>cites?|cited|gives?|gave|names?|named|provides?|provided|offers?|offered|lists?|listed)\s+no\s+(?P<n1>" + _SRC_NOUN + r")"
+    r"|\b(?P<aux>did not|didn't|does not|doesn't)\s+(?P<v2>cite|name|give|provide|list|reference)\s+(?:any\s+)?(?P<n2>" + _SRC_NOUN + r")"
+    r"|\bwithout\s+(?P<v3>citing\s+|naming\s+)?(?:any\s+)?(?P<n3>" + _SRC_NOUN + r")"
+    r"))(?:\s+at\s+all)?" + _QUALIFIED)
+_NO_CONFIDENCE = re.compile(
+    _LEAD + r"(?P<neg>(?i:"
+    r"\b(?P<v1>states?|stated|gives?|gave|reports?|reported|offers?|offered|provides?|provided|expresses?|expressed)\s+no\s+(?P<n1>" + _CONF_NOUN + r")"
+    r"|\b(?P<aux>did not|didn't|does not|doesn't)\s+(?P<v2>state|give|report|offer|provide|express)\s+(?:any\s+|a\s+)?(?P<n2>" + _CONF_NOUN + r")"
+    r"))(?:\s+at\s+all)?" + _QUALIFIED)
+_NO_CONFIDENCE_AFTER = re.compile(
+    r"(?P<neg>(?i:\bno\s+(?P<n3>" + _CONF_NOUN + r")\s+(?P<tail>(?:(?:was|is|were)\s+)?(?:stated|given|reported|expressed)\s+(?:by|for)\s+(?:the\s+)?)))" + rf"(?P<agent>{_AGENT})\b")
+_NO_MENTION = re.compile(
+    _LEAD + r"(?P<neg>(?i:(?P<aux>did not|didn't|does not|doesn't)\s+mention|\b(?P<mk>makes|made)\s+no\s+mention\s+of))\s+(?P<topic>[^.;,\n|]{2,80}?)"
+    r"(?=\s*(?:[.;,\n|]|\Z)|\s+(?i:but|while|whereas|so|because|although|though|which)\b)")
+_GROUP_BEFORE = re.compile(rf"\b{_AGENT}\b\s*(?:,|/|&|\band\b)\s*$")
+_GROUP_AFTER = re.compile(rf"\s*(?:,|/|&|\band\b)\s*{_AGENT}\b")
+
+
+def _a(noun: str) -> str:
+    """"sources" stays, "source" becomes "a source": the true positive of "no source"."""
+    return noun if noun.lower().endswith("s") else f"a {noun}"
+
+
+def _correct_false_negatives(text: str, raw_by_agent: dict[str, str]) -> str:
+    """CHECK 3. "No sources" is contradicted when the finding cites one (a [n] or [M#] marker, or a named publication, link or author-year: shared_context.cites_sources); "no confidence" when it states a
+    figure of its own (shared_context.stated_confidence), which then goes into the sentence; "did not mention X" when ONE sentence of the finding holds every distinctive word of X. The negation is rewritten
+    to the true positive ("cites no sources" -> "cites sources"). One warning per correction: the agent and the kind of claim, never the model's words."""
+    sentence_tokens: dict[str, list[set[str]]] = {}
+
+    def sentences_of(agent: str, raw: str) -> list[set[str]]:
+        if agent not in sentence_tokens:
+            sentence_tokens[agent] = [tokens for tokens in (_claim_tokens(part) for part in re.split(r"[.!?\n]+", raw)) if tokens]
+        return sentence_tokens[agent]
+
+    def no_sources(found: re.Match[str], raw: str) -> str | None:
+        if not cites_sources(raw):
+            return None
+        if found.group("v1"):
+            return f"{found.group('v1')} {_a(found.group('n1'))}"
+        if found.group("v2"):
+            return f"{_VERB_FORMS[found.group('v2').lower()][0 if found.group('aux').lower().startswith('did') else 1]} {_a(found.group('n2'))}"
+        verb = (found.group("v3") or "").strip()
+        return f"{verb} {_a(found.group('n3'))}" if verb else f"with {_a(found.group('n3'))}"
+
+    def no_confidence(found: re.Match[str], raw: str) -> str | None:
+        value = stated_confidence(raw)
+        if value is None:
+            return None
+        if found.group("v1"):
+            return f"{found.group('v1')} a {found.group('n1')} of {value}%"
+        return f"{_VERB_FORMS[found.group('v2').lower()][0 if found.group('aux').lower().startswith('did') else 1]} a {found.group('n2')} of {value}%"
+
+    def no_confidence_after(found: re.Match[str], raw: str) -> str | None:
+        value = stated_confidence(raw)
+        return None if value is None else f"{found.group('n3')} of {value}% {found.group('tail')}{found.group('agent')}"
+
+    def no_mention(found: re.Match[str], raw: str) -> str | None:
+        tokens = _claim_tokens(found.group("topic"))
+        if not tokens or not any(tokens <= sentence for sentence in sentences_of(found.group("agent"), raw)):
+            return None
+        past = (found.group("aux") or found.group("mk")).lower().startswith(("did", "made"))
+        return f"{'mentioned' if past else 'mentions'} {found.group('topic')}"
+
+    def run(pattern: re.Pattern[str], kind: str, rewrite: Any, current: str, agent_last: bool = False) -> str:
+        def callback(found: re.Match[str]) -> str:
+            agent = found.group("agent")
+            if agent_last:
+                grouped = bool(_GROUP_AFTER.match(found.string, found.end()))
+            else:
+                grouped = bool(_GROUP_BEFORE.search(found.string[max(0, found.start() - 16):found.start()]))
+            raw = raw_by_agent.get(agent.lower(), "")
+            if grouped or not raw.strip():
+                return found.group(0)
+            fixed = rewrite(found, raw)
+            if fixed is None:
+                return found.group(0)
+            logger.warning("synthesizer: corrected a false negative claim (agent=%s, claim=%s): the agent's finding contradicts it", agent, kind)
+            if found.group("neg")[:1].isupper():  # "No confidence figure was given by the CTO." opens its sentence
+                fixed = fixed[:1].upper() + fixed[1:]
+            return found.string[found.start():found.start("neg")] + fixed
+        return pattern.sub(callback, current)
+
+    text = run(_NO_SOURCES, "no sources", no_sources, text)
+    text = run(_NO_CONFIDENCE, "no confidence", no_confidence, text)
+    text = run(_NO_CONFIDENCE_AFTER, "no confidence", no_confidence_after, text, agent_last=True)
+    return run(_NO_MENTION, "no mention", no_mention, text)
+
+
+def _backs(claim: set[str], have: set[str]) -> bool:
+    """Does a specialist's finding (its distinctive words, ``have``) back a table claim (its distinctive words, ``claim``, not empty)? At least TABLE_CLAIM_MIN_OVERLAP of the claim, and at least
+    TABLE_CLAIM_MIN_SHARED words (fewer for a shorter claim): one shared word is a coincidence, not support."""
+    shared = len(claim & have)
+    return shared >= min(TABLE_CLAIM_MIN_SHARED, len(claim)) and shared / len(claim) >= TABLE_CLAIM_MIN_OVERLAP
+
+
 def _correct_cell(cell: str, row: int, column: int, raw_by_agent: dict[str, str], raw_tokens: dict[str, set[str]]) -> str:
-    """One table cell. Each tag such as \"(CTO)\" is kept when that specialist's finding holds at least TABLE_CLAIM_MIN_OVERLAP of the claim it sits beside (the text before it, or after it when it comes first).
-    An unbacked specialist is dropped from the tag; a tag with none left becomes NOT_STATED_TAG. A cell with nothing to check (only a level such as \"Medium\") is left as it is."""
+    """One table cell. EVERY specialist in a tag is judged on its own: "(COO, CMO)" keeps the COO only when the CMO's finding does not back the claim, and "(COO) (CMO)" is two tags with one claim.
+    A specialist is backed when its finding holds the cell's claim (the text before the tag, or after it when nothing comes first): see ``_backs``. An unbacked specialist is dropped from the tag; a
+    tag with none left becomes NOT_STATED_TAG. A cell with nothing to check (only a level such as "Medium") is left as it is."""
     tags = list(_TABLE_TAG.finditer(cell))
     if not tags:
         return cell
+    runs: list[list[re.Match[str]]] = []  # tags with only blanks between them are one run and share one claim
+    for tag in tags:
+        if runs and not cell[runs[-1][-1].end():tag.start()].strip():
+            runs[-1].append(tag)
+        else:
+            runs.append([tag])
+    replacement_of: dict[int, str] = {}
+    for index, run in enumerate(runs):
+        before = cell[(runs[index - 1][-1].end() if index else 0):run[0].start()]
+        after = cell[run[-1].end():(runs[index + 1][0].start() if index + 1 < len(runs) else len(cell))]
+        claim = _claim_tokens(before) or _claim_tokens(after)
+        for tag in run:
+            agents = _AGENT_WORD.findall(tag.group("agents"))
+            kept = agents if not claim else [a for a in agents if _backs(claim, raw_tokens.setdefault(a, _claim_tokens(raw_by_agent.get(a.lower(), ""))))]
+            if len(kept) != len(agents):
+                for agent in agents:
+                    if agent not in kept:
+                        logger.warning("synthesizer: corrected an unsupported trade-off table attribution (agent=%s, row=%d, column=%d): the cell's claim is not in that agent's finding", agent, row, column)
+                replacement_of[tag.start()] = "(" + ", ".join(kept) + ")" if kept else NOT_STATED_TAG
     pieces: list[str] = []
     cursor = 0
-    for index, tag in enumerate(tags):
-        before = cell[(tags[index - 1].end() if index else 0):tag.start()]
-        after = cell[tag.end():(tags[index + 1].start() if index + 1 < len(tags) else len(cell))]
-        claim = _claim_tokens(before) or _claim_tokens(after)
-        agents = _AGENT_WORD.findall(tag.group("agents"))
-        kept = agents if not claim else [a for a in agents if (lambda have: bool(claim & have) and len(claim & have) / len(claim) >= TABLE_CLAIM_MIN_OVERLAP)(raw_tokens.setdefault(a, _claim_tokens(raw_by_agent.get(a.lower(), ""))))]
-        replacement = tag.group(0)
-        if len(kept) != len(agents):
-            for agent in agents:
-                if agent not in kept:
-                    logger.warning("synthesizer: corrected an unsupported trade-off table attribution (agent=%s, row=%d, column=%d): the cell's claim is not in that agent's finding", agent, row, column)
-            replacement = "(" + ", ".join(kept) + ")" if kept else NOT_STATED_TAG
-        pieces.append(cell[cursor:tag.start()] + replacement)
+    for tag in tags:
+        pieces.append(cell[cursor:tag.start()] + replacement_of.get(tag.start(), tag.group(0)))
         cursor = tag.end()
     return "".join(pieces) + cell[cursor:]
 
@@ -426,11 +542,13 @@ def _correct_table_attributions(text: str, raw_by_agent: dict[str, str]) -> str:
 
 def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -> str:
     """
-    Two deterministic checks of the MODEL's text against what each specialist actually wrote (``raw_findings``: agent id -> that agent's finding text). Pure code, no model call, fast.
+    Three deterministic checks of the MODEL's text against what each specialist actually wrote (``raw_findings``: agent id -> that agent's finding text). Pure code, no model call, fast.
       1. A confidence percentage written beside a specialist ("CTO 70%", "CAO confidence is 80%") must be a figure that specialist's finding states (within CONFIDENCE_TOLERANCE_PCT; a range end, a
          "percent" or a fraction beside the word confidence counts). If it is not, it is replaced by "Confidence: Not stated by agent". An agent with no finding states nothing, so any figure given to it goes.
-      2. A specialist tag such as "(CTO)" in a Trade-Off Analysis cell must be backed by the words of that cell in that specialist's finding (TABLE_CLAIM_MIN_OVERLAP of its distinctive words). If it
-         is not, the tag becomes "(Not stated)" (or keeps only the specialists that are backed).
+      2. A specialist tag such as "(CTO)" in a Trade-Off Analysis cell must be backed by the words of that cell in that specialist's finding (``_backs``: TABLE_CLAIM_MIN_OVERLAP of its distinctive words and at
+         least TABLE_CLAIM_MIN_SHARED of them). EACH specialist in a tag such as "(COO, CMO)" is judged alone. If one is not backed, it is dropped from the tag ("(Not stated)" when none is left).
+      3. A NEGATIVE claim about a specialist that its finding contradicts: "cites no sources" when the finding cites one, "states no confidence" when it states a figure, "did not mention X" when a
+         sentence of the finding holds X. It is rewritten to the true positive ("cites sources"). Run FIRST, so a figure it writes is then checked by 1.
     A correction is silent to the reader and one ``logger.warning`` for us (the agent and the position, never the text, which can carry request data). It never fails the job, never raises, and a text
     with nothing to correct comes back unchanged. NARROW ON PURPOSE: prose claims ("the CTO noted ...") cannot be checked by matching, so they stay with the prompt rules and the COO gate.
     """
@@ -438,7 +556,7 @@ def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -
         return synthesis_text
     try:
         raw_by_agent = {str(agent).lower(): answer if isinstance(answer, str) else "" for agent, answer in raw_findings.items()}
-        return _correct_table_attributions(_correct_confidences(synthesis_text, raw_by_agent), raw_by_agent)
+        return _correct_table_attributions(_correct_confidences(_correct_false_negatives(synthesis_text, raw_by_agent), raw_by_agent), raw_by_agent)
     except Exception as exc:  # a check must never cost the user an answer
         logger.warning("synthesizer: the attribution check failed (%s); the text is returned as the model wrote it", type(exc).__name__)
         return synthesis_text

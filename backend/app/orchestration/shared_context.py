@@ -18,7 +18,7 @@ CONCURRENCY. Every method takes one ``asyncio.Lock``, so the coroutines of a run
 LIMIT: an asyncio.Lock protects coroutines on ONE event loop; it is not a lock between OS threads. The executor runs a whole plan on one loop, which is what it is for.
 
 EPISTEMIC TAGS. ``epistemic_tags(text)`` reads what an agent's answer says about its own certainty, using only signals the repo already defines: the stated "Confidence: NN%"
-(governance.scoring.extract_confidence), the evidence it cites ([n] knowledge-base documents, [M#] memory notes, "general knowledge") and a "Recommendation for CEO review" flag. They are
+(``stated_confidence`` below: a threshold such as "below 60%" is not a figure), the evidence it cites ([n] knowledge-base documents, [M#] memory notes, "general knowledge") and a "Recommendation for CEO review" flag. They are
 TEXT-DERIVED: they say what the agent claimed, not whether the claim is true. The bands (High >= 75, Medium 50 to 74, Low < 50) are the memory controller's; a test pins that they agree.
 """
 
@@ -30,8 +30,6 @@ import json
 import re
 import uuid
 from typing import Any
-
-from app.governance.scoring import extract_confidence
 
 MAX_KEYS = 64
 MAX_VALUE_CHARS = 40_000
@@ -72,14 +70,71 @@ _MEMORY_CITE = re.compile(r"\[M\d{1,3}\]")
 _GENERAL_KNOWLEDGE = re.compile(r"(?i)\bgeneral knowledge\b")
 _CEO_REVIEW = re.compile(r"(?i)recommendation for ceo review")
 
+# A stated confidence is a figure the answer gives for ITSELF. governance.scoring.extract_confidence (the constitutional score's reader, left as it is) takes the first "confidence ... NN%" it sees, so an answer that opens
+# "confidence is below 60% on the Vietnam numbers" and later says "overall confidence is about 65%" was recorded as 60: a threshold, not a figure, and a number that contradicted the answer's own text.
+_CONFIDENCE_MENTION = re.compile(r"(?i)\bconfidence\b(?P<gap>[^.\n]{0,40}?)(?P<a>\d{1,3})\s*%|(?P<b>\d{1,3})\s*%\s*confiden")
+_BOUND_BEFORE = re.compile(r"(?i)(?:\b(?:below|under|beneath|less than|lower than|above|over|exceeds?|exceeding|at least|at most|no more than|no less than|more than|beyond|up to)\s+(?:the\s+|a\s+|an\s+)?|[<>\u2264\u2265]=?\s*)$")
+_BOUND_AFTER = re.compile(r"(?i)^\s*%\s*(?:line|threshold|bar|mark|cut-?off|floor|ceiling|minimum|maximum|limit)\b")
+_OVERALL = re.compile(r"(?i)\b(?:overall|in total|headline|net)\b")
+_SENTENCE_BREAK = re.compile(r"[.!?;\n]")
+
+
+def stated_confidence(text: Any) -> int | None:
+    """
+    The confidence an answer states for itself, as a whole percentage, or None. A figure that is only a BOUND ("below 60%", "at least 70%", "the 60% line") is skipped. Of the figures left, one the
+    answer calls OVERALL wins; otherwise the first. So "confidence is below 60% on X ... overall confidence is about 65%" is 65, and "Confidence: 60% for structure, but only 35% for figures" is 60 (the headline,
+    as before). Pure; never raises.
+    """
+    body = text if isinstance(text, str) else ""
+    first: int | None = None
+    for found in _CONFIDENCE_MENTION.finditer(body):
+        name = "a" if found.group("a") is not None else "b"
+        value = int(found.group(name))
+        if not 0 <= value <= 100:
+            continue
+        at, end = found.start(name), found.end(name)
+        if _BOUND_BEFORE.search(body[max(0, at - 30):at]) or _BOUND_AFTER.match(body[end:end + 40]):
+            continue
+        lead = _SENTENCE_BREAK.split(body[max(0, found.start() - 25):found.start()])[-1]
+        if _OVERALL.search(lead + (found.group("gap") or "")):
+            return value
+        if first is None:
+            first = value
+    return first
+
+
+# A source the answer NAMES without a [n] marker: a link, "et al", an author-year (Boyd 2017), a "Source:" line, or an acronym with a publication (the SRAC biofloc publication). Narrow on purpose: a false
+# "it cites a source" is as unfaithful as a false "it cites none". The knowledge-base footer is NOT one: it lists what was RETRIEVED, not what the answer relied on.
+_NOT_A_YEAR_LABEL = "January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec|FY|Q[1-4]|H[12]"
+_NAMED_SOURCE = re.compile(
+    r"https?://\S+|\bwww\.\S+|\bet al\b"
+    r"|\((?!(?:" + _NOT_A_YEAR_LABEL + r"|CAO|CMO|COO|CTO|CSO|CEO)\b)[A-Z][A-Za-z.'\-]{2,}(?:\s+(?:and|&)\s+[A-Z][A-Za-z.'\-]{2,})?(?:\s+et al\.?)?,?\s+(?:19|20)\d{2}[a-z]?\)"
+    r"|^\W*[Ss]ources?\s*:\s*(?!(?:general knowledge|none|n/?a|no sources?)\b)\S"
+    r"|\b(?!(?:CAO|CMO|COO|CTO|CSO|CEO|CFO)\b)[A-Z]{2,8}\b(?:\s+[A-Za-z\-]+){0,3}?\s+(?:[Pp]ublication|[Bb]ulletin|[Ff]act ?[Ss]heet|[Jj]ournal)\b",
+    re.MULTILINE)
+
+
+_FOOTER_CUT = re.compile(r"(?im)^\s*(?:-{3,}\s*)?knowledge base documents retrieved for this answer:.*\Z", re.DOTALL)  # what was RETRIEVED, not what the answer relied on
+
+
+def named_source(text: Any) -> bool:
+    """True when the text names a source without a [n] marker (see _NAMED_SOURCE). Pure; never raises."""
+    return bool(_NAMED_SOURCE.search(_FOOTER_CUT.sub("", text if isinstance(text, str) else "")))
+
+
+def cites_sources(text: Any) -> bool:
+    """True when an answer cites at least one source: a [n] knowledge-base marker, a [M#] memory marker or a named source. \"general knowledge\" is not a source. Pure; never raises."""
+    body = text if isinstance(text, str) else ""
+    return bool(_DOCUMENT_CITE.search(body) or _MEMORY_CITE.search(body) or named_source(body))
+
 
 def epistemic_tags(text: Any) -> dict[str, Any]:
     """
     What an answer says about its own certainty (see the module note). Keys: confidence_pct (int 0-100 or None), confidence_band, evidence (a list drawn from
-    "knowledge-base documents ([n])", "memory notes ([M#])", "general knowledge", or ["no sources cited"]) and flagged_for_ceo_review (bool). Never raises.
+    "knowledge-base documents ([n])", "memory notes ([M#])", "general knowledge", "named publications or links", or ["no sources cited"]) and flagged_for_ceo_review (bool). Never raises.
     """
     body = text if isinstance(text, str) else ""
-    pct = extract_confidence(body)
+    pct = stated_confidence(body)
     evidence = []
     if _DOCUMENT_CITE.search(body):
         evidence.append("knowledge-base documents ([n])")
@@ -87,6 +142,8 @@ def epistemic_tags(text: Any) -> dict[str, Any]:
         evidence.append("memory notes ([M#])")
     if _GENERAL_KNOWLEDGE.search(body):
         evidence.append("general knowledge")
+    if named_source(body):
+        evidence.append("named publications or links")
     return {"confidence_pct": pct, "confidence_band": confidence_band(pct), "evidence": evidence or ["no sources cited"],
             "flagged_for_ceo_review": bool(_CEO_REVIEW.search(body))}
 
