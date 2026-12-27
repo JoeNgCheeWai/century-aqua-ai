@@ -12,7 +12,7 @@ LIFECYCLE   consultation:  queued -> running -> delivered                      (
   * delivered              (consultation) the COO quality gate passed: final_report is returned at once. No CEO of ours is involved; the subscriber decides whether it satisfies them.
   * pending_approval       (internal) the session finished AND the COO quality gate passed. The caller sees the status and "Report is awaiting CEO review." and NO report.
   * approved               (internal) the CEO released it: final_report is returned. Who needs the CEO is decided in ONE place, needs_ceo_approval(job.tier), and it FAILS CLOSED: only a named
-                           commercial tier skips the CEO; an internal, unknown or blank tier is held. THE COO GATE IS THE SAME FOR EVERY TIER and a report that fails it is never delivered.
+                           commercial tier skips the CEO; an internal, unknown or blank tier is held. THE COO GATE IS THE SAME FOR EVERY TIER and a report that fails it is not delivered (the one exception is the opt-in auto-approval rule below).
   * failed                 an error, a refusal, a gate that did not pass, or the 240 s timeout. The user gets a plain error and no report.
   The CEO's own key (X-Internal-CEO-Key) on GET also returns the DRAFT and the gate's verdict of a job that is pending_approval (to review it) or failed at the gate (to see why).
 
@@ -22,6 +22,10 @@ parallel (parallel_executor), synthesize (the existing Sonnet synthesizer; no mo
 THE COO QUALITY GATE reuses the consultation gate's own pieces (consult_quality_gate.GATE_SYSTEM_PROMPT and parse_gate_verdict, one council.call_model call, no retry) and keeps its fail-closed rule:
 approval needs a well-formed verdict with no violation; a rejection, a malformed reply, a timeout or a budget stop is NOT a pass. It does NOT reuse that gate's four-heading format check: the Chief of
 Staff's synthesizer writes a different format, which that check would always reject. Code still checks, first and for free, that every executive that did not contribute is named in the report.
+
+AUTO-APPROVAL RULES (opt-in: ENABLE_GATE_AUTO_APPROVAL, default off; SYSTEM_MANUAL 8.8). When the COO MODEL rejects a report and every violation it listed is MINOR by orchestration/auto_approval_rules (a logical
+inference, an over-generalisation, narrative smoothing), the rejection is overridden and the report goes on as if the gate had passed, with a note in it and the original verdict kept in the job's gate. Anything else stays
+rejected: a major or unplaceable violation, a code check, an error, a rejection that lists no violation. EVERY decision is one AdminAuditLog row (``auto_approval_decision``); if that row cannot be written the report is NOT approved.
 
 SECURITY. POST and GET are gated by INTERNAL_BOARDROOM_KEY (the platform's own server holds it; user_tier and user_id are THAT server's claims, as for the executives' endpoints): without a key a caller
 could start Sonnet sessions with a self-declared tier. Only user_tier "consultation" is accepted (anything else is 403). A job is readable only by the user it was made for (X-User-Id), else 404.
@@ -54,6 +58,8 @@ from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
 from app.orchestration import orchestration_ledger as cost_ledger
+from app.orchestration.auto_approval_rules import AutoApprovalRules
+from app.orchestration.auto_approval_rules import enabled as auto_approval_enabled
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -70,6 +76,7 @@ AUDIT_ACTION, APPROVAL_ACTION = "boardroom_session", "boardroom_approval"
 DELIVERED_ACTION, AWAITING_ACTION = "boardroom_delivered", "boardroom_awaiting_ceo_approval"  # the decision row written after the session row: who has the report now
 COST_ESTIMATE_ACTION = "boardroom_cost_estimate"  # one row per launch attempt when cost tracking is on: the estimate, the budget and whether the session was let through
 MAX_COST_ENV, DEFAULT_MAX_COST_USD = "BOARDROOM_MAX_COST", 5.0  # dollars one session may be ESTIMATED to cost before it is refused with HTTP 402
+AUTO_APPROVAL_ACTION = "auto_approval_decision"  # one row per COO REJECTION the auto-approval rules looked at (ENABLE_GATE_AUTO_APPROVAL): counts, violation types and the decision; never the violations' text
 AUDIT_ACTOR, AUDIT_TARGET = "ai_boardroom", "BoardroomJob"
 AUDIT_TIMEOUT_SECONDS = 3.0
 CHARS_PER_TOKEN = 4
@@ -303,6 +310,55 @@ async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, di
     return parallel, report, await coo_quality_gate(job.query, parallel, report)
 
 
+_REVIEW_LINE = re.compile(r"(?mi)^[ \t>*_-]*recommendation for human review\s*:.*$")
+
+
+def _auto_flag(gate: dict[str, Any] | None) -> dict[str, Any]:
+    """{"auto_approved": True} for the session row of a job the auto-approval rules released, else {}: the audit trail then says which delivered reports the COO had rejected."""
+    return {"auto_approved": True} if isinstance(gate, dict) and gate.get("auto_approved") else {}
+
+
+def _with_auto_approval_note(report: str, minor_count: int) -> str:
+    """The report with the auto-approval note put BEFORE its closing "Recommendation for human review:" line (Clause 0: that line stays last), or at the end when there is none. The note says how many
+    issues the COO raised, that the rules called them all minor, and that the classification is a heuristic. It carries none of the violations' text."""
+    note = (f"---\n**Note:** This report was auto-approved despite a COO rejection. The COO raised {minor_count} issue(s), and the automatic rules classed every one as minor (a logical inference, an over-generalisation "
+            "or a paraphrase) and none as a fabrication. That classification is a heuristic, not a check: read the report with that in mind.")
+    matches = list(_REVIEW_LINE.finditer(report))
+    if not matches:
+        return report.rstrip() + "\n\n" + note
+    at = matches[-1].start()
+    return report[:at].rstrip() + "\n\n" + note + "\n\n" + report[at:]
+
+
+async def _apply_auto_approval(job: Job, gate: dict[str, Any], report: str) -> tuple[dict[str, Any], str]:
+    """
+    The auto-approval rules, applied to a COO REJECTION. Returns (gate, report): unchanged unless the rejection is overridden. Eligible only when ENABLE_GATE_AUTO_APPROVAL is on, the gate's status is
+    "rejected", the COO MODEL made the decision (not a code check) and it listed at least one violation. It then writes ONE ``auto_approval_decision`` row, and the report is approved only when every violation
+    is minor AND that row was written (no audit, no approval). NEVER RAISES: any error here leaves the rejection as it was.
+    """
+    try:
+        violations = gate.get("violations") if isinstance(gate, dict) else None
+        if (not auto_approval_enabled() or gate.get("status") != "rejected" or gate.get("decided_by") != "coo_model" or not isinstance(violations, list) or not violations):
+            return gate, report
+        approve, reason, meta = AutoApprovalRules.should_auto_approve(violations)
+        row = {"job_id": job.job_id, "tier": job.tier, "coo_status": gate.get("status"), "auto_approved": approve, "reason": reason, "major_count": meta["major_count"],
+               "minor_count": meta["minor_count"], "violation_types": meta["violation_types"], "kinds": meta["kinds"]}
+        audit_id = await _audit(AUTO_APPROVAL_ACTION, AUDIT_ACTOR, job.job_id, row)
+        if not approve:
+            logger.warning("boardroom %s: COO rejected, NOT auto-approved (%d major violation(s))", job.job_id, meta["major_count"])
+            return gate, report
+        if audit_id is None:  # every auto-approval is audited, or it does not happen
+            logger.error("boardroom %s: COO rejected with minor violations only, but the audit row could not be written, so it was NOT auto-approved", job.job_id)
+            return gate, report
+        logger.info("boardroom %s: COO rejected, auto-approved (%d minor violation(s), 0 major)", job.job_id, meta["minor_count"])
+        released = {**gate, "status": "passed", "decided_by": "auto_approval_rules", "reason": f"auto_approved: {reason}", "auto_approved": True, "original_status": gate.get("status"),
+                    "auto_approval_audit_id": audit_id}
+        return released, _with_auto_approval_note(report, meta["minor_count"])
+    except Exception as exc:  # only the type: the violations' text is model text
+        logger.error("boardroom %s: the auto-approval check failed (%s); the rejection stands", job.job_id, type(exc).__name__)
+        return gate, report
+
+
 async def _session(job: Job) -> None:
     """
     The background task: run the session under ONE 240 s limit (the Chief of Staff run AND the gate share it), and leave the job in a terminal or waiting state.
@@ -322,17 +378,18 @@ async def _session(job: Job) -> None:
         if out is None:  # _run_and_gate already failed the job
             return
         parallel, report, gate = out
+        gate, report = await _apply_auto_approval(job, gate, report)  # a no-op unless ENABLE_GATE_AUTO_APPROVAL is on and the COO model rejected with violations
         job.gate, job.token_count, job.draft_report = gate, token_count(job.query, parallel, report, gate), report  # the draft is for the CEO's eyes only
         if gate["status"] != "passed":  # fail closed: a rejection or no verdict never reaches the CEO as a deliverable
             await _fail(job, FAILED_GENERIC, details={"reason": f"quality_gate_{gate['status']}", "elapsed_seconds": _elapsed(began)})
             return
         if needs_ceo_approval(job.tier):  # an INTERNAL caller (or any tier we do not recognise as a subscriber): the gate passed, now OUR CEO
             job.status, job.finished_at = PENDING_APPROVAL, _now()
-            await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began)})
+            await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began), **_auto_flag(gate)})
             await _decision(job, AWAITING_ACTION)
         else:  # a SUBSCRIBER is their own CEO: the COO gate passed, so the report is theirs now
             job.status, job.final_report, job.finished_at = DELIVERED, report, _now()
-            await _finish(job, {"reason": "delivered", "elapsed_seconds": _elapsed(began)})
+            await _finish(job, {"reason": "delivered", "elapsed_seconds": _elapsed(began), **_auto_flag(gate)})
             await _decision(job, DELIVERED_ACTION)
     except asyncio.CancelledError:
         job.status, job.error, job.finished_at = FAILED, "The boardroom session was cancelled. No report was delivered.", _now()

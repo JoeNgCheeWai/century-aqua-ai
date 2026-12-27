@@ -137,6 +137,11 @@ services:
         value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
       - key: ENABLE_STRATEGIC_LAYER
         value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
+      # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
+      # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
+      - key: ENABLE_GATE_AUTO_APPROVAL
+        value: "false"
       # Pre-launch cost check for POST /api/boardroom and for a consultation question to POST /api/cos: with the switch on, a session ESTIMATED over BOARDROOM_MAX_COST dollars is refused with HTTP 402 before any model call.
       - key: ENABLE_ORCHESTRATION_COST_TRACKING
         value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
@@ -301,6 +306,11 @@ services:
         value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
       - key: ENABLE_STRATEGIC_LAYER
         value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
+      # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
+      # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
+      - key: ENABLE_GATE_AUTO_APPROVAL
+        value: "false"
       # Pre-launch cost check for POST /api/boardroom and for a consultation question to POST /api/cos: with the switch on, a session ESTIMATED over BOARDROOM_MAX_COST dollars is refused with HTTP 402 before any model call.
       - key: ENABLE_ORCHESTRATION_COST_TRACKING
         value: "false"  # also turns on the per-run cost ledger, the plan_created audit row and the CoS planning tools (SYSTEM_MANUAL 10.5)
