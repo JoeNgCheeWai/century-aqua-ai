@@ -43,7 +43,8 @@ logger = logging.getLogger(__name__)
 ENABLE_ENV = "ENABLE_CONFLICT_DETECTION"
 _ON = ("on", "true", "1", "yes")
 TIER = "haiku"  # the cheap tier; model_tiers maps it to a model id from an allow-list. A caller picks a tier, never a model id.
-EXTRACT_MAX_TOKENS = 1500
+EXTRACT_MAX_TOKENS = 3000  # the DEFAULT cap of an extract-claims call (was 1500: the COO's long answer hit it, stop_reason=max_tokens, and its claims were lost). CONFLICT_EXTRACT_MAX_TOKENS overrides it.
+EXTRACT_MAX_TOKENS_ENV = "CONFLICT_EXTRACT_MAX_TOKENS"
 COMPARE_MAX_TOKENS = 1000
 CALL_TIMEOUT_SECONDS = 25.0
 MAX_AGENTS = 6
@@ -89,6 +90,15 @@ def enabled() -> bool:
 
 def configured() -> bool:
     return _client is not None or bool(os.getenv("ANTHROPIC_API_KEY"))
+
+
+def extract_max_tokens() -> int:
+    """The max_tokens of an extract-claims call: CONFLICT_EXTRACT_MAX_TOKENS when it is a positive whole number, else EXTRACT_MAX_TOKENS (3000). Read on every call. The compare-claims call never uses it."""
+    try:
+        value = int(os.getenv(EXTRACT_MAX_TOKENS_ENV, "").strip())
+    except ValueError:
+        return EXTRACT_MAX_TOKENS
+    return value if value > 0 else EXTRACT_MAX_TOKENS
 
 
 def _get_client() -> Any:
@@ -204,7 +214,7 @@ def extract_claims(agent_response: str, agent_role: str, *, client: Any = None) 
     if not text or not role:  # an answer that is only a footer or a notice has nothing to extract: no model call
         return []
     prompt = f"The specialist's role: {_clean(role.upper())}\nThe specialist's answer:\n<<<ANSWER\n{_clean(text[:MAX_RESPONSE_CHARS])}\nANSWER>>>"
-    data = _parse_json(_ask(_EXTRACT_SYSTEM, prompt, EXTRACT_MAX_TOKENS, client or _get_client(), call=f"extract-claims:{role}"))
+    data = _parse_json(_ask(_EXTRACT_SYSTEM, prompt, extract_max_tokens(), client or _get_client(), call=f"extract-claims:{role}"))
     entries = data.get("claims") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         logger.warning("conflict_detector: the claims of %s could not be read from the model's reply", role)
