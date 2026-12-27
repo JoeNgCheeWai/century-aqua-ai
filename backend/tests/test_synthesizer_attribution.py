@@ -167,5 +167,100 @@ class TheReportKeepsItsSectionsTests(unittest.TestCase):
         self.assertEqual(fake.calls[0]["max_tokens"], syn.SYNTH_MAX_TOKENS)
 
 
+CTO_SILENT = ("cto", "tech", "The standby generator should cover the aerators for the length of an outage. Aeration is the critical load.")  # no confidence, no word about disease or connectivity
+
+
+class TheAbsoluteProhibitionsAreInThePromptTests(unittest.TestCase):
+    def rule(self, number):
+        """The text of numbered prohibition ``number`` (from its number to the next one, or to the closing note)."""
+        start = syn._SYSTEM.index(f"\n{number}. ")
+        found = re.search(rf"\n{number + 1}\. |\nThe percentages and phrases", syn._SYSTEM[start + 1:])
+        return syn._SYSTEM[start:start + 1 + found.start()]
+
+    def test_the_block_is_there_once_after_the_attribution_rules_and_before_the_closing_quotes(self):
+        prompt = syn._SYSTEM
+        self.assertEqual(prompt.count("ABSOLUTE PROHIBITIONS"), 1)
+        self.assertLess(prompt.index("STRICT ATTRIBUTION RULES"), prompt.index("ABSOLUTE PROHIBITIONS"))
+        self.assertIn("stenographer", prompt)
+        self.assertIn("delete the sentence", prompt)
+        self.assertIn("they override any wish to make the report read smoothly", prompt)
+        for number in (1, 2, 3, 4, 5):
+            self.assertEqual(prompt.count(f"\n{number}. "), 1, number)
+
+    def test_rule_1_a_confidence_is_given_only_when_the_finding_states_it_and_otherwise_not_stated_by_agent(self):
+        rule = self.rule(1)
+        for needle in ("No invented confidence", "Confidence: Not stated by agent", "Never invent, estimate, round, infer or average", "never turn a word such as \"high\" or \"likely\" into a percentage",
+                       "must not appear next to that specialist's name", "no confidence stated"):
+            self.assertIn(needle, rule, needle)
+
+    def test_rule_2_every_attribution_needs_a_sentence_and_silence_is_not_a_statement(self):
+        rule = self.rule(2)
+        for needle in ("specific sentence in that specialist's own finding", "echoed", "Do not group specialists", "each of them explicitly made that exact point", "Silence is not a statement",
+                       "\"had no data\"", "the findings do not mention it"):
+            self.assertIn(needle, rule, needle)
+
+    def test_rule_3_an_incomplete_finding_is_summarised_only_for_what_is_visible(self):
+        rule = self.rule(3)
+        for needle in ("INCOMPLETE", "summarised only for what is visibly there", "Do not infer, guess or extrapolate", "do not finish a list or a recommendation that stops", "Say what is not visible"):
+            self.assertIn(needle, rule, needle)
+    def test_rule_4_conflicts_use_only_what_the_findings_say_without_dropping_the_detected_ones(self):
+        rule = self.rule(4)
+        for needle in ("Compare only claims that are explicitly present in the findings", "Never create a conflict", "You must still address every entry in DETECTED CONFLICTS",
+                       "finding does not contain, say that the finding does not state it", "do not use a number that does not match the source"):
+            self.assertIn(needle, rule, needle)
+
+    def test_rule_5_a_table_cell_names_a_specialist_only_when_that_specialists_text_supports_it(self):
+        rule = self.rule(5)
+        for needle in ("Trade-Off Analysis table", "\"(CAO)\"", "only if that specialist's own text supports", "name no specialist in the cell", "\"not stated\"", "The table's columns and rows are unchanged"):
+            self.assertIn(needle, rule, needle)
+
+    def test_the_figures_the_prohibitions_show_are_marked_as_not_to_be_used(self):
+        tail = syn._SYSTEM[syn._SYSTEM.index("\nThe percentages and phrases"):]
+        self.assertIn("show what NOT to write, or wording only", tail)
+        self.assertIn("Never use a figure unless a finding states it", tail)
+
+    def test_the_earlier_rules_the_structure_and_the_trade_off_instruction_are_untouched(self):
+        for needle in ("STRICT ATTRIBUTION RULES", "Name who said it", "Keep stated confidence whole", "Do not strengthen a claim", "Say when an answer is incomplete", "Frame conflicts exactly",
+                       "examples of wording only", "Open with the bottom line", "never by specialist", '"## Confidence & Evidence"', 'begins exactly "Recommendation for human review:"',
+                       "Factor | Biological Risk | Market Reward | Operational Cost", "3 to 5 rows", "A \"## Conflict Analysis\" section listing them is added after your answer"):
+            self.assertIn(needle, syn._SYSTEM, needle)
+        start = syn._SYSTEM.index("- When the question is a decision")
+        rule = syn._SYSTEM[start:syn._SYSTEM.index("\n", start)]
+        for part in ('write a section headed exactly "## Trade-Off Analysis"', "BEFORE the confidence section", "ONE markdown table", "3 to 5 rows"):
+            self.assertIn(part, rule, part)
+
+    def test_the_prompt_is_still_the_system_prompt_and_nothing_else_about_the_request_changed(self):
+        _, fake = synthesize_with(board_with([CAO, CTO_SILENT]), fake=FakeSonnet(REPLY))
+        self.assertEqual(fake.calls[0]["system"], syn._SYSTEM)
+        self.assertEqual(set(fake.calls[0]) - {"model", "max_tokens", "system", "messages", "thinking"}, set())
+        self.assertEqual(fake.calls[0]["max_tokens"], syn.SYNTH_MAX_TOKENS)
+
+
+class WhatTheModelCanCheckItsStatementsAgainstTests(unittest.TestCase):
+    def test_a_finding_with_no_stated_confidence_says_so_in_its_header_and_carries_no_percentage(self):
+        found = findings_in(prompt_body([CAO, CTO_SILENT]))
+        header, text = found["CTO"]
+        self.assertIn("stated confidence: no confidence stated", header)
+        self.assertNotRegex(header + text, r"\d\s*%")  # nothing in what the model reads gives the CTO a percentage to copy
+        self.assertIn("stated confidence: 80% (High)", found["CAO"][0])
+
+    def test_the_code_written_sections_name_the_agent_with_no_stated_confidence_and_invent_nothing(self):
+        result, _ = synthesize_with(board_with([CAO, CTO_SILENT]), fake=FakeSonnet(REPLY))
+        self.assertIn("- CTO: stated confidence: no confidence stated", result["text"])
+        self.assertIn("No confidence stated by: CTO.", result["text"])
+        self.assertEqual({c["agent"]: c["confidence_pct"] for c in result["contributions"]}, {"cao": 80, "cto": None})
+
+    def test_topics_a_specialist_never_mentioned_are_not_in_its_finding_so_nothing_there_supports_a_claim_about_them(self):
+        found = findings_in(prompt_body([CAO, CTO_SILENT]))
+        self.assertIn("disease", found["CAO"][1])
+        cto = (found["CTO"][0] + found["CTO"][1]).lower()
+        for topic in ("disease", "connectivity", "vietnam", "crop value"):
+            self.assertNotIn(topic, cto, topic)
+
+    def test_an_incomplete_finding_is_marked_in_its_header_where_prohibition_3_tells_the_model_to_look(self):
+        header = findings_in(prompt_body([CAO, CTO_SILENT], truncated=("cto",)))["CTO"][0]
+        self.assertIn("INCOMPLETE", header)
+        self.assertIn("INCOMPLETE", syn._SYSTEM[syn._SYSTEM.index("\n3. "):syn._SYSTEM.index("\n4. ")])
+
 if __name__ == "__main__":
     unittest.main()
