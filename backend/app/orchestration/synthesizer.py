@@ -27,7 +27,12 @@ claims, the type and the severity, exactly as detected, so the model cannot soft
 decision is the human's. No report, no conflicts, or a report whose check did not run (status "unavailable") leaves the output exactly as it was. The section is also added to the labelled-join
 fallback, so a failed model call still tells the reader about the clash.
 
-LIMITS. The synthesis is only as good as the findings, and no check proves it kept to them (a model can still blend a number wrongly); the epistemic tags are TEXT-DERIVED (what an
+ATTRIBUTION CHECKS. ``validate_and_correct_attributions`` runs on the model's reply (before code adds its sections), in code, with no model call. (1) A confidence percentage written beside a specialist
+("CTO 70%") must be one that specialist's finding states, else it becomes "Confidence: Not stated by agent". (2) A specialist tag ("(CTO)") in a Trade-Off Analysis cell must be backed by the words of
+that cell in that specialist's finding, else it becomes "(Not stated)". Each correction is a logged warning (agent and position only); the job never fails. Narrow on purpose: the prompt rules stay
+the first defence and the COO gate the last.
+
+LIMITS. The synthesis is only as good as the findings, and only those two narrow checks prove it kept to them (a model can still blend a number wrongly); the epistemic tags are TEXT-DERIVED (what an
 agent claimed, not whether it is true). The call is synchronous inside a worker thread (the SDK's blocking client), bounded by SYNTH_TIMEOUT_SECONDS.
 """
 
@@ -282,6 +287,170 @@ def labelled_join(items: list[dict[str, Any]], gaps: list[dict[str, Any]], confl
             + "\n\n" + DEFAULT_REVIEW_LINE)
 
 
+# ----------------------------------------------------------------------------------------------------------- the deterministic attribution checks (code, no model)
+ATTRIBUTION_AGENTS = ("CAO", "CMO", "COO", "CTO", "CSO")  # the labels the model writes, matched in CAPITALS only, so the English word "coo" is never an agent
+NOT_STATED_CONFIDENCE = "Confidence: Not stated by agent"
+NOT_STATED_TAG = "(Not stated)"
+CONFIDENCE_TOLERANCE_PCT = 0.5  # a figure is in a finding when it is within half a point of one the finding states (69.8% for 70%): a rounding, not an invention
+TABLE_CLAIM_MIN_OVERLAP = 0.25  # a tagged table cell is backed when at least this share of its distinctive words and numbers is in that specialist's finding: LOW on purpose, so a fair paraphrase keeps its tag and only a claim that is (nearly) absent loses it
+
+_AGENT = "(?:" + "|".join(ATTRIBUTION_AGENTS) + ")"
+_NUMBER = r"\d{1,3}(?:\.\d+)?"
+# "CTO 70%", "CTO (70%)", "CTO: 70%", "CTO at 70%", "the CTO's 70%", "the COO states 60%": the figure sits right beside the label. A figure that is followed by something else ("COO 30% water exchange") is a
+# different kind of number and is left alone.
+_CONFIDENCE_DIRECT = re.compile(
+    rf"\b(?P<agent>{_AGENT})\b(?P<poss>(?:'|\u2019)s)?(?P<gap>\s*[(:\u2013-]?\s*(?:(?i:states?|stated|gives?|reports?|rated?|rates?|at|is|was)\s+)?)(?P<num>{_NUMBER})\s*%(?P<close>\)?)"
+    r"(?:(?P<tail>\s+(?i:confidence|confident|sure|certain)\b)|(?=\s*(?:$|[,;.:)\]|\u2013\u2014-]|(?i:and|or|but|while|whereas|vs|versus|with|against)\b|\((?i:high|medium|low)\b)))",
+    re.MULTILINE)
+# "CAO confidence is 80%", "the COO's stated confidence (35%)": the nearest label before the word "confidence" (no other label in between, so "CAO and CMO confidence 80%" is the CMO's).
+_CONFIDENCE_PHRASE = re.compile(
+    rf"\b(?P<agent>{_AGENT})\b(?P<mid>(?:(?!\b{_AGENT}\b)[^.\n|;]){{0,40}}?)(?P<conf>(?i:confiden(?:ce|t))\b(?P<gap>[^\d%.\n|;]{{0,25}}?))(?P<num>{_NUMBER})\s*%(?P<close>\)?)")
+_STATED_PERCENT = re.compile(rf"(?P<a>{_NUMBER})(?:\s*(?:-|\u2013|\u2014|to)\s*(?P<b>{_NUMBER}))?\s*(?:%|(?i:per\s?cent)\b)")
+_STATED_FRACTION = re.compile(r"(?i:confiden(?:ce|t))\b[^\d.\n%]{0,25}?(?P<f>0?\.\d+|1\.0+)\b(?!\s*%)")
+_TABLE_TAG = re.compile(rf"\((?P<agents>{_AGENT}(?:\s*(?:,|/|&|and)\s*{_AGENT})*)\)")
+_AGENT_WORD = re.compile(_AGENT)
+_WORD = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
+_STOP_WORDS = frozenset(
+    "the and for with that this from are was were been being has have had not but its their they them than then there these those which what when where while will would should could can may might must "
+    "into over under onto also very more most less only both each such about between across within without around roughly approximately low medium high stated none unknown nil per via our your you who "
+    "whom whose any all some cao cmo coo cto cso".split())
+
+
+def _stated_percentages(text: Any) -> list[float]:
+    """Every percentage a finding states, as numbers: "70%", "70 percent", both ends of "60-65%", and a fraction beside the word confidence ("confidence 0.7" is 70)."""
+    body = text if isinstance(text, str) else ""
+    figures: list[float] = []
+    for found in _STATED_PERCENT.finditer(body):
+        figures.append(float(found.group("a")))
+        if found.group("b"):
+            figures.append(float(found.group("b")))
+    figures.extend(float(found.group("f")) * 100 for found in _STATED_FRACTION.finditer(body))
+    return figures
+
+
+def _stem(word: str) -> str:
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        word = word[:-1]
+    return word[:5]
+
+
+def _claim_tokens(text: Any) -> set[str]:
+    """The distinctive words and numbers of a piece of text: lower case, stop words and level words (low, medium, high, not stated) dropped, plurals and endings folded by a five-letter stem."""
+    tokens: set[str] = set()
+    for word in _WORD.findall((text if isinstance(text, str) else "").lower()):
+        if word in _STOP_WORDS:
+            continue
+        if word[0].isdigit():
+            tokens.add(word)
+        elif len(word) >= 3:
+            tokens.add(_stem(word))
+    return tokens
+
+
+def _correct_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
+    """CHECK 1. A confidence percentage written beside a specialist that the specialist's own finding does not state becomes NOT_STATED_CONFIDENCE. One warning per correction."""
+    def backed(agent: str, number: str) -> bool:
+        figure = float(number)
+        if figure > 100:  # not a percentage of anything: not a confidence, so not ours to judge
+            return True
+        if any(abs(figure - known) < CONFIDENCE_TOLERANCE_PCT for known in _stated_percentages(raw_by_agent.get(agent.lower(), ""))):
+            return True
+        logger.warning("synthesizer: corrected an invented confidence (agent=%s, figure=%s%%): the agent's finding does not state it", agent, number)
+        return False
+
+    def phrase(found: re.Match[str]) -> str:
+        if backed(found.group("agent"), found.group("num")):
+            return found.group(0)
+        close = "" if "(" in found.group("gap") else found.group("close")  # the bracket the figure sat in is gone with it
+        return found.group("agent") + found.group("mid") + NOT_STATED_CONFIDENCE + close
+
+    def direct(found: re.Match[str]) -> str:
+        if backed(found.group("agent"), found.group("num")):
+            return found.group(0)
+        gap = found.group("gap")
+        spacing = " (" if "(" in gap else ": " if ":" in gap else " "
+        return found.group("agent") + (found.group("poss") or "") + spacing + NOT_STATED_CONFIDENCE + found.group("close")
+
+    return _CONFIDENCE_DIRECT.sub(direct, _CONFIDENCE_PHRASE.sub(phrase, text))
+
+
+def _correct_cell(cell: str, row: int, column: int, raw_by_agent: dict[str, str], raw_tokens: dict[str, set[str]]) -> str:
+    """One table cell. Each tag such as \"(CTO)\" is kept when that specialist's finding holds at least TABLE_CLAIM_MIN_OVERLAP of the claim it sits beside (the text before it, or after it when it comes first).
+    An unbacked specialist is dropped from the tag; a tag with none left becomes NOT_STATED_TAG. A cell with nothing to check (only a level such as \"Medium\") is left as it is."""
+    tags = list(_TABLE_TAG.finditer(cell))
+    if not tags:
+        return cell
+    pieces: list[str] = []
+    cursor = 0
+    for index, tag in enumerate(tags):
+        before = cell[(tags[index - 1].end() if index else 0):tag.start()]
+        after = cell[tag.end():(tags[index + 1].start() if index + 1 < len(tags) else len(cell))]
+        claim = _claim_tokens(before) or _claim_tokens(after)
+        agents = _AGENT_WORD.findall(tag.group("agents"))
+        kept = agents if not claim else [a for a in agents if (lambda have: bool(claim & have) and len(claim & have) / len(claim) >= TABLE_CLAIM_MIN_OVERLAP)(raw_tokens.setdefault(a, _claim_tokens(raw_by_agent.get(a.lower(), ""))))]
+        replacement = tag.group(0)
+        if len(kept) != len(agents):
+            for agent in agents:
+                if agent not in kept:
+                    logger.warning("synthesizer: corrected an unsupported trade-off table attribution (agent=%s, row=%d, column=%d): the cell's claim is not in that agent's finding", agent, row, column)
+            replacement = "(" + ", ".join(kept) + ")" if kept else NOT_STATED_TAG
+        pieces.append(cell[cursor:tag.start()] + replacement)
+        cursor = tag.end()
+    return "".join(pieces) + cell[cursor:]
+
+
+def _correct_table_attributions(text: str, raw_by_agent: dict[str, str]) -> str:
+    """CHECK 2. Only the Trade-Off Analysis table (the heading, up to the next heading), only its data rows: the header and separator rows and everything outside the table are untouched."""
+    heading = _TRADE_OFF_HEADING.search(text)
+    if not heading:
+        return text
+    following = _NEXT_HEADING.search(text, heading.end())
+    end = following.start() if following else len(text)
+    raw_tokens: dict[str, set[str]] = {}
+    out: list[str] = []
+    header_seen, row = False, 0
+    for line in text[heading.end():end].splitlines(keepends=True):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            out.append(line)
+        elif not header_seen:
+            header_seen = True
+            out.append(line)
+        elif _TABLE_SEPARATOR.match(stripped):
+            out.append(line)
+        else:
+            row += 1
+            out.append("|".join(_correct_cell(cell, row, column, raw_by_agent, raw_tokens) for column, cell in enumerate(line.split("|"))))
+    return text[:heading.end()] + "".join(out) + text[end:]
+
+
+def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -> str:
+    """
+    Two deterministic checks of the MODEL's text against what each specialist actually wrote (``raw_findings``: agent id -> that agent's finding text). Pure code, no model call, fast.
+      1. A confidence percentage written beside a specialist ("CTO 70%", "CAO confidence is 80%") must be a figure that specialist's finding states (within CONFIDENCE_TOLERANCE_PCT; a range end, a
+         "percent" or a fraction beside the word confidence counts). If it is not, it is replaced by "Confidence: Not stated by agent". An agent with no finding states nothing, so any figure given to it goes.
+      2. A specialist tag such as "(CTO)" in a Trade-Off Analysis cell must be backed by the words of that cell in that specialist's finding (TABLE_CLAIM_MIN_OVERLAP of its distinctive words). If it
+         is not, the tag becomes "(Not stated)" (or keeps only the specialists that are backed).
+    A correction is silent to the reader and one ``logger.warning`` for us (the agent and the position, never the text, which can carry request data). It never fails the job, never raises, and a text
+    with nothing to correct comes back unchanged. NARROW ON PURPOSE: prose claims ("the CTO noted ...") cannot be checked by matching, so they stay with the prompt rules and the COO gate.
+    """
+    if not isinstance(synthesis_text, str) or not synthesis_text or not isinstance(raw_findings, dict):
+        return synthesis_text
+    try:
+        raw_by_agent = {str(agent).lower(): answer if isinstance(answer, str) else "" for agent, answer in raw_findings.items()}
+        return _correct_table_attributions(_correct_confidences(synthesis_text, raw_by_agent), raw_by_agent)
+    except Exception as exc:  # a check must never cost the user an answer
+        logger.warning("synthesizer: the attribution check failed (%s); the text is returned as the model wrote it", type(exc).__name__)
+        return synthesis_text
+
+
+def _findings_by_agent(items: list[dict[str, Any]]) -> dict[str, str]:
+    """agent id -> everything that agent wrote (an agent with two sub-tasks has two findings), the full answers, not the clipped copies the model was shown."""
+    joined: dict[str, list[str]] = {}
+    for item in items:
+        joined.setdefault(str(item["agent"]), []).append(item["answer"])
+    return {agent: "\n\n".join(answers) for agent, answers in joined.items()}
+
 # ----------------------------------------------------------------------------------------------------------- the model call
 def _ask_model(prompt: str, client: Any) -> tuple[str, str | None]:
     """ONE Sonnet call -> (text, stop_reason). RAISES on an API error (the caller falls back to the labelled join)."""
@@ -344,6 +513,7 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     if not raw.strip():
         logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
         return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
+    raw = validate_and_correct_attributions(raw, _findings_by_agent(items))  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
     text = assemble(raw, items, gaps, conflict_report, scenario_report)
     if stop == "max_tokens":
         text = LENGTH_NOTE + "\n\n" + text
