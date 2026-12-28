@@ -6,7 +6,7 @@ services:
     dockerContext: ./backend
     plan: free
     healthCheckPath: /api/health
-    # Locked to main so no Blueprint or dashboard link can quietly point production at another branch (the staging service below follows feat/memory-controller).
+    # Locked to main so no Blueprint or dashboard link can quietly point production at another branch (the staging service below also follows main, so a push to main redeploys both).
     # If production is currently set to a different branch in the dashboard, syncing this Blueprint will change it to main.
     branch: main
     autoDeploy: true
@@ -141,6 +141,8 @@ services:
         value: "false"  # read-only episodic notes (with their confidence) and the learned source-reliability caution for the CAO, COO, CMO and CTO in a Tier 4 boardroom sub-task; no writes, no predictions (SYSTEM_MANUAL 8.10)
       - key: ENABLE_NOVELTY_PROTOCOL
         value: "false"  # for a frontier question the library barely covers (marine tilapia, a 5-10 year outlook), a block telling the specialist how to frame it, which documents it may name and its confidence ceiling (no model call; SYSTEM_MANUAL 8.9)
+      - key: ENABLE_SYNTHESIS_RETRY
+        value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
@@ -202,14 +204,14 @@ services:
         sync: false          # optional: regex matching Vercel preview URLs
 
   # ---------------------------------------------------------------------------------------------------------------------------------------------
-  # STAGING: the same backend, linked to the feat/memory-controller branch, for watching the memory controller in SHADOW mode before it is enabled anywhere else.
+  # STAGING: the same backend, linked to the main branch (it was feat/memory-controller, which no longer exists on origin), a second deployment of the same code for trying a change before the dashboard flags are switched on.
   # Read backend/docs/memory_controller_design.md, section K, BEFORE this service is created. In short:
   #   * Its envVars are a copy of caip-backend's (backend/tests/test_render_yaml.py fails if they drift) with ONE deliberate difference: PINECONE_NAMESPACE is executive_memory_staging, so its memory vectors never mix with production's in a shared index. Every secret is sync:false: enter the SAME values in the
   #     dashboard, EXCEPT where the design doc says a separate value is safer (GOVERNANCE_DATABASE_URL: a Neon BRANCH of production, not production itself).
   #   * If it shares production's database it is NOT read-only: shadow mode writes memory_decision audit rows, agent saves still write ExecutiveMemory rows and Pinecone
   #     vectors, and the kill switch state is shared. Nothing in this file can make it read-only.
   #   * plan: free shares the workspace's 750 free instance hours with caip-backend. If the pool runs out, Render suspends ALL free web services, production included.
-  #   * autoDeployTrigger is commit: every push to feat/memory-controller redeploys this service. Production is locked to main and is not affected by pushes here.
+  #   * autoDeployTrigger is commit: every push to main redeploys this service, and production too (both follow main). Production is still locked to main by name.
   - type: web
     name: caip-backend-staging
     runtime: docker
@@ -217,7 +219,7 @@ services:
     dockerContext: ./backend
     plan: free
     healthCheckPath: /api/health
-    branch: feat/memory-controller
+    branch: main  # was feat/memory-controller, which is not on origin (git ls-remote --heads origin feat/memory-controller prints nothing)
     autoDeployTrigger: "commit"
     envVars:
       - key: ANTHROPIC_API_KEY
@@ -314,6 +316,8 @@ services:
         value: "false"  # read-only episodic notes (with their confidence) and the learned source-reliability caution for the CAO, COO, CMO and CTO in a Tier 4 boardroom sub-task; no writes, no predictions (SYSTEM_MANUAL 8.10)
       - key: ENABLE_NOVELTY_PROTOCOL
         value: "false"  # for a frontier question the library barely covers (marine tilapia, a 5-10 year outlook), a block telling the specialist how to frame it, which documents it may name and its confidence ceiling (no model call; SYSTEM_MANUAL 8.9)
+      - key: ENABLE_SYNTHESIS_RETRY
+        value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.

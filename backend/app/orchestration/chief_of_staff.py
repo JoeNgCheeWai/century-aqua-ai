@@ -61,6 +61,7 @@ from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
+from app.orchestration import synthesizer
 from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
@@ -808,7 +809,9 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
             except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
                 logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
         if synthesis is not None and immune is not None and (immune["flags"] or immune["tripped"]):  # code-written, after the model: the model cannot soften it
-            synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + _immune_section(immune)}
+            section = _immune_section(immune)
+            synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + section}
+            synthesizer.add_suffix(synthesis.get("orchestration_run_id"), section)  # a regenerated memo (ENABLE_SYNTHESIS_RETRY) carries the same code-written section
         return parallel, synthesis
     finally:
         tone_adjuster.reset_tone(tone_token)  # a no-op once reset above; here for the path where the executor raised

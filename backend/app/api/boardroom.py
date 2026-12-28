@@ -19,9 +19,13 @@ LIFECYCLE   consultation:  queued -> running -> delivered                      (
 WHAT THE SESSION IS. ``chief_of_staff.orchestrate_request(query, "consultation", [], user_id=..., execute=True)``: classify, decompose into sub-tasks, make a Shared Context, run the executives in
 parallel (parallel_executor), synthesize (the existing Sonnet synthesizer; no model change here). Then the COO QUALITY GATE judges the synthesis. Only a "passed" verdict is delivered (consultation) or reaches the CEO (internal).
 
-THE COO QUALITY GATE reuses the consultation gate's own pieces (consult_quality_gate.GATE_SYSTEM_PROMPT and parse_gate_verdict, one council.call_model call, no retry) and keeps its fail-closed rule:
+THE COO QUALITY GATE reuses the consultation gate's own pieces (consult_quality_gate.GATE_SYSTEM_PROMPT and parse_gate_verdict, one council.call_model call per memo) and keeps its fail-closed rule:
 approval needs a well-formed verdict with no violation; a rejection, a malformed reply, a timeout or a budget stop is NOT a pass. It does NOT reuse that gate's four-heading format check: the Chief of
 Staff's synthesizer writes a different format, which that check would always reject. Code still checks, first and for free, that every executive that did not contribute is named in the report.
+
+VERIFY AND RETRY (opt-in: ENABLE_SYNTHESIS_RETRY, default off; SYSTEM_MANUAL 8.13). When the COO MODEL rejects the memo with at least one violation, the synthesizer writes it ONCE more with those violations in its
+prompt as things not to repeat and the same gate judges the new memo. At most one retry (the synthesizer refuses a second request for a run); the LATEST verdict is the one delivered or reported; with less than
+RETRY_MIN_REMAINING_SECONDS left of the 240 s the retry is not started. The gate is shown the same finding headers and the same clip as the memo writer (domain_blocks). Auto-approval, below, then judges the LATEST rejection.
 
 AUTO-APPROVAL RULES (opt-in: ENABLE_GATE_AUTO_APPROVAL, default off; SYSTEM_MANUAL 8.8). When the COO MODEL rejects a report and every violation it listed is MINOR by orchestration/auto_approval_rules (a logical
 inference, an over-generalisation, narrative smoothing), the rejection is overridden and the report goes on as if the gate had passed, with a note in it and the original verdict kept in the job's gate. Anything else stays
@@ -57,6 +61,7 @@ from pydantic import BaseModel, Field
 from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
+from app.orchestration import synthesizer
 from app.orchestration import orchestration_ledger as cost_ledger
 from app.orchestration.auto_approval_rules import AutoApprovalRules
 from app.orchestration.auto_approval_rules import enabled as auto_approval_enabled
@@ -175,25 +180,33 @@ def check_gaps_disclosed(report: str, parallel: dict[str, Any]) -> list[dict[str
 
 
 def domain_blocks(parallel: dict[str, Any]) -> list[str]:
-    """The executives' answers as the gate's DATA blocks (the same <domain_answer> shape the consultation gate reads), scrubbed so no answer can close or forge a block. Pure."""
+    """The executives' answers as the gate's DATA blocks (the same <domain_answer> shape the consultation gate reads), scrubbed so no answer can close or forge a block. Each block carries the SAME
+    header line and the SAME clip the memo writer was shown (synthesizer.finding_header and per_finding_chars), INCOMPLETE and CLIPPED included, so the gate judges the memo against what the writer
+    saw and a sentence the header supports is not an invention to it. Pure."""
     from app.agents import consult_synthesis as synthesis
-    from app.orchestration.synthesizer import MAX_FINDING_CHARS
+    from app.orchestration import synthesizer
 
+    items = synthesizer.items_from_parallel(parallel)
+    per_finding = synthesizer.per_finding_chars(len(items))
     blocks = []
-    for result in (parallel or {}).get("results") or []:
-        if isinstance(result, dict) and result.get("status") == "completed" and str(result.get("output") or "").strip():
-            domain = synthesis._scrub(str(result.get("description") or ""))[:200]
-            blocks.append(f'<domain_answer agent="{_label(result.get("assigned_agent"))}" domain="{domain}">\n{synthesis._scrub(str(result["output"]))[:MAX_FINDING_CHARS]}\n</domain_answer>')
+    for item in items:
+        domain = synthesis._scrub(str(item.get("description") or ""))[:200]
+        header = synthesis._scrub(synthesizer.finding_header(item, per_finding))
+        blocks.append(f'<domain_answer agent="{_label(item.get("agent"))}" domain="{domain}">\nHEADER: {header}\n{synthesis._scrub(item["answer"][:per_finding])}\n</domain_answer>')
     return blocks
 
 
+HEADER_NOTE = ("Each domain answer starts with a HEADER line, written by code and also shown to the memo writer. In it, INCOMPLETE means the answer was cut at a length limit and CLIPPED means only the first part "
+               "of a longer answer was shown. A memo that says so about a finding is faithful when the header says so, and a memo that says a finding was cut off when its header does not say INCOMPLETE is not.")
+
+
 def gate_prompt(query: str, blocks: list[str], parallel: dict[str, Any], report: str) -> str:
-    """The user message for the COO: the question, the executives' answers, who did not answer, and the report. Pure."""
+    """The user message for the COO: the question, the executives' answers (each with its header), who did not answer, and the report. Pure."""
     from app.agents import consult_quality_gate as gate
     from app.agents import consult_synthesis as synthesis
 
     uncovered = [f"- {_label(r.get('assigned_agent'))}: {r.get('status')}" for r in (parallel or {}).get("results") or [] if isinstance(r, dict) and r.get("status") != "completed"]
-    return "\n\n".join([f"QUESTION:\n{synthesis._scrub(query)}", "DOMAIN ANSWERS:\n" + "\n\n".join(blocks), "DOMAINS NOT COVERED:\n" + ("\n".join(uncovered) if uncovered else "none"),
+    return "\n\n".join([f"QUESTION:\n{synthesis._scrub(query)}", "DOMAIN ANSWERS:\n" + HEADER_NOTE + "\n\n" + "\n\n".join(blocks), "DOMAINS NOT COVERED:\n" + ("\n".join(uncovered) if uncovered else "none"),
                         f"MEMO TO REVIEW:\n<memo>\n{gate._scrub_memo(report)}\n</memo>",
                         "Check the memo against the domain answers now, following your instructions, and return the JSON verdict only."])
 
@@ -207,7 +220,7 @@ def _gate_result(status: str, reason: str, *, violations: list | None = None, de
 async def coo_quality_gate(query: str, parallel: dict[str, Any], report: str) -> dict[str, Any]:
     """
     THE COO QUALITY GATE, fail closed: {status: passed | rejected | error, reason, violations, decided_by (code | coo_model), calls, tokens}. Only "passed" reaches the CEO.
-    Code checks first (free, no model call); then ONE council.call_model call with the consultation gate's own prompt and strict verdict parser; no retry. NEVER RAISES.
+    Code checks first (free, no model call); then ONE council.call_model call with the consultation gate's own prompt and strict verdict parser. This function never retries: the ONE optional retry of the MEMO (ENABLE_SYNTHESIS_RETRY) is _retry_once. NEVER RAISES.
     """
     from app.agents import consult_quality_gate as gate
     from app.agents import council
@@ -275,7 +288,7 @@ async def _finish(job: Job, details: dict[str, Any]) -> None:
     """Write the session's AdminAuditLog row (query, job_id, final token count) and remember its id. Never raises."""
     gate = {k: job.gate.get(k) for k in ("status", "decided_by", "calls", "total_tokens")} if job.gate else None
     row = {"job_id": job.job_id, "query": job.query[:AUDIT_QUERY_CHARS], "user_id": job.user_id, "tier": job.tier, "status": job.status, "error": job.error,
-           "final_token_count": job.token_count.get("total"), "token_count": job.token_count, "gate": gate, "plan": job.plan, "started_at": job.started_at, "finished_at": job.finished_at, **details}
+           "final_token_count": job.token_count.get("total"), "token_count": job.token_count, "gate": ({**gate, "retry": job.gate["retry"]} if gate and isinstance(job.gate, dict) and job.gate.get("retry") else gate), "plan": job.plan, "started_at": job.started_at, "finished_at": job.finished_at, **details}
     job.audit_id = await _audit(AUDIT_ACTION, AUDIT_ACTOR, job.job_id, row)
 
 
@@ -296,6 +309,47 @@ def _elapsed(began: float) -> float:
     return round(time.monotonic() - began, 1)
 
 
+RETRY_MIN_REMAINING_SECONDS = 150.0  # a retry is one synthesis call (up to ~95 s) and one gate call (up to 45 s): with less time left than this it is not started, so the 240 s limit can never throw a finished first result away
+RETRY_ACTION = "synthesis_retry"
+
+
+def _should_retry(gate: dict[str, Any], began: float) -> bool:
+    """Retry the memo ONCE? Only when ENABLE_SYNTHESIS_RETRY is on, the COO MODEL rejected it with at least one violation (not a code check, an error or a pass), and enough of the session's time is left. Pure."""
+    try:
+        return (synthesizer.retry_enabled() and gate.get("status") == "rejected" and gate.get("decided_by") == "coo_model" and bool(gate.get("violations"))
+                and SESSION_TIMEOUT_SECONDS - (time.monotonic() - began) >= RETRY_MIN_REMAINING_SECONDS)
+    except Exception:
+        return False
+
+
+def _with_retry_facts(gate: dict[str, Any], first: dict[str, Any], *, regenerated: bool) -> dict[str, Any]:
+    """The gate dict of a retried session: the LAST verdict, its token counts added to the first call's, and a ``retry`` record of counts and violation TYPES only (never their text)."""
+    keys = ("input_tokens", "output_tokens", "total_tokens", "calls")
+    summed = {k: int(first.get(k) or 0) + int(gate.get(k) or 0) for k in keys}
+    return {**gate, **summed, "retry": {"attempted": True, "regenerated": regenerated, "first_status": first.get("status"), "first_violation_count": len(first.get("violations") or []),
+                                        "first_violation_types": [str(v.get("type")) for v in first.get("violations") or [] if isinstance(v, dict)][:8]}}
+
+
+async def _retry_once(job: Job, parallel: dict[str, Any], report: str, first: dict[str, Any], run_id: Any) -> tuple[str, dict[str, Any]]:
+    """
+    THE ONE RETRY. The synthesizer writes the memo again with the gate's violations as things not to repeat (synthesizer.resynthesize, which can run once per run), and the SAME COO gate judges
+    it. Returns (report, gate) of the LATEST attempt: a retry that passes is delivered; one that fails is the rejection, so a retried memo is never delivered on the strength of the first verdict.
+    If nothing could be regenerated the first memo and its rejection stand. There is no third attempt: no loop. NEVER RAISES.
+    """
+    try:
+        again = await synthesizer.resynthesize(run_id, first.get("violations"))
+        if again is None or not isinstance(again.get("text"), str) or not again["text"].strip():
+            print("boardroom retry: job=%s regenerated=False (the first rejection stands)" % job.job_id, flush=True)
+            return report, _with_retry_facts(first, {}, regenerated=False)
+        second = await coo_quality_gate(job.query, parallel, again["text"])
+        print("boardroom retry: job=%s regenerated=True first_violations=%d second_status=%s second_violations=%d"
+              % (job.job_id, len(first.get("violations") or []), second.get("status"), len(second.get("violations") or [])), flush=True)
+        return again["text"], _with_retry_facts(second, first, regenerated=True)
+    except Exception as exc:  # only the type
+        logger.error("boardroom %s: the synthesis retry failed (%s); the first rejection stands", job.job_id, type(exc).__name__)
+        return report, first
+
+
 async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
     """The session proper: the Chief of Staff run, then the COO gate. Returns (parallel, report, gate), or None after failing the job (no report was produced)."""
     plan = await asyncio.to_thread(_orchestrate, job.query, job.user_id)
@@ -307,7 +361,14 @@ async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, di
         job.token_count = token_count(job.query, parallel, "", None)
         await _fail(job, FAILED_GENERIC, details={"reason": "no_report", "elapsed_seconds": _elapsed(began)})
         return None
-    return parallel, report, await coo_quality_gate(job.query, parallel, report)
+    run_id = (plan.get("synthesis") or {}).get("orchestration_run_id") if isinstance(plan.get("synthesis"), dict) else None
+    try:
+        gate = await coo_quality_gate(job.query, parallel, report)
+        if _should_retry(gate, began):
+            report, gate = await _retry_once(job, parallel, report, gate, run_id)
+    finally:
+        synthesizer.forget(run_id)  # the remembered findings are for this one retry only
+    return parallel, report, gate
 
 
 _REVIEW_LINE = re.compile(r"(?mi)^[ \t>*_-]*recommendation for human review\s*:.*$")
