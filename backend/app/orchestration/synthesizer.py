@@ -127,6 +127,17 @@ def _clean(text: str) -> str:
 
 
 # ----------------------------------------------------------------------------------------------------------- reading the whiteboard
+# The notice EVERY executive appends when its own reply stopped at max_tokens (cao, coo, cmo, cso, cto, cos agents: "[Response reached the length limit. Ask me to continue for the remainder.]"). The executor's
+# ``truncated`` flag says only that ITS OWN clip fired, so an answer that ended at the model's token cap was not marked and the header called it whole. THIS EXACT NOTICE is the signal, not words such as
+# "truncated" or "cut off": a specialist writes those about a cold chain, a power cut or incomplete data, and tagging that INCOMPLETE would be a false truncation claim of our own.
+_SELF_REPORTED_CUT = re.compile(r"(?i)\[\s*response reached the length limit[^\]]*\]")
+
+
+def reports_its_own_cut(answer: Any) -> bool:
+    """True when an answer ends with (or holds) the "[Response reached the length limit...]" notice the specialist's own code appended. Pure; never raises."""
+    return isinstance(answer, str) and bool(_SELF_REPORTED_CUT.search(answer))
+
+
 def contributions(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(contributions, gaps) from ``SharedContext.get_all_findings()``. A contribution is an agent's finding with an ``answer``; the executor's own entries are not one. Tags are
     re-derived from the answer when the finding carries none. Never raises."""
@@ -143,7 +154,7 @@ def contributions(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
             continue
         tags = value.get("epistemic") if isinstance(value.get("epistemic"), dict) else epistemic_tags(answer)
         found.append({"key": entry.get("key"), "agent": entry.get("agent_id"), "sub_task_id": value.get("sub_task_id"), "description": str(value.get("description") or "")[:300],
-                      "answer": answer, "epistemic": tags, "truncated": bool(value.get("truncated"))})
+                      "answer": answer, "epistemic": tags, "truncated": bool(value.get("truncated")) or reports_its_own_cut(answer)})
     return found, gaps
 
 
@@ -179,18 +190,45 @@ def _conflict_block(conflict_report: Any) -> str:
     return "\n\nDETECTED CONFLICTS (a separate check found these disagreements between the specialists):\n<<<CONFLICTS\n" + "\n".join(lines) + "\nCONFLICTS>>>"
 
 
-def conflict_section(conflict_report: Any) -> str:
-    """The "## Conflict Analysis" section, written by CODE straight from the report: each conflict's agents, severity, type, both claims (with the agent's own stated confidence) and the
-    detector's explanation. It flags; it does not say who is right. '' when there is nothing to show."""
+def _stated_by_agent(items: Any) -> dict[str, list[int]] | None:
+    """agent id -> the distinct confidence percentages that agent's findings STATE (shared_context.stated_confidence on each full answer), or None when no findings were given."""
+    if not isinstance(items, list):
+        return None
+    out: dict[str, list[int]] = {}
+    for item in items:
+        figures = out.setdefault(str(item.get("agent")).lower(), [])
+        pct = stated_confidence(item.get("answer"))
+        if isinstance(pct, int) and pct not in figures:
+            figures.append(pct)
+    return out
+
+
+def _stated_clause(agent: str, stated: dict[str, list[int]] | None) -> str:
+    """", stated confidence 45%" (what the SPECIALIST wrote), ", stated confidence: Not stated", or "" when no findings were given. NEVER the detector's score: that is how sure the claim SOUNDED to a
+    Haiku call (0.5 is "hedged"), not a figure anyone stated, and printing it as "stated" put 50% beside a specialist who said 45%."""
+    if stated is None:
+        return ""
+    figures = stated.get(str(agent).lower()) or []
+    if not figures:
+        return ", stated confidence: Not stated"
+    if len(figures) == 1:
+        return f", stated confidence {figures[0]}%"
+    return ", stated confidence " + " or ".join(f"{f}%" for f in figures) + " (in separate answers)"
+
+
+def conflict_section(conflict_report: Any, items: list[dict[str, Any]] | None = None) -> str:
+    """The "## Conflict Analysis" section, written by CODE straight from the report: each conflict's agents, severity, type, both claims (with the figure EACH SPECIALIST stated, read from its own finding in
+    ``items``: "Not stated" when it stated none; with no ``items`` no confidence is shown at all) and the detector's explanation. It flags; it does not say who is right. '' when there is nothing to show."""
     shown = _conflicts_of(conflict_report)
     if not shown:
         return ""
+    stated = _stated_by_agent(items)
     total = len(conflict_report.conflicts)
     lines = [CONFLICT_HEADING, f"The specialists disagree on {total} point(s). These are flagged for your decision, not resolved.", ""]
     for i, c in enumerate(shown, start=1):
         lines.append(f"{i}. **{c.severity.upper()}** - {c.conflict_type.replace('_', ' ')} between {c.claim_a.agent_role.upper()} and {c.claim_b.agent_role.upper()}")
-        lines.append(f"   - {c.claim_a.agent_role.upper()} ({c.claim_a.claim_type}, stated confidence {round(c.claim_a.confidence * 100)}%): {c.claim_a.content}")
-        lines.append(f"   - {c.claim_b.agent_role.upper()} ({c.claim_b.claim_type}, stated confidence {round(c.claim_b.confidence * 100)}%): {c.claim_b.content}")
+        lines.append(f"   - {c.claim_a.agent_role.upper()} ({c.claim_a.claim_type}{_stated_clause(c.claim_a.agent_role, stated)}): {c.claim_a.content}")
+        lines.append(f"   - {c.claim_b.agent_role.upper()} ({c.claim_b.claim_type}{_stated_clause(c.claim_b.agent_role, stated)}): {c.claim_b.content}")
         lines.append(f"   - Why they clash: {c.explanation}")
     if total > len(shown):
         lines.append(f"- {total - len(shown)} further conflict(s) are in the audit log.")
@@ -276,7 +314,7 @@ def assemble(model_text: str, items: list[dict[str, Any]], gaps: list[dict[str, 
     matches = list(_REVIEW_LINE.finditer(model_text))
     review = matches[-1].group(0).strip(" \t>*_-") if matches else DEFAULT_REVIEW_LINE
     body = _REVIEW_LINE.sub("", model_text).strip()
-    conflicts = conflict_section(conflict_report)
+    conflicts = conflict_section(conflict_report, items)
     if conflicts:
         body = _MODEL_CONFLICT_HEADING.sub("## How the conflicts bear on the answer", body)
     if not trade_off_table(body)["present"]:  # the prompt asked for the table; code CHECKS, and says so plainly when it is not there (it never writes the cells itself: that would be inventing)
@@ -291,7 +329,7 @@ def labelled_join(items: list[dict[str, Any]], gaps: list[dict[str, Any]], confl
     """The fallback and the one-finding answer: every agent's work as it is, under a label, then the evidence section (and the Conflict Analysis when conflicts were detected, and the
     Scenario Analysis when a what-if was modelled). Not a synthesis, and it says so."""
     parts = [f"### {_label(i['agent'])}: {i['description']}\n{i['answer'].strip()}" for i in items]
-    conflicts, scenarios = conflict_section(conflict_report), scenario_section(scenario_report)
+    conflicts, scenarios = conflict_section(conflict_report, items), scenario_section(scenario_report)
     return ("\n\n".join(parts) + "\n\n## Confidence & Evidence\n" + evidence_section(items, gaps) + (f"\n\n{conflicts}" if conflicts else "") + (f"\n\n{scenarios}" if scenarios else "")
             + "\n\n" + DEFAULT_REVIEW_LINE)
 
