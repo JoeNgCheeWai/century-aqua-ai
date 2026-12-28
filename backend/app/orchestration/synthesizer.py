@@ -29,7 +29,7 @@ fallback, so a failed model call still tells the reader about the clash.
 
 ATTRIBUTION CHECKS. ``validate_and_correct_attributions`` runs on the model's reply (before code adds its sections), in code, with no model call. (3) A negative claim that a finding contradicts ("the CTO cites no
 sources") is rewritten to the true positive. (1) A confidence percentage written beside a specialist
-("CTO 70%") must be one that specialist's finding states, else it becomes "Confidence: Not stated by agent". (2) A specialist tag ("(CTO)") in a Trade-Off Analysis cell must be backed by the words of
+("CTO 70%") must be one that specialist's finding states, else it becomes "confidence not stated". (2) A specialist tag ("(CTO)") in a Trade-Off Analysis cell must be backed by the words of
 that cell in that specialist's finding, else it becomes "(Not stated)". Each correction is a logged warning (agent and position only); the job never fails. Narrow on purpose: the prompt rules stay
 the first defence and the COO gate the last.
 
@@ -70,13 +70,25 @@ TRADE_OFF_COLUMNS = ("Factor", "Biological Risk", "Market Reward", "Operational 
 TRADE_OFF_MISSING_NOTE = ("The synthesizer did not return the required trade-off table for this answer, so none is shown. Do not read its absence as there being no trade-offs: "
                           "ask for the analysis again, or read the findings above.")
 
-_SYSTEM = """You are the synthesizer for an aquaculture company's AI executive team. Several specialists (for example biology and farm science, marketing, operations and logistics) each analysed part of the CEO's question. Write ONE cohesive, executive-grade answer.
+_SYSTEM = """ROLE DEFINITION:
+You are a FAITHFUL REPORTER, not an analyst, decision-maker, or editor. Your sole job is to accurately synthesize the findings provided by the specialists.
+
+STRICT RULES:
+R1. NEVER invent confidence figures. If a specialist did not state a confidence percentage, you must write "Confidence not stated".
+R2. NEVER claim a finding was "cut off" or "truncated" unless that finding's header carries the INCOMPLETE tag.
+R3. NEVER create false consensus. Do not say "Agent A and Agent B agree" unless both explicitly state the exact same point.
+R4. NEVER drop critical constraints. If an agent mentions a legal, licensing, or disease-notification constraint, it MUST be included in the synthesis.
+R5. NEVER use first-person opinions (e.g., "I lean toward...", "The stronger evidence is...").
+
+When in doubt, quote the agent's exact framing or state clearly what is missing from the provided findings.
+
+You are the synthesizer for an aquaculture company's AI executive team. Several specialists (for example biology and farm science, marketing, operations and logistics) each analysed part of the CEO's question. Write ONE cohesive, executive-grade answer.
 
 Rules:
 - Open with the bottom line: the answer to the question, in two or three sentences.
 - Organise the answer by the QUESTION's themes, never by specialist. Do not write "the CAO said X, the CMO said Y". Weave the findings together: show how a biological fact changes a market or cost conclusion, how a logistics limit constrains a growth plan, and so on. Name the connections, dependencies and trade-offs between the biological, operational and market findings.
 - Use ONLY facts that are in the findings. Never invent a figure, price, date, species fact or source. If a finding says data is missing, say so.
-- If findings conflict, say so plainly and say which view you lean to and why, or that the findings cannot settle it. If a block of "DETECTED CONFLICTS" is given, treat each as a real disagreement between those specialists: address it in your answer, do not smooth it over, and do not pick a winner unless the findings themselves settle it. A "## Conflict Analysis" section listing them is added after your answer, so do not write one yourself.
+- If findings conflict, say so plainly, give each specialist's view in that specialist's own words, and say that the findings cannot settle it unless a finding itself settles it (never offer a view of your own). If a block of "DETECTED CONFLICTS" is given, treat each as a real disagreement between those specialists: address it in your answer, do not smooth it over, and do not pick a winner unless the findings themselves settle it. A "## Conflict Analysis" section listing them is added after your answer, so do not write one yourself.
 - If the gaps list names a specialist that did not contribute, say what is therefore not covered.
 - When the question is a decision (whether to proceed, or a choice between options), write a section headed exactly "## Trade-Off Analysis" BEFORE the confidence section: ONE markdown table with exactly these columns, in this order: Factor | Biological Risk | Market Reward | Operational Cost. Give 3 to 5 rows, one per key trade-off the findings identify. Fill each cell with a short phrase that uses ONLY what the findings say (a level such as Low, Medium or High only where a finding supports it), and write "not stated" where no finding covers it. Never invent a number. If the findings identify fewer than three trade-offs, give fewer rows and say so under the table.
 - Then write a section headed "## Confidence & Evidence": how far the conclusion can be trusted, which parts rest on high or low stated confidence, and what kind of evidence stands behind each part (knowledge-base documents, memory notes or general knowledge), using the tags given with each finding. Name the weakest link. Do not restate every number: the exact figures are appended after your section.
@@ -88,12 +100,12 @@ STRICT ATTRIBUTION RULES (the quality gate rejects a report that breaks one of t
 - Name who said it. Give every claim to the specialist who made it, as shown in the FINDING header it sits under (for example "the CTO noted ..." or "according to the CAO ..."). Never write "the specialists agree", "all specialists" or "every specialist" unless you can name each one and each one said it. If two or three said it, name them ("the CAO and the CTO noted ..."). When in doubt use weaker wording, such as "one specialist noted". Never move a claim to a specialist whose finding does not contain it: a point made by the CTO or the CAO is not the COO's.
 - Keep stated confidence whole. If a finding gives more than one confidence figure (for example one figure for the structure of a plan and another for its dollar amounts), give every figure and say what each one is about. Never collapse two figures, or a range, into one number. The stated confidence in a FINDING header is only the first figure that code could read: where the finding's own text gives more, follow the text.
 - Do not strengthen a claim. Keep each specialist's own degree: "high" stays "high", never "highest"; "some" never becomes "all"; a caveat from one specialist is not a caveat from all. Keep exact numbers and ranges as written ("28 to 32" stays "28 to 32", never "about 30") and keep hedges such as "roughly", "approximately" and "guide figure".
-- Say when an answer is incomplete. A FINDING header that says INCOMPLETE means that specialist's answer was cut off, so do not present it as that specialist's full recommendation: write that the answer was cut off, say what the part you can see suggests, and say what is therefore unknown.
+- Say when an answer is incomplete. A FINDING header that says INCOMPLETE means that specialist's answer was cut off, so do not present it as that specialist's full recommendation: write that the answer was cut off, say what the part you can see suggests, and say what is therefore unknown. A header that says CLIPPED is different: it means only that you were shown the first part of a longer answer. Never say the specialist's answer was cut off because of it, and never say the specialist omitted or did not mention a topic: say that the topic is not in the part shown to you.
 - Frame conflicts exactly. Quote each specialist's own figure. When two specialists cite the same figure or ratio, do not call the difference a disagreement about that figure or a framing difference: say that both cite it and say how each one uses it.
 - The figures in these rules are examples of wording only. Never use one unless a finding states it.
 
 ABSOLUTE PROHIBITIONS (a report that breaks one of these is rejected, and they override any wish to make the report read smoothly). You are a stenographer of the findings, not a writer filling gaps: if the findings do not say it, the report does not say it. When you are not sure a finding supports a sentence, delete the sentence.
-1. No invented confidence. Give a specialist's confidence only as a percentage that appears in that specialist's own finding text, together with what it is about. If the finding states none (its header says "no confidence stated"), write "Confidence: Not stated by agent" beside that specialist's name (for example "CTO confidence: Not stated by agent"). Never invent, estimate, round, infer or average a confidence figure, and never turn a word such as "high" or "likely" into a percentage. A percentage that is not in the specialist's finding text must not appear next to that specialist's name (do not write "CTO 70%" or "CMO 80%" unless that finding says so).
+1. No invented confidence. Give a specialist's confidence only as a percentage that appears in that specialist's own finding text, together with what it is about. If the finding states none (its header says "no confidence stated"), write "Confidence not stated" beside that specialist's name (for example "CTO confidence not stated"; the same words as R1 at the top). Never invent, estimate, round, infer or average a confidence figure, and never turn a word such as "high" or "likely" into a percentage. A percentage that is not in the specialist's finding text must not appear next to that specialist's name (do not write "CTO 70%" or "CMO 80%" unless that finding says so).
 2. Strict claim matching, no false attribution. Before you write that a specialist said, noted, found, recommended, echoed, confirmed, agreed or also pointed out something, you must be able to point to a specific sentence in that specialist's own finding that says it. If you cannot, do not attribute it. Do not group specialists ("the CMO and the CTO echoed ...") unless each of them explicitly made that exact point. Silence is not a statement: if a finding does not mention a topic, say only that the finding does not mention it, never that the specialist "had no data", "lacked" or "ruled out" something unless its own text says so. If the topic appears in none of the findings, say "the findings do not mention it", not what the specialists did or did not have.
 3. No smoothing over truncation. A finding marked INCOMPLETE may be summarised only for what is visibly there. Do not infer, guess or extrapolate what the rest of that answer would have said, do not finish a list or a recommendation that stops, and do not present a visible part as that specialist's overall position. Say what is not visible.
 4. Conflict integrity. Compare only claims that are explicitly present in the findings, each in the words of the specialist who wrote it. Never create a conflict by giving a specialist a view, number or framing that specialist did not express. You must still address every entry in DETECTED CONFLICTS, but in the findings' own words: if an entry gives a specialist a view or a figure that the specialist's finding does not contain, say that the finding does not state it instead of repeating it, and do not use a number that does not match the source.
@@ -247,7 +259,7 @@ def _build_prompt(query: str, items: list[dict[str, Any]], gaps: list[dict[str, 
         topic = _clean(item["description"]).replace("\n", " ")
         cut = " | INCOMPLETE: the specialist's answer was cut off at its length limit" if item["truncated"] else ""  # the model must not read a partial answer as a full recommendation
         if len(item["answer"]) > per_finding:  # the clip below is silent otherwise: say so in the header
-            cut += f" | INCOMPLETE: only the first {per_finding} characters are shown to you"
+            cut += f" | CLIPPED: only the first {per_finding} characters of this finding are shown to you; the specialist's answer is longer, which is NOT a cut-off by the specialist"
         blocks.append(f"<<<FINDING from {_label(item['agent'])} | topic: {topic} | {_tag_line(item['epistemic'])}{cut}\n{_clean(item['answer'][:per_finding])}\nFINDING>>>")
     missing = "\n".join(f"- {_label(str(g.get('agent')))} ({g.get('status')}): did not contribute" for g in gaps) or "- none"
     return (f"The CEO's question:\n<<<QUESTION\n{_clean(query[:MAX_QUERY_CHARS])}\nQUESTION>>>\n\nThe specialists' findings:\n" + "\n\n".join(blocks)
@@ -357,6 +369,10 @@ _CONFIDENCE_PHRASE = re.compile(
     rf"\b(?P<agent>{_AGENT})\b(?P<mid>(?:(?!\b{_AGENT}\b)[^.\n|;]){{0,40}}?)(?P<conf>(?i:confiden(?:ce|t))\b(?P<gap>[^\d%.\n|;]{{0,25}}?))(?P<num>{_NUMBER})\s*%(?P<close>\)?)")
 _STATED_PERCENT = re.compile(rf"(?P<a>{_NUMBER})(?:\s*(?:-|\u2013|\u2014|to)\s*(?P<b>{_NUMBER}))?\s*(?:%|(?i:per\s?cent)\b)")
 _STATED_FRACTION = re.compile(r"(?i:confiden(?:ce|t))\b[^\d.\n%]{0,25}?(?P<f>0?\.\d+|1\.0+)\b(?!\s*%)")
+# The shapes the patterns above miss, found by probing: "with 95% confidence", "a 95% confidence from the CSO", "the CSO stated a 95% confidence level" (the figure is glued to the word confidence) and
+# "CSO high (95%)" (a level word, then the figure in brackets). Judged only when ONE specialist is named in the same sentence (see _correct_loose_confidences).
+_CONFIDENCE_GLUED = re.compile(rf"(?P<num>{_NUMBER})\s*(?:%|(?i:per\s?cent)\b)\s+(?i:confidence|confident|sure|certain)\b(?:\s+(?i:level|rating|score))?")
+_LEVEL_BRACKET = re.compile(rf"(?P<level>\b(?i:very\s+high|very\s+low|high|medium|moderate|low))\s*\((?P<num>{_NUMBER})\s*%\)")
 _TABLE_TAG = re.compile(rf"\((?P<agents>{_AGENT}(?:\s*(?:,|;|/|&|\+|and)\s*{_AGENT})*)\)")
 _AGENT_WORD = re.compile(_AGENT)
 _WORD = re.compile(r"[a-z]+|\d+(?:\.\d+)?")
@@ -397,6 +413,35 @@ def _claim_tokens(text: Any) -> set[str]:
     return tokens
 
 
+def _sentence_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """The sentence (or table cell, or line) around text[start:end]: up to the nearest full stop, ! ? | or line break on each side. A decimal point can cut it short, which only makes a check do LESS."""
+    before = max(text.rfind(mark, 0, start) for mark in ".!?\n|")
+    after = [position for position in (text.find(mark, end) for mark in ".!?\n|") if position >= 0]
+    return before + 1, (min(after) if after else len(text))
+
+
+def _correct_loose_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
+    """
+    CHECK 1b. The looser shapes of an invented confidence (``_CONFIDENCE_GLUED``, ``_LEVEL_BRACKET``). Only when exactly ONE specialist label is in the same sentence, so the figure is theirs
+    beyond doubt (with two labels it is left to the prompt rules and the COO gate: guessing would blame the wrong one). A figure the finding states is left alone.
+    """
+    def judge(found: re.Match[str], replacement: str) -> str:
+        begin, finish = _sentence_bounds(text_now[0], found.start(), found.end())
+        labels = set(re.findall(rf"\b{_AGENT}\b", text_now[0][begin:finish]))
+        if len(labels) != 1:
+            return found.group(0)
+        agent, number = next(iter(labels)), found.group("num")
+        figure = float(number)
+        if figure > 100 or any(abs(figure - known) < CONFIDENCE_TOLERANCE_PCT for known in _stated_percentages(raw_by_agent.get(agent.lower(), ""))):
+            return found.group(0)
+        logger.warning("synthesizer: corrected an invented confidence (agent=%s, figure=%s%%): the agent's finding does not state it", agent, number)
+        return replacement.replace("{level}", found.groupdict().get("level") or "")
+
+    text_now = [text]  # the text each pass is judged against (a pass rewrites it, so the next one reads the rewritten text)
+    text_now[0] = _CONFIDENCE_GLUED.sub(lambda found: judge(found, NOT_STATED_CONFIDENCE), text_now[0])
+    return _LEVEL_BRACKET.sub(lambda found: judge(found, "{level} (" + NOT_STATED_CONFIDENCE + ")"), text_now[0])
+
+
 def _correct_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
     """CHECK 1. A confidence percentage written beside a specialist that the specialist's own finding does not state becomes NOT_STATED_CONFIDENCE. One warning per correction."""
     def backed(agent: str, number: str) -> bool:
@@ -423,7 +468,7 @@ def _correct_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
         spacing = " (" if "(" in gap else ": " if ":" in gap else " "
         return found.group("agent") + (found.group("poss") or "") + spacing + NOT_STATED_CONFIDENCE + found.group("close")
 
-    return _CONFIDENCE_DIRECT.sub(direct, _CONFIDENCE_PHRASE.sub(phrase, text))
+    return _correct_loose_confidences(_CONFIDENCE_DIRECT.sub(direct, _CONFIDENCE_PHRASE.sub(phrase, text)), raw_by_agent)
 
 
 # CHECK 3: a NEGATIVE claim about a specialist that the specialist's own finding contradicts ("the CTO cites no sources", "states no confidence", "did not mention X"). Only the UNQUALIFIED claim is judged:
@@ -616,7 +661,7 @@ def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -
     """
     Three deterministic checks of the MODEL's text against what each specialist actually wrote (``raw_findings``: agent id -> that agent's finding text). Pure code, no model call, fast.
       1. A confidence percentage written beside a specialist ("CTO 70%", "CAO confidence is 80%") must be a figure that specialist's finding states (within CONFIDENCE_TOLERANCE_PCT; a range end, a
-         "percent" or a fraction beside the word confidence counts). If it is not, it is replaced by "Confidence: Not stated by agent". An agent with no finding states nothing, so any figure given to it goes.
+         "percent" or a fraction beside the word confidence counts). If it is not, it is replaced by "confidence not stated". An agent with no finding states nothing, so any figure given to it goes.
       2. A specialist tag such as "(CTO)" in a Trade-Off Analysis cell must be backed by the words of that cell in that specialist's finding (``_backs``: TABLE_CLAIM_MIN_OVERLAP of its distinctive words and at
          least TABLE_CLAIM_MIN_SHARED of them). EACH specialist in a tag such as "(COO, CMO)" is judged alone. If one is not backed, it is dropped from the tag ("(Not stated)" when none is left).
       3. A NEGATIVE claim about a specialist that its finding contradicts: "cites no sources" when the finding cites one, "states no confidence" when it states a figure, "did not mention X" when a

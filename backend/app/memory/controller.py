@@ -516,6 +516,7 @@ class _Hooks(memory_tools.Hooks):
         self.outcome = outcome
         self.confidences: list[int | None] = []  # the whole-number confidence of each note served (None when it has no Postgres row)
         self.epistemic_known = True
+        self.recall_timeout = 3.0  # seconds the recall COUNT may take (a best-effort write); a caller that must fail fast (boardroom_memory) lowers it
         self.enforce = enforce
         self.hit_reasons: list[list[str]] = []
         self.scores: list[float] = []
@@ -576,7 +577,7 @@ class _Hooks(memory_tools.Hooks):
         counted = [h["id"] for h in kept if (notes.get(str(h.get("id", ""))) or {}).get("recallCount") is not None]
         if counted:
             try:
-                await asyncio.wait_for(db.run(_recall_sync, counted), timeout=3.0)
+                await asyncio.wait_for(db.run(_recall_sync, counted), timeout=self.recall_timeout)
             except Exception as exc:
                 logger.warning("memory controller: could not count the recall (%s); the answer is unaffected", type(exc).__name__)
         return kept

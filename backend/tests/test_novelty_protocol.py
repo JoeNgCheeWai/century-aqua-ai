@@ -11,6 +11,8 @@ logs labels only; a boardroom-style parallel run gives every specialist the bloc
 """
 
 import asyncio
+import contextlib
+import io
 import logging
 import os
 import sys
@@ -584,6 +586,200 @@ class BoardroomStyleRunTests(AgentCase):
         _, calls, _ = self.run_plan(tasks, sources=[])
         for agent in ("cao", "coo"):
             self.assertEqual(text_of(calls[agent][0]["system"]), AGENTS[agent][0].BASE_SYSTEM_PROMPT, agent)
+
+
+# ----------------------------------------------------------------------------------------------------------- TIER 4: the indicator alone fires it (the "weak retrieval trap")
+# A live boardroom run retrieved generic marine-tilapia documents at 0.60 to 0.69, which is STRONG retrieval for this embedding model (a real match scores 0.41 to 0.45). The strict two-key rule
+# therefore skipped the protocol, and the specialists guessed the specific constraints (Vietnam broodstock licensing) that no retrieved document covered.
+MODERATE = {"ran": True, "sources": [src("Marine Tilapia_Aquaculture Asia Pacific.pdf", 0.69, "market_report"), src("Tilapia brackish culture.pdf", 0.64), src("Marine tilapia feed trial.pdf", 0.61)]}
+VIETNAM_Q = "What is the 5-10 year outlook for marine tilapia broodstock in Vietnam, including licensing constraints?"
+
+
+class Tier4RelaxedDetectionTests(unittest.TestCase):
+    def test_a_consultation_question_with_moderate_scores_of_0_61_to_0_69_fires_the_protocol(self):
+        self.assertFalse(NP.detect_novelty(VIETNAM_Q, MODERATE))  # the old, strict rule: skipped (this is the bug)
+        self.assertFalse(NP.detect_novelty(VIETNAM_Q, MODERATE, "enterprise"))
+        self.assertTrue(NP.detect_novelty(VIETNAM_Q, MODERATE, "consultation"))
+        self.assertTrue(NP.detect_novelty(VIETNAM_Q, MODERATE, "internal"))  # the founder's console is the other boardroom tier
+
+    def test_it_fires_whatever_the_retrieval_strength_even_very_strong_and_even_a_document_that_names_the_concept(self):
+        for retrieved in (MODERATE, NAMING, {"ran": True, "sources": [src("Marine tilapia a.pdf", 0.99), src("Marine tilapia b.pdf", 0.98)]}, EMPTY, WEAK):
+            self.assertTrue(NP.detect_novelty(NOVEL_Q, retrieved, "consultation"), retrieved)
+
+    def test_it_fires_even_when_retrieval_did_not_run_for_a_boardroom_tier_and_the_block_says_nothing_was_retrieved(self):
+        for retrieved in (None, {}, {"ran": False, "sources": WEAK_SOURCES}):
+            self.assertTrue(NP.detect_novelty(NOVEL_Q, retrieved, "consultation"), repr(retrieved))
+        record = NP.apply_protocol("cao", NOVEL_Q, {"retrieved": None, "user_tier": "consultation"})
+        self.assertIn("No library documents were retrieved for this call", record["block"])
+        self.assertEqual(record["analogous_systems"], [])
+
+    def test_the_indicator_is_still_required_a_standard_question_never_fires_at_any_tier(self):
+        for question in (STANDARD_Q, "Plan next quarter's pond maintenance", "How does our Sea Tilapia Strain perform?", "What did tilapia farming look like over the last 10 years?"):
+            for retrieved in (MODERATE, EMPTY, WEAK, NAMING):
+                self.assertFalse(NP.detect_novelty(question, retrieved, "consultation"), (question, retrieved))
+
+    def test_the_strict_two_key_rule_is_unchanged_for_free_pro_enterprise_unknown_and_no_tier(self):
+        for tier in ("free", "pro", "enterprise", "platinum", "", None, 4):
+            self.assertFalse(NP.detect_novelty(VIETNAM_Q, MODERATE, tier), tier)  # moderate retrieval is not weak, so not novel
+            self.assertFalse(NP.detect_novelty(NOVEL_Q, NAMING, tier), tier)
+            self.assertTrue(NP.detect_novelty(NOVEL_Q, WEAK, tier), tier)  # weak retrieval + an indicator: still fires, as before
+            self.assertFalse(NP.detect_novelty(NOVEL_Q, None, tier), tier)  # retrieval did not run: still never novelty
+
+    def test_the_tier_is_read_case_and_padding_insensitively(self):
+        for tier in ("Consultation", " CONSULTATION ", "consultation"):
+            self.assertTrue(NP.detect_novelty(VIETNAM_Q, MODERATE, tier), tier)
+
+    def test_the_record_says_why_it_fired(self):
+        by_tier = NP.apply_protocol("cao", VIETNAM_Q, {"retrieved": MODERATE, "user_tier": "consultation"})
+        strict = NP.apply_protocol("cao", NOVEL_Q, {"retrieved": WEAK, "user_tier": "pro"})
+        thin = NP.apply_protocol("cao", NOVEL_Q, {"retrieved": WEAK, "user_tier": "consultation"})
+        self.assertEqual((by_tier["fired_by"], strict["fired_by"], thin["fired_by"]), ("tier_policy", "retrieval", "retrieval"))  # weak retrieval is reported as the reason when it is the reason
+        self.assertIsNone(NP.apply_protocol("cao", STANDARD_Q, {"retrieved": MODERATE, "user_tier": "consultation"})["fired_by"])
+
+
+class Tier4BlockWordingTests(unittest.TestCase):
+    def block(self, retrieved, tier="consultation"):
+        return NP.apply_protocol("cao", VIETNAM_Q, {"retrieved": retrieved, "user_tier": tier})["block"]
+
+    def test_with_documents_retrieved_the_block_does_not_claim_the_library_is_thin(self):
+        block = self.block(MODERATE)
+        self.assertNotIn("holds little direct literature", block)
+        self.assertIn("retrieving a document does not show that it covers the specific constraints", block)
+        self.assertIn("licensing, regulation, disease notification", block)
+        self.assertIn("treat whatever they do not state as undocumented", block)
+
+    def test_with_thin_retrieval_the_block_keeps_its_original_opening(self):
+        self.assertIn("holds little direct literature on it", self.block(WEAK))
+
+    def test_the_documents_listed_are_the_ones_retrieved_and_the_ceiling_comes_from_their_scores(self):
+        record = NP.apply_protocol("cao", VIETNAM_Q, {"retrieved": MODERATE, "user_tier": "consultation"})
+        self.assertEqual(record["analogous_systems"], ["Marine Tilapia_Aquaculture Asia Pacific.pdf", "Tilapia brackish culture.pdf", "Marine tilapia feed trial.pdf"])
+        self.assertEqual(record["confidence_ceiling_pct"], 62)  # floor(100 x (0.30 + 0.50 x mean(0.69, 0.64, 0.61)))
+        self.assertLess(record["confidence_ceiling_pct"], BAND_HIGH)
+
+    def test_the_honesty_rule_forbids_presenting_an_undocumented_legal_licensing_or_notification_requirement_as_established(self):
+        block = self.block(MODERATE)
+        self.assertIn("a legal, licensing, regulatory or disease-notification requirement that no document or note given to you states must be reported as not documented", block)
+        self.assertIn("never presented as established", block)
+
+    def test_the_rules_are_still_numbered_without_a_gap_in_every_head_kind(self):
+        for retrieved in (MODERATE, WEAK, None):
+            numbers = [line.split(".")[0] for line in self.block(retrieved).splitlines()[1:]]
+            self.assertEqual(numbers, [str(i) for i in range(1, len(numbers) + 1)])
+
+
+class Tier4ReachesTheRealAgentsTests(AgentCase):
+    """The tier arrives two ways: the agent's own ``user_tier`` (the founder's console) or the one the parallel executor sets for a boardroom sub-task (boardroom_memory.tier_scope). The second works
+    with ENABLE_BOARDROOM_MEMORY_READ OFF (the default)."""
+
+    def run_agent(self, agent, tier, sources, audit=True):
+        from app.orchestration import boardroom_memory as bm
+
+        module, fn = AGENTS[agent]
+        calls = []
+
+        async def fake_build(q, rag, *a, **k):
+            return module.BASE_SYSTEM_PROMPT, list(sources) if rag else []
+
+        async def fake_knowledge(system, *a, **k):
+            return system, []
+
+        patchers = [mock.patch.object(module, "_client", fake_client(FRAMED, calls)), mock.patch.object(module, "_build_system_prompt", fake_build), mock.patch.object(module, "with_knowledge", fake_knowledge),
+                    mock.patch.object(module.audit_module, "record_response", mock.AsyncMock(return_value=(5, SimpleNamespace(score=90, needs_review=False, findings=[]))))]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        async def go():
+            with bm.tier_scope(tier):
+                return await getattr(module, fn)(VIETNAM_Q, None, use_rag=True, audit=audit, user_id="u1")
+
+        run(go())
+        return text_of(calls[0]["system"])
+
+    def test_every_specialist_of_a_consultation_sub_task_gets_the_block_at_0_61_to_0_69(self):
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                system = self.run_agent(agent, "consultation", MODERATE["sources"])
+                self.assertIn(BLOCK_HEAD, system)
+                self.assertIn("Marine Tilapia_Aquaculture Asia Pacific.pdf", system)
+                self.assertNotIn("holds little direct literature", system)
+
+    def test_the_same_question_at_the_enterprise_tier_gets_nothing_so_lower_tiers_still_save_the_compute(self):
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                self.assertEqual(self.run_agent(agent, "enterprise", MODERATE["sources"]), AGENTS[agent][0].BASE_SYSTEM_PROMPT)
+
+    def test_a_sub_task_run_outside_any_scope_has_no_tier_and_keeps_the_strict_rule(self):
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                self.assertEqual(self.run_agent(agent, None, MODERATE["sources"]), AGENTS[agent][0].BASE_SYSTEM_PROMPT)
+
+    def test_a_cross_check_still_gets_no_block_whatever_the_tier(self):
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                self.assertEqual(self.run_agent(agent, "consultation", MODERATE["sources"], audit=False), AGENTS[agent][0].BASE_SYSTEM_PROMPT)
+
+    def test_a_real_boardroom_session_through_the_executor_fires_it_for_all_five_specialists(self):
+        from app.orchestration.shared_context import SharedContext
+
+        calls = {agent: [] for agent in AGENTS}
+        tasks = [{"sub_task_id": f"t{i}", "description": f"Assess marine tilapia broodstock licensing in Vietnam over the next 10 years ({agent})", "assigned_agent": agent, "dependencies": [], "constraints": {}}
+                 for i, agent in enumerate(AGENTS, 1)]
+        for agent, (module, _) in AGENTS.items():
+            async def fake_build(q, rag, *a, _m=module, **k):
+                return _m.BASE_SYSTEM_PROMPT, list(MODERATE["sources"]) if rag else []
+
+            async def fake_knowledge(system, *a, **k):
+                return system, []
+
+            for patcher in (mock.patch.object(module, "_client", fake_client(FRAMED, calls[agent])), mock.patch.object(module, "_build_system_prompt", fake_build), mock.patch.object(module, "with_knowledge", fake_knowledge),
+                            mock.patch.object(module.audit_module, "record_response", mock.AsyncMock(return_value=(5, SimpleNamespace(score=90, needs_review=False, findings=[]))))):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        with mock.patch.object(pe, "_killed_agents", mock.AsyncMock(return_value={})):
+            result = run(pe.execute_plan(tasks, user_tier="consultation", user_id="u1", context=SharedContext("u1", "run-t4")))
+        self.assertEqual(result["completed_count"], 5)
+        for agent in AGENTS:
+            with self.subTest(agent=agent):
+                self.assertIn(BLOCK_HEAD, text_of(calls[agent][0]["system"]))
+
+    def test_the_audit_line_names_the_reason_and_still_holds_no_text(self):
+        record = NP.apply_protocol("cao", VIETNAM_Q, {"retrieved": MODERATE, "user_tier": "consultation"})
+        with self.assertLogs("app.orchestration.novelty_protocol", level="INFO") as logs:
+            n.log_audit("cao", record, FRAMED)
+        self.assertIn("fired_by=tier_policy", logs.output[0])
+        for secret in ("Vietnam", "licensing", "Marine Tilapia_Aquaculture", "slow ramp"):
+            self.assertNotIn(secret, logs.output[0])
+
+
+class TheAuditLineReachesTheOperatorTests(unittest.TestCase):
+    """Nothing under app/ configures logging, so Python drops logger.info (the root logger is at WARNING). The live run had ZERO audit lines for that reason, which looked like the protocol never ran."""
+
+    def record(self):
+        return NP.apply_protocol("cao", NOVEL_Q, {"retrieved": WEAK})
+
+    def test_the_line_is_printed_as_well_as_logged_so_render_shows_it(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertLogs("app.orchestration.novelty_protocol", level="INFO") as logs:
+            n.log_audit("cao", self.record(), FRAMED)
+        printed = [line for line in out.getvalue().splitlines() if line.startswith("novelty protocol:")]
+        self.assertEqual(len(printed), 1)
+        self.assertIn("role=cao", printed[0])
+        self.assertEqual(logs.output[0].split(":", 2)[2].strip(), printed[0])  # the same line in both places
+
+    def test_the_printed_line_holds_labels_and_numbers_only(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            n.log_audit("cao", self.record(), FRAMED)
+        for secret in ("NUS_trial", "Biofloc", "Vietnam", "marine tilapia", "slow ramp", "staged entry"):
+            self.assertNotIn(secret, out.getvalue())
+
+    def test_nothing_is_printed_when_the_protocol_was_not_applied(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            n.log_audit("cao", None, FRAMED)
+        self.assertEqual(out.getvalue(), "")
 
 
 if __name__ == "__main__":

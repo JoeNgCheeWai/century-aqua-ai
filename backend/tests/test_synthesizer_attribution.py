@@ -131,19 +131,24 @@ class AnIncompleteFindingSaysSoTests(unittest.TestCase):
         self.assertNotIn("INCOMPLETE", found["CAO"][0])
         self.assertNotIn("INCOMPLETE", found["CTO"][0])
 
-    def test_a_finding_clipped_before_the_model_sees_it_is_marked_incomplete_with_the_limit(self):
+    def test_a_finding_clipped_before_the_model_sees_it_is_marked_clipped_with_the_limit_and_never_incomplete(self):
         long_coo = ("coo", "ops", "Operational structure. " + "The ratio is a guide figure. " * 400 + "Confidence: 60%.")
         self.assertGreater(len(long_coo[2]), syn.MAX_FINDING_CHARS)
         found = findings_in(prompt_body([CAO, long_coo]))
-        self.assertIn(f"INCOMPLETE: only the first {syn.MAX_FINDING_CHARS} characters are shown to you", found["COO"][0])
+        # A clip is the SYNTHESIZER's doing, not the specialist's: it used to read INCOMPLETE, which made the model say "all five findings were cut off" for five complete answers.
+        self.assertIn(f"CLIPPED: only the first {syn.MAX_FINDING_CHARS} characters of this finding are shown to you", found["COO"][0])
+        self.assertIn("NOT a cut-off by the specialist", found["COO"][0])
+        self.assertNotIn("INCOMPLETE", found["COO"][0])
+        self.assertNotIn("CLIPPED", found["CAO"][0])
         self.assertNotIn("INCOMPLETE", found["CAO"][0])
         self.assertLessEqual(len(found["COO"][1].strip()), syn.MAX_FINDING_CHARS)  # the clip itself is unchanged
 
     def test_a_finding_that_is_both_cut_and_clipped_says_both(self):
         long_coo = ("coo", "ops", "x " * 5000)
         header = findings_in(prompt_body([CAO, long_coo], truncated=("coo",)))["COO"][0]
-        self.assertIn("cut off at its length limit", header)
-        self.assertIn("characters are shown to you", header)
+        self.assertIn("INCOMPLETE: the specialist's answer was cut off at its length limit", header)  # the specialist's own cut keeps the tag
+        self.assertIn("CLIPPED: only the first", header)  # and the synthesizer's clip is named separately
+        self.assertEqual(header.count("INCOMPLETE"), 1)
 
     def test_the_report_still_marks_a_cut_answer_in_the_evidence_section(self):
         result, _ = synthesize_with(board_with([CAO, COO], truncated=("coo",)), fake=FakeSonnet(REPLY))
@@ -191,7 +196,7 @@ class TheAbsoluteProhibitionsAreInThePromptTests(unittest.TestCase):
 
     def test_rule_1_a_confidence_is_given_only_when_the_finding_states_it_and_otherwise_not_stated_by_agent(self):
         rule = self.rule(1)
-        for needle in ("No invented confidence", "Confidence: Not stated by agent", "Never invent, estimate, round, infer or average", "never turn a word such as \"high\" or \"likely\" into a percentage",
+        for needle in ("No invented confidence", "Confidence not stated", "Never invent, estimate, round, infer or average", "never turn a word such as \"high\" or \"likely\" into a percentage",
                        "must not appear next to that specialist's name", "no confidence stated"):
             self.assertIn(needle, rule, needle)
 
@@ -481,7 +486,7 @@ class TheChecksAreWiredIntoTheSynthesisTests(unittest.TestCase):
         self.assertIn("Our view. CTO 70%. Confidence: 80%.", result["text"])
 
     def test_the_prompt_rules_are_still_the_first_line_of_defence(self):
-        for needle in ("STRICT ATTRIBUTION RULES", "ABSOLUTE PROHIBITIONS", "Confidence: Not stated by agent", "Table attribution"):
+        for needle in ("STRICT ATTRIBUTION RULES", "ABSOLUTE PROHIBITIONS", "Confidence not stated", "Table attribution"):
             self.assertIn(needle, syn._SYSTEM, needle)
 
     def test_the_check_adds_no_model_call_and_changes_no_field_of_the_request(self):
@@ -1056,6 +1061,121 @@ class TheAbruptEndingReaderTests(unittest.TestCase):
 
     def test_a_short_last_line_is_never_called_abrupt_a_known_limit(self):
         self.assertFalse(shared.ends_abruptly("Depth 1.5 m"))  # under 25 characters on the last line: too little to say it stopped mid-sentence
+
+
+# ----------------------------------------------------------------------------------------------------------- THE ROLE DEFINITION (a faithful reporter, not an analyst)
+class TheRoleDefinitionIsTheFirstThingTheModelReadsTests(unittest.TestCase):
+    def test_the_prompt_opens_with_the_role_definition_before_every_other_rule(self):
+        prompt = syn._SYSTEM
+        self.assertTrue(prompt.startswith("ROLE DEFINITION:\n"), prompt[:60])
+        self.assertEqual(prompt.count("ROLE DEFINITION:"), 1)
+        for later in ("You are the synthesizer for an aquaculture company", "Rules:\n", "STRICT ATTRIBUTION RULES", "ABSOLUTE PROHIBITIONS", "ZERO-TOLERANCE PROHIBITIONS", "NOVELTY AND FIRST-PRINCIPLES PROTOCOL"):
+            self.assertLess(prompt.index("ROLE DEFINITION:"), prompt.index(later), later)
+
+    def test_it_carries_the_briefed_role_sentences_word_for_word(self):
+        head = syn._SYSTEM[: syn._SYSTEM.index("You are the synthesizer for an aquaculture company")]
+        for needle in ("You are a FAITHFUL REPORTER, not an analyst, decision-maker, or editor.", "Your sole job is to accurately synthesize the findings provided by the specialists.", "STRICT RULES:",
+                       "When in doubt, quote the agent's exact framing or state clearly what is missing from the provided findings."):
+            self.assertIn(needle, head, needle)
+
+    def test_it_carries_all_five_rules_as_briefed(self):
+        head = syn._SYSTEM[: syn._SYSTEM.index("You are the synthesizer for an aquaculture company")]
+        for needle in ('R1. NEVER invent confidence figures. If a specialist did not state a confidence percentage, you must write "Confidence not stated".',
+                       'R2. NEVER claim a finding was "cut off" or "truncated" unless',
+                       "INCOMPLETE tag.",
+                       'R3. NEVER create false consensus. Do not say "Agent A and Agent B agree" unless both explicitly state the exact same point.',
+                       "R4. NEVER drop critical constraints. If an agent mentions a legal, licensing, or disease-notification constraint, it MUST be included in the synthesis.",
+                       'R5. NEVER use first-person opinions (e.g., "I lean toward...", "The stronger evidence is...").'):
+            self.assertIn(needle, head, needle)
+
+    def test_the_one_label_for_a_missing_confidence_is_the_same_in_the_role_the_prohibition_and_the_code(self):
+        self.assertEqual(syn.NOT_STATED_CONFIDENCE, "confidence not stated")
+        self.assertIn("Confidence not stated", syn._SYSTEM[: syn._SYSTEM.index("You are the synthesizer")])
+        self.assertNotIn("Not stated by agent", syn._SYSTEM)  # the old label contradicted R1: the model was told two different phrases
+
+    def test_no_rule_still_invites_the_model_to_pick_a_side_or_offer_an_opinion(self):
+        # R5 quotes the two example opinions it forbids, so those quotations are removed before looking for an INVITATION to give one.
+        text = syn._SYSTEM.replace('"I lean toward..."', "").replace('"The stronger evidence is..."', "")
+        for phrase in ("which view you lean", "lean to ", "I lean", "the stronger evidence"):
+            self.assertNotIn(phrase, text, phrase)
+        self.assertIn("never offer a view of your own", syn._SYSTEM)
+        self.assertIn("do not pick a winner unless the findings themselves settle it", syn._SYSTEM)  # the older rule that FORBIDS picking a side stays
+
+    def test_the_prompt_the_model_is_really_sent_starts_with_the_role_definition(self):
+        _, fake = synthesize_with(board_with([CAO, CTO]), fake=FakeSonnet(REPLY))
+        system = fake.calls[0]["system"]
+        self.assertTrue((system if isinstance(system, str) else system[0]["text"]).startswith("ROLE DEFINITION:"))
+
+    def test_every_older_rule_is_still_there_nothing_was_dropped_to_make_room(self):
+        for needle in ("STRICT ATTRIBUTION RULES", "ABSOLUTE PROHIBITIONS", "ZERO-TOLERANCE PROHIBITIONS", "Z1. No false truncation claims", "Z6.", "NOVELTY AND FIRST-PRINCIPLES PROTOCOL",
+                       "Use ONLY facts that are in the findings", "## Trade-Off Analysis", "## Confidence & Evidence", "Recommendation for human review:"):
+            self.assertIn(needle, syn._SYSTEM, needle)
+
+
+class AClippedFindingIsNeverCalledCutOffTests(unittest.TestCase):
+    """The live run's header said INCOMPLETE on all five findings because each was longer than the synthesizer's own 4,800-character budget: the model then wrote that all five were cut off."""
+
+    FIVE = [(agent, f"t-{agent}", ("Finding text about the topic. " * 240) + "Confidence: 55%.") for agent in ("cao", "coo", "cmo", "cto", "cso")]  # 7,200+ chars each, none cut off by its specialist
+
+    def test_five_complete_but_long_findings_carry_no_incomplete_tag_only_clipped(self):
+        found = findings_in(prompt_body(self.FIVE))
+        self.assertEqual(len(found), 5)
+        for agent, (header, _) in found.items():
+            self.assertNotIn("INCOMPLETE", header, agent)
+            self.assertIn("CLIPPED: only the first 4800 characters of this finding are shown to you", header, agent)
+
+    def test_a_finding_the_specialist_really_cut_off_keeps_the_incomplete_tag(self):
+        found = findings_in(prompt_body([CAO, CTO, COO], truncated=("coo",)))
+        self.assertIn("INCOMPLETE: the specialist's answer was cut off at its length limit", found["COO"][0])
+        self.assertNotIn("INCOMPLETE", found["CAO"][0])
+
+    def test_the_prompt_tells_the_model_what_clipped_means_and_that_it_is_not_a_cut_off(self):
+        self.assertIn("A header that says CLIPPED is different", syn._SYSTEM)
+        self.assertIn("Never say the specialist's answer was cut off because of it", syn._SYSTEM)
+
+    def test_the_evidence_section_does_not_call_a_clipped_answer_cut_either(self):
+        result, _ = synthesize_with(board_with(self.FIVE), fake=FakeSonnet(REPLY))
+        self.assertNotIn("answer was cut at its length limit", result["text"])
+        self.assertNotIn("INCOMPLETE", result["text"])
+
+
+class TheLooserConfidenceShapesAreCheckedTests(unittest.TestCase):
+    """The live memo gave the CSO a "95%" the CSO never stated. Probing the old check showed these shapes slipped past it: the figure glued to the word confidence, and a level word then the figure in brackets."""
+
+    def test_an_invented_figure_in_a_shape_the_first_check_missed_becomes_not_stated(self):
+        for text, want in (("CSO, with 95% confidence, says go.", "CSO, with confidence not stated, says go."),
+                           ("The CSO stated a 95% confidence level.", "The CSO stated a confidence not stated."),
+                           ("We take a 95% confidence from the CSO.", "We take a confidence not stated from the CSO."),
+                           ("CSO high (95%) on screening.", "CSO high (confidence not stated) on screening.")):
+            out, logs = check(text)  # RAW has no CSO finding at all: it states nothing
+            self.assertEqual(out, want, text)
+            self.assertNotIn("95", out)
+            self.assertEqual(len(logs), 1, text)
+            self.assertIn("agent=CSO", logs[0])
+            self.assertIn("figure=95%", logs[0])
+
+    def test_a_figure_the_specialist_really_stated_is_left_alone_and_silent(self):
+        raw = {**RAW, "cso": "Screening is feasible. Confidence: 60%."}
+        for text in ("CSO, with 60% confidence, says go.", "The CSO stated a 60% confidence level.", "CSO moderate (60%) on screening."):
+            self.assertEqual(check(text, raw), (text, []), text)
+
+    def test_with_two_specialists_in_the_sentence_it_does_not_guess_whose_figure_it_is(self):
+        for text in ("CAO and CSO, with 95% confidence, agree.", "CAO says 80% but CSO high (95%)."):
+            self.assertEqual(check(text), (text, []), text)
+
+    def test_a_sentence_with_no_specialist_in_it_is_left_alone(self):
+        for text in ("The model reaches 95% confidence on the held-out set.", "Survival is high (95%) in tanks."):
+            self.assertEqual(check(text), (text, []), text)
+
+    def test_a_label_in_the_next_sentence_is_not_this_sentences_label(self):
+        text = "Survival is high (95%) in tanks. The CSO disagrees."
+        self.assertEqual(check(text), (text, []))
+
+    def test_it_runs_inside_the_whole_check_and_a_report_carries_the_corrected_text(self):
+        result, logs = synthesize_checked([CAO, CTO_SILENT], reply_with(ROWS_PLAIN, "The CSO, with 95% confidence, backs the plan."))
+        self.assertIn("confidence not stated", result["text"])
+        self.assertNotIn("95%", result["text"])
+        self.assertEqual(len(logs), 1)
 
 
 if __name__ == "__main__":

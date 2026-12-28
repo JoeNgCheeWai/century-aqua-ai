@@ -16,6 +16,10 @@ words); then the search with the controller's hooks installed ENFORCING whatever
 dropped, not just logged: a report must not rest on a note the policy would drop); then a floor of Medium confidence. Reads cover the user's OWN notes plus the shared pool, never another user's
 (memory_tools.owner_for). A missing or unknown tier reads nothing.
 
+FAILS FAST. The notes read has its own timeout (READ_TIMEOUT_SECONDS, 8 s, env BOARDROOM_MEMORY_TIMEOUT_SECONDS), the recall COUNT inside it is capped at 2 s and never loses the notes, and the learned
+caution has its own 2 s. A timeout of either part leaves that part empty, logs one warning, and the specialist answers. (A 2 s limit on the WHOLE read would starve it: an embedding, a vector search
+and two database reads usually take longer, so every read would time out silently.)
+
 READ-ONLY, ON PURPOSE. No save_memory, no search tool, no record_prediction: a sub-task writes nothing, so no orphan prediction and no untracked forecast is created. Every error returns the prompt as it was.
 LIMITS. Not proven against a real model or the live COO gate. The learned factor is keyed by the document's label ("title (year)" or file name), as the forecasting tool keys it; a document nobody has
 forecast on has no history and adds nothing. The 24 h job that moves those factors needs real farm outcomes (backlog B-070: none has been uploaded).
@@ -40,7 +44,10 @@ logger = logging.getLogger(__name__)
 
 ENABLE_ENV, _ON = "ENABLE_BOARDROOM_MEMORY_READ", ("on", "true", "1", "yes")
 BOARDROOM_TIERS = frozenset({"consultation", "internal"})  # Tier 4 (the boardroom's own tier) and the founder's console; Enterprise (Tier 3) is not a boardroom
-READ_TIMEOUT_SECONDS = 20.0  # the whole read (embedding, search, the learned-factor lookup): a slow memory never holds a specialist up
+READ_TIMEOUT_SECONDS = 8.0  # the NOTES read (embedding, search, two database reads, the recall count). Was 20 s. BOARDROOM_MEMORY_TIMEOUT_SECONDS overrides it (clamped 1 to 30). A slow memory never holds a specialist up
+RECALL_TIMEOUT_SECONDS = 2.0  # the recall COUNT (a best-effort write) may take this long (the controller's default is 3 s); past it the notes are still shown
+CAUTION_TIMEOUT_SECONDS = 2.0  # the learned-reliability lookup (a local file read); past it no caution is shown
+TIMEOUT_ENV = "BOARDROOM_MEMORY_TIMEOUT_SECONDS"
 MAX_CAUTIONS = 3
 MAX_LABELS = 12  # the most documents asked about, so the lookup stays small
 CAUTION_PROBE_PCT = 80  # "a claim you would state at 80% counts as about N%": the same illustration the forecasting tool's own caution uses
@@ -52,6 +59,15 @@ _tier: contextvars.ContextVar[str | None] = contextvars.ContextVar("boardroom_me
 def enabled() -> bool:
     """True only when ENABLE_BOARDROOM_MEMORY_READ is on/true/1/yes. Read on every call, so the Render dashboard switches it at once."""
     return os.getenv(ENABLE_ENV, "").strip().lower() in _ON
+
+
+def _read_timeout() -> float:
+    """Seconds the notes read may take: READ_TIMEOUT_SECONDS, or BOARDROOM_MEMORY_TIMEOUT_SECONDS when that is a number (clamped 1 to 30). Read on every call. Never raises."""
+    try:
+        value = float(os.getenv(TIMEOUT_ENV, "").strip())
+    except ValueError:
+        return float(READ_TIMEOUT_SECONDS)
+    return min(30.0, max(1.0, value)) if value == value else float(READ_TIMEOUT_SECONDS)
 
 
 def tier_allowed(tier: Any) -> bool:
@@ -157,6 +173,7 @@ async def _read_notes(role: str, query: str, outcome: Any) -> tuple[bool, list[d
     if ctl.decide_read(role, query, user_tier=tier, user_id=getattr(outcome, "user_id", None)).action != "allow":
         return False, []
     hooks = ctl._Hooks(True, outcome)
+    hooks.recall_timeout = RECALL_TIMEOUT_SECONDS  # a slow recall COUNT must not hold the notes up: it is capped, logged by the controller, and the notes are still served
     token = memory_tools.set_hooks(hooks)
     try:
         found = await memory_tools.search(query, None, memory_tools.owner_for(getattr(outcome, "user_id", None), tier))
@@ -170,6 +187,19 @@ async def _read_notes(role: str, query: str, outcome: Any) -> tuple[bool, list[d
     shown = shown[: memory_tools.TOP_K]
     _prune_handles(outcome, shown)
     return True, shown
+
+
+async def _read_notes_timed(role: str, query: str, outcome: Any) -> tuple[bool, list[dict[str, Any]]]:
+    """The notes read under its OWN short timeout. A timeout (asyncio's, or a database's own TimeoutError) means (False, []): no notes, one warning, and the specialist answers without them. Never raises."""
+    seconds = _read_timeout()
+    try:
+        return await asyncio.wait_for(_read_notes_guarded(role, query, outcome), timeout=seconds)
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("boardroom memory: the notes read timed out after %.1f s; answering without notes", seconds)
+        return False, []
+    except Exception as exc:  # never costs the answer
+        logger.warning("boardroom memory: the notes read failed (%s); answering without notes", type(exc).__name__)
+        return False, []
 
 
 async def _read_notes_guarded(role: str, query: str, outcome: Any) -> tuple[bool, list[dict[str, Any]]]:
@@ -199,8 +229,8 @@ async def _read_cautions(labels: list[str]) -> list[tuple[str, float, int]]:
     if not labels:
         return []
     try:
-        return await asyncio.to_thread(_cautions_sync, labels)
-    except Exception as exc:  # the learned state is optional: a failure here never costs the notes
+        return await asyncio.wait_for(asyncio.to_thread(_cautions_sync, labels), timeout=CAUTION_TIMEOUT_SECONDS)
+    except Exception as exc:  # includes asyncio.TimeoutError: the learned state is optional, a failure here never costs the notes
         logger.warning("boardroom memory: the learned source reliability could not be read (%s); no caution is shown", type(exc).__name__)
         return []
 
@@ -218,10 +248,8 @@ async def with_notes(system: Any, query: Any, role: str, *, user_id: Any = None,
         outcome = SimpleNamespace(user_id=user_id if isinstance(user_id, str) else None, user_tier=current_tier(), memory_handles={}, cited_handles=set())
         read = NotesRead(outcome=outcome, role=str(role or "").lower())
 
-        async def both() -> tuple[tuple[bool, list[dict[str, Any]]], list[tuple[str, float, int]]]:
-            return await asyncio.gather(_read_notes_guarded(read.role, query, outcome), _read_cautions(_labels(sources, chunks)))
-
-        (allowed, shown), cautions = await asyncio.wait_for(both(), timeout=READ_TIMEOUT_SECONDS)
+        # Two independent parts, each with its OWN timeout: a slow notes read never takes the learned caution (a local file) down with it, nor the other way round.
+        (allowed, shown), cautions = await asyncio.gather(_read_notes_timed(read.role, query, outcome), _read_cautions(_labels(sources, chunks)))
         read.episodic_allowed, read.cautions = allowed, cautions
         read.notes = [{"handle": h.get("handle"), "confidence_pct": h.get("confidence_pct"), "source_type": h.get("source_type")} for h in shown]
         blocks = []
@@ -231,7 +259,9 @@ async def with_notes(system: Any, query: Any, role: str, *, user_id: Any = None,
             lines = [f"- {label}: learned reliability factor {factor:.2f} (1.00 means no discount); a claim resting on it that you would state at {CAUTION_PROBE_PCT}% counts as about {worth}%."
                      for label, factor, worth in cautions]
             blocks.append(CAUTION_FRAME.format(body="\n".join(lines)))
-        logger.info("boardroom memory: role=%s tier=%s episodic=%s notes=%d cautions=%d", read.role, current_tier(), "allowed" if allowed else "not_allowed", len(shown), len(cautions))
+        line = "boardroom memory: role=%s tier=%s episodic=%s notes=%d cautions=%d" % (read.role, current_tier(), "allowed" if allowed else "not_allowed", len(shown), len(cautions))
+        logger.info(line)
+        print(line, flush=True)  # ALSO printed: logger.info is dropped (no logging configuration under app/; the root logger is at WARNING), so Render never showed this line. Same as the [KNOWLEDGE] lines.
         return (system + "\n\n" + "\n\n".join(blocks) if blocks else system), read
     except Exception as exc:  # includes asyncio.TimeoutError: memory never costs a specialist its answer
         logger.warning("boardroom memory: not applied (%s); answering without it", type(exc).__name__)
