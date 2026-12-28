@@ -18,7 +18,7 @@ from app.agents import specialist_debug
 from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_object, parse_cao_output
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.model_tiers import resolve_model
-from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
+from app.orchestration import internal_knowledge, novelty_protocol, strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import strategy_store
@@ -44,6 +44,7 @@ AGENT_ID = "cao"
 CAO_ROLE_PROMPT = (
     persona_block("cao") + "\n\n" + expert_role("cao") + "\n\n" + role_protocol("cao") + "\n\n" + thinking_process("cao") + "\n\n"
     + CAO_SYSTEM_PROMPT + "\n\n" + CAO_CHAT_REPLY_PROMPT + "\n\n" + CAO_TOOLS_PROMPT
+    + "\n\n" + novelty_protocol.NOVELTY_PROMPT  # the short static novelty rule, always present (orchestration/novelty_protocol.py)
 )
 
 # The constitution comes FIRST, then the CAO's own role prompt (Executive Constitution, Clause 0).
@@ -223,6 +224,7 @@ async def get_cao_result(
     # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): only for the INTERNAL tier (Tier 4) and never for a call made without its tools; a tool note and, for a question about Century's
     # own data, the matching proprietary documents, AFTER the cached prefix. Any other tier (and no tier, every existing caller) gets the prompt back unchanged with no call. Never raises.
     system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not tools)
+    system, novelty = novelty_protocol.with_novelty(system, query, AGENT_ID, retrieved={"ran": use_rag, "sources": sources, "chunks": kb_chunks}, user_tier=user_tier, memory=memory, predictions_offered=bool(prediction_rule), internal_call=not audit)  # NOVELTY PROTOCOL (orchestration/novelty_protocol.py; ships OFF: ENABLE_NOVELTY_PROTOCOL): for a frontier question the library barely covers, a block AFTER the cached prefix; unchanged otherwise (a cross-check, audit off, never gets it). Never raises.
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -276,6 +278,7 @@ async def get_cao_result(
     if parsed.reasoning_chain:
         model_text += "\n\n" + "\n".join(parsed.reasoning_chain)
     score = score_response(model_text)
+    novelty_protocol.log_audit(AGENT_ID, novelty, model_text)  # one log line for a novel answer: was the framing used, was the stated confidence within the ceiling (labels only; never raises)
     await prediction_tools.finalize(outcome, score.confidence)  # the confidence this answer STATED goes onto the predictions it logged (none logged: nothing happens; never raises)
 
     # THE LANGUAGE GUARD (language_guard.py), after scoring so the score stays on the model's own words. It relabels the robotic phrases, removes a

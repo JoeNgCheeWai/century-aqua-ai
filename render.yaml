@@ -137,6 +137,8 @@ services:
         value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
       - key: ENABLE_STRATEGIC_LAYER
         value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      - key: ENABLE_NOVELTY_PROTOCOL
+        value: "false"  # for a frontier question the library barely covers (marine tilapia, a 5-10 year outlook), a block telling the specialist how to frame it, which documents it may name and its confidence ceiling (no model call; SYSTEM_MANUAL 8.9)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
@@ -306,6 +308,8 @@ services:
         value: "false"  # sentiment and tone adaptation of the specialists (one Haiku call a message)
       - key: ENABLE_STRATEGIC_LAYER
         value: "false"  # strategic principles for a planning question, and the tone polish of a chat answer (one Haiku call a polished answer)
+      - key: ENABLE_NOVELTY_PROTOCOL
+        value: "false"  # for a frontier question the library barely covers (marine tilapia, a 5-10 year outlook), a block telling the specialist how to frame it, which documents it may name and its confidence ceiling (no model call; SYSTEM_MANUAL 8.9)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
