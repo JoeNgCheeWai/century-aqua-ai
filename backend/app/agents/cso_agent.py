@@ -44,7 +44,7 @@ from app.governance import audit as audit_module
 from app.governance import internal_rag_approval
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import internal_knowledge, tone_adjuster
+from app.orchestration import internal_knowledge, novelty_protocol, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.prompts.exec_tools_prompt import CSO_MEMORY_PROMPT, CSO_MEMORY_READ_ONLY_PROMPT
@@ -395,6 +395,7 @@ async def get_cso_result(
     sources: list = []
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     notes = 0
+    novelty = None  # the novelty protocol's record, set below only when it was applied
     outcome = exec_tools.ExecOutcome(AGENT_ID, user_tier=user_tier, user_id=who)  # B-054: the user (and the tier) ride on the outcome, as for the other executives, so every memory call is scoped to them
     model_id: str | None = None
     redirected = is_pure_engineering(query)
@@ -420,6 +421,7 @@ async def get_cso_result(
         system = tone_adjuster.apply_tone(system, execution_plan)  # CONSCIOUS LAYER: AFTER the cached prefix; unchanged when there is no tone
         # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only and never for an internal call (audit False: a cross-check), AFTER the cached prefix; unchanged otherwise. Never raises.
         system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not record)
+        system, novelty = novelty_protocol.with_novelty(system, query, AGENT_ID, retrieved={"ran": use_rag, "sources": sources, "chunks": kb_chunks}, user_tier=user_tier, memory=use_memory, predictions_offered=False, internal_call=not record)  # NOVELTY PROTOCOL (orchestration/novelty_protocol.py; ships OFF: ENABLE_NOVELTY_PROTOCOL): for a frontier question the library barely covers, a block AFTER the cached prefix; unchanged otherwise (a cross-check never gets it). Never raises.
         system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # the constitution + role prompt are the cached prefix; RAG and memory come after it
         model_id = resolve_model(model_tier, CSO_MODEL)
         # With no memory tool and no internal tier this is exactly ONE plain call (run_tool_loop offers nothing). Otherwise the CSO may search and save memory (B-079, through the memory
@@ -438,6 +440,7 @@ async def get_cso_result(
 
     # Scored on the model's own words, BEFORE code adds anything, so the score reflects what the model did and not what was patched on afterwards.
     score = score_response(raw)
+    novelty_protocol.log_audit(AGENT_ID, novelty, raw)  # one log line for a novel answer: was the framing used, was the stated confidence within the ceiling (labels only; never raises)
     verdict = language_guard.looks_like_verdict(raw)  # a cross-check reviewer's JSON verdict: another program parses it, so it is never reformatted
     text = raw if redirected else ensure_human_review(raw)
     # What is STILL missing from the reply the human receives: the review section was repaired above, so only the other four can show up here. (What the MODEL got wrong

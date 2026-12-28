@@ -42,7 +42,7 @@ from app.governance import audit as audit_module
 from app.governance import strategy_store
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import internal_knowledge, strategic_layer, tone_adjuster
+from app.orchestration import internal_knowledge, novelty_protocol, strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.orchestration.rag_retriever import is_architecture_query
 from app.prompts.chat_style import AUTHORIZATION_SUMMARY_PROMPT, CTO_CHAT_REPLY_PROMPT, CTO_EXECUTION_PLAN_PROMPT, CTO_PLAN_TOOL_PROMPT
@@ -63,6 +63,7 @@ CTO_ROLE_PROMPT = (
     + "\n\n" + CTO_PLAN_TOOL_PROMPT  # a plan goes through submit_plan_for_approval, so a cut-off answer cannot lose it
     + "\n\n" + CTO_EXECUTION_PLAN_PROMPT + "\n\n" + KNOWLEDGE_INTAKE_SHORT_PROMPT  # the CTO may ask the COO for a source; it cannot reach the queue itself
     + "\n\n" + CTO_MEMORY_PROMPT  # the shared episodic memory (save_memory, search_memory), used only when it is really needed
+    + "\n\n" + novelty_protocol.NOVELTY_PROMPT  # the short static novelty rule, always present (orchestration/novelty_protocol.py)
 )
 
 # The constitution comes FIRST, then the CTO's own role prompt (Executive Constitution, Clause 0).
@@ -1055,6 +1056,7 @@ async def get_cto_result(
     system, strategic_principles = await strategic_layer.with_strategic_context(system, query, AGENT_ID, is_report=not reader)
     # THE CENTURY INTERNAL RAG (orchestration/internal_knowledge.py): Tier 4 only, never for a review without tools; AFTER the cached prefix; unchanged for any other tier. Never raises.
     system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not reader)
+    system, novelty = novelty_protocol.with_novelty(system, query, AGENT_ID, retrieved={"ran": use_rag, "sources": sources, "chunks": kb_chunks}, user_tier=user_tier, memory=memory, predictions_offered=False, internal_call=not audit)  # NOVELTY PROTOCOL (orchestration/novelty_protocol.py; ships OFF: ENABLE_NOVELTY_PROTOCOL): for a frontier question the library barely covers, a block AFTER the cached prefix; unchanged otherwise (a cross-check, audit off, never gets it). Never raises.
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 
@@ -1132,6 +1134,7 @@ async def get_cto_result(
     if parsed.reasoning_chain:
         model_text += "\n\n" + "\n".join(parsed.reasoning_chain)
     score = score_response(model_text)
+    novelty_protocol.log_audit(AGENT_ID, novelty, model_text)  # one log line for a novel answer: was the framing used, was the stated confidence within the ceiling (labels only; never raises)
 
     # THE LANGUAGE GUARD (language_guard.py): the model's own words are relabelled ("ESCALATE TO HUMAN" -> "Recommendation for CEO review",
     # "Waiting for your decision" -> "Ready for your approval") and any sentence that hands a routine task to "a technical person" is removed.

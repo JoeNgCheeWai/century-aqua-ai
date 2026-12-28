@@ -87,7 +87,10 @@ from app.prompts.response_style import style_block  # noqa: E402
 
 # The balanced conversational style (prompts/response_style.py) goes last. For the CSO it works INSIDE the five required sections (code checks their headings): it asks for
 # connected prose and natural citation within them, and adds no heading of its own. CSO_FORMAT_PROMPT itself is unchanged.
-CSO_SYSTEM_PROMPT = _CSO_ROLE + "\n" + _CSO_SCIENCE + "\n" + CSO_FORMAT_PROMPT + "\n\n" + style_block("cso")
+# The short static novelty rule (orchestration/novelty_protocol.py) goes between the format and the style block, so the style block and the communication rules stay the LAST things (a test pins that).
+from app.orchestration.novelty_protocol import NOVELTY_PROMPT  # noqa: E402
+
+CSO_SYSTEM_PROMPT = _CSO_ROLE + "\n" + _CSO_SCIENCE + "\n" + CSO_FORMAT_PROMPT + "\n\n" + NOVELTY_PROMPT + "\n\n" + style_block("cso")
 
 # The Zero-Friction Communication Protocol (prompts/communication_protocol.py): MANDATORY COMMUNICATION RULES and the CSO's DO NOT list, appended LAST. Wording only: the block says it
 # changes no required section, and CSO_FORMAT_PROMPT (the five headings code checks for) is untouched.
