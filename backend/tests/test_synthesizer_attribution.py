@@ -449,12 +449,15 @@ class TheChecksAreWiredIntoTheSynthesisTests(unittest.TestCase):
         self.assertEqual(result["text"], syn.assemble(reply, items, gaps))
         self.assertEqual(logs, [])
 
-    def test_the_check_runs_before_code_writes_its_own_sections_so_the_detectors_figures_are_not_touched(self):
+    def test_the_check_runs_before_code_writes_its_own_sections_so_the_code_written_conflict_section_is_not_touched(self):
         report = ConflictReport(conflicts=[Conflict(Claim("cao", "fact", "A.", 0.9, "x"), Claim("cto", "fact", "B.", 0.7, "y"), "direct_contradiction", "high", "They differ.")],
                                 summary="s", has_conflicts=True)
         result, logs = synthesize_checked([CAO, CTO_SILENT], reply_with(ROWS_PLAIN), conflict_report=report)
-        self.assertIn("CAO (fact, stated confidence 90%): A.", result["text"])  # neither 90% nor 70% is in a finding: they are the detector's, not the model's
-        self.assertIn("CTO (fact, stated confidence 70%): B.", result["text"])
+        # The section shows what each SPECIALIST stated (the CAO's own 80%; the CTO stated none), never the detector's 0.9 and 0.7. Code wrote these figures AFTER the check, and the check did not touch them.
+        self.assertIn("CAO (fact, stated confidence 80%): A.", result["text"])
+        self.assertIn("CTO (fact, stated confidence: Not stated): B.", result["text"])
+        self.assertNotIn("90%", result["text"])
+        self.assertNotIn("70%", result["text"])
         self.assertEqual(logs, [])
 
     def test_the_check_reads_the_whole_finding_not_the_clipped_copy_the_model_was_shown(self):
@@ -770,6 +773,122 @@ class TheZeroTolerancePromptTests(unittest.TestCase):
         self.assertNotIn("unranked", found["CMO"][1].lower())
         for later in ("ABSOLUTE PROHIBITIONS", "STRICT ATTRIBUTION RULES", "Open with the bottom line", '"## Confidence & Evidence"'):
             self.assertIn(later, syn._SYSTEM, later)  # the earlier rules and the report structure are untouched
+
+
+# ================================================================================================ round 6: two code-side gaps (the Conflict Analysis figure, the self-reported cut-off)
+CUT_NOTICE = "[Response reached the length limit. Ask me to continue for the remainder.]"
+COO_45 = ("coo", "ops", "Export compliance is covered. Cold-chain cost is high. Confidence: 45%.")
+CTO_62 = ("cto", "tech", "Use the SRAC biofloc publication. Confidence: 62%.")
+CSO_CUT = ("cso", "sci", "Strain notes so far: salinity tolerance is wide.\n\n" + CUT_NOTICE + "\n\nRecommendation for human review: decide.")
+
+
+def conflict_between(a, b, score_a=0.5, score_b=0.5):
+    """A ConflictReport whose two claims carry the DETECTOR's scores (0.5 means hedged). The specialists' own findings state something else."""
+    return ConflictReport(conflicts=[Conflict(Claim(a, "fact", "A.", score_a, "x"), Claim(b, "fact", "B.", score_b, "y"), "direct_contradiction", "high", "They differ.")],
+                          summary="s", has_conflicts=True)
+
+
+class TheConflictAnalysisShowsWhatTheSpecialistsStatedTests(unittest.TestCase):
+    def section(self, findings, report):
+        result, _ = synthesize_with(board_with(findings), fake=FakeSonnet(REPLY), conflict_report=report)
+        return result["text"].split("## Conflict Analysis")[1].split("\n\n## ")[0]
+
+    def test_each_side_shows_the_figure_its_specialist_stated_not_the_detectors_half(self):
+        section = self.section([COO_45, CTO_62], conflict_between("coo", "cto"))
+        self.assertIn("COO (fact, stated confidence 45%): A.", section)
+        self.assertIn("CTO (fact, stated confidence 62%): B.", section)
+        self.assertNotIn("50%", section)  # the run printed "50% each" beside specialists who said 45% and 62%
+
+    def test_a_specialist_who_stated_none_is_not_stated_never_a_number(self):
+        section = self.section([COO_45, CTO_SILENT], conflict_between("coo", "cto", 0.5, 0.9))
+        self.assertIn("CTO (fact, stated confidence: Not stated): B.", section)
+        self.assertNotIn("90%", section)
+        self.assertNotIn("50%", section)
+
+    def test_the_detectors_score_is_never_what_is_shown_whatever_it_is(self):
+        for score in (0.0, 0.05, 0.5, 0.99, 1.0):
+            section = self.section([COO_45, CTO_62], conflict_between("coo", "cto", score, score))
+            self.assertIn("stated confidence 45%", section, score)
+            self.assertIn("stated confidence 62%", section, score)
+            self.assertNotIn(f"{round(score * 100)}%", section.replace("45%", "").replace("62%", ""), score)
+
+    def test_the_figure_is_the_same_one_the_confidence_block_and_the_models_header_use(self):
+        result, _ = synthesize_with(board_with([CAO_RUN, CTO_62]), fake=FakeSonnet(REPLY), conflict_report=conflict_between("cao", "cto"))
+        self.assertIn("CAO (fact, stated confidence 65%): A.", result["text"])  # not the 60% threshold, not the detector's 50%
+        self.assertIn("- CAO: stated confidence: 65% (Medium)", result["text"])
+
+    def test_an_agent_with_two_findings_shows_both_of_its_figures(self):
+        two = [("coo", "a", "Water quality. Confidence: 40%."), ("coo", "b", "Disease risk. Confidence: 70%."), CTO_62]
+        section = self.section(two, conflict_between("coo", "cto"))
+        self.assertIn("COO (fact, stated confidence 40% or 70% (in separate answers)): A.", section)
+
+    def test_the_labelled_join_fallback_gets_the_same_honest_figures(self):
+        with mock.patch.object(syn.logger, "warning"):
+            result, _ = synthesize_with(board_with([COO_45, CTO_SILENT]), fake=FakeSonnet(error=TimeoutError("slow")), conflict_report=conflict_between("coo", "cto"))
+        self.assertEqual(result["status"], "fallback_join")
+        self.assertIn("COO (fact, stated confidence 45%): A.", result["text"])
+        self.assertIn("CTO (fact, stated confidence: Not stated): B.", result["text"])
+
+    def test_with_no_findings_given_no_confidence_is_shown_at_all(self):
+        section = syn.conflict_section(conflict_between("coo", "cto"))
+        self.assertIn("COO (fact): A.", section)
+        self.assertNotIn("confidence", section.split("Why they clash")[0].replace("**HIGH**", ""))
+
+    def test_nothing_else_in_the_section_changed(self):
+        section = self.section([COO_45, CTO_62], conflict_between("coo", "cto"))
+        for fragment in ("**HIGH**", "direct contradiction between COO and CTO", "Why they clash: They differ.", "does not judge which side is right"):
+            self.assertIn(fragment, section, fragment)
+
+class ASelfReportedCutOffIsTaggedIncompleteTests(unittest.TestCase):
+    def header(self, findings, agent, truncated=()):
+        return findings_in(prompt_body(findings, truncated=truncated))[agent.upper()][0]
+
+    def test_an_answer_that_reports_it_reached_the_length_limit_is_tagged_incomplete_with_the_executors_flag_off(self):
+        header = self.header([COO_45, CSO_CUT], "cso")  # board_with sets truncated False for it: only the notice in its own text says it was cut
+        self.assertIn("INCOMPLETE: the specialist's answer was cut off at its length limit", header)
+        self.assertNotIn("INCOMPLETE", self.header([COO_45, CSO_CUT], "coo"))  # and its neighbour, whole, is not
+
+    def test_the_tag_is_what_the_zero_tolerance_rule_z1_tells_the_model_to_look_for(self):
+        self.assertIn("INCOMPLETE", self.header([COO_45, CSO_CUT], "cso"))
+        self.assertIn("ONLY when that finding's own header carries the tag INCOMPLETE", syn._SYSTEM)
+
+    def test_the_notice_is_read_whatever_its_case_wording_or_place(self):
+        for notice in ("[Response reached the length limit. Ask me to continue.]", "[response REACHED THE LENGTH LIMIT]", "[ Response reached the length limit. Ask me to continue for the remainder. ]"):
+            self.assertTrue(syn.reports_its_own_cut(f"Body.\n\n{notice}\n\nRecommendation for human review: x."), notice)
+
+    def test_ordinary_words_about_power_cuts_cold_chains_and_data_are_not_a_cut_off(self):
+        # The brief's phrase list ("cut off", "truncated", "incomplete", "length limit", "reached the maximum") fires on all of these: tagging them would make us the source of a false truncation claim.
+        for honest in ("Backup power must cover aeration if mains power is cut off during an outage.", "A truncated cold chain (no reefer on the last leg) raises spoilage.",
+                       "The trial data is incomplete for Vietnamese sites.", "Stocking density has a length limit of 30 cm per fish.", "The pond reached the maximum permitted biomass in year three.",
+                       "Salinity swings can cut off feeding in juveniles.", "The standard says responses over the limit are rejected."):
+            self.assertFalse(syn.reports_its_own_cut(honest), honest)
+            both = [COO_45, ("cso", "sci", honest + " Confidence: 60%.")]
+            self.assertNotIn("INCOMPLETE", self.header(both, "cso"), honest)
+
+    def test_anything_that_is_not_text_is_not_a_cut_off(self):
+        for bad in (None, 7, [], {}, ""):
+            self.assertFalse(syn.reports_its_own_cut(bad), repr(bad))
+
+    def test_the_executors_own_flag_still_works_and_the_two_signals_say_it_once(self):
+        header = self.header([COO_45, CSO_CUT], "cso", truncated=("cso",))
+        self.assertEqual(header.count("INCOMPLETE: the specialist's answer was cut off at its length limit"), 1)
+        self.assertIn("INCOMPLETE", self.header([COO_45, CTO_62], "coo", truncated=("coo",)))
+
+    def test_the_evidence_section_and_the_contributions_say_the_same_thing(self):
+        result, _ = synthesize_with(board_with([COO_45, CSO_CUT]), fake=FakeSonnet(REPLY))
+        self.assertIn("- CSO: stated confidence: no confidence stated; evidence: no sources cited (answer was cut at its length limit)", result["text"])
+        self.assertEqual({c["agent"]: c["truncated"] for c in result["contributions"]}, {"coo": False, "cso": True})
+
+    def test_the_answer_text_itself_is_not_edited_and_still_reaches_the_model_whole(self):
+        text = findings_in(prompt_body([COO_45, CSO_CUT]))["CSO"][1]
+        self.assertIn(CUT_NOTICE, text)
+        self.assertIn("Strain notes so far", text)
+
+    def test_a_clean_run_has_the_headers_it_always_had(self):
+        found = findings_in(prompt_body([COO_45, CTO_62]))
+        for agent, (header, _) in found.items():
+            self.assertNotIn("INCOMPLETE", header, agent)
+
 
 
 
