@@ -44,7 +44,7 @@ from app.governance import audit as audit_module
 from app.governance import internal_rag_approval
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import internal_knowledge, novelty_protocol, tone_adjuster
+from app.orchestration import boardroom_memory, internal_knowledge, novelty_protocol, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.prompts.exec_tools_prompt import CSO_MEMORY_PROMPT, CSO_MEMORY_READ_ONLY_PROMPT
@@ -411,7 +411,10 @@ async def get_cso_result(
         if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
             system, kb_chunks = await with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))  # the END USER's tier and the plan's query type size the search (Doctrine 4.4); {} with no tier: the old call
         if use_memory:
-            memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier (POST /api/cso always passes one); a direct call with none falls back to the CSO's min_tier
+            # BOARDROOM MEMORY READ (ships OFF: ENABLE_BOARDROOM_MEMORY_READ): a boardroom sub-task carries no user_tier, so the read gate judged the CSO by its OWN minimum tier. With the switch on and the executor's
+            # Tier 4 tier in scope, the gate judges the END USER's tier instead. ONLY the memory read gets it: user_tier itself (RAG sizing, the internal tools) is untouched. A cross-check (audit False) gets none.
+            read_tier = user_tier if user_tier is not None else (boardroom_memory.current_tier() if boardroom_memory.active(record) else None)
+            memory_controller.set_user_tier(read_tier)  # the read gate judges the END USER's tier (POST /api/cso always passes one); a direct call with none falls back to the CSO's min_tier
             block, notes = await _memory_block(query, outcome, keep_numbering=bool(memory_specs))
             if block:
                 system = system + "\n\n" + block
