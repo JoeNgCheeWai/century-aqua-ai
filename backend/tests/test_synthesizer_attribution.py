@@ -890,6 +890,62 @@ class ASelfReportedCutOffIsTaggedIncompleteTests(unittest.TestCase):
             self.assertNotIn("INCOMPLETE", header, agent)
 
 
+# ================================================================================================ round 7: the Novelty and First-Principles Protocol (prompt block)
+class TheNoveltyProtocolPromptTests(unittest.TestCase):
+    def block(self):
+        start = syn._SYSTEM.index("NOVELTY AND FIRST-PRINCIPLES PROTOCOL")
+        return syn._SYSTEM[start:]
+
+    def test_the_block_is_there_once_and_comes_right_after_the_zero_tolerance_block(self):
+        prompt = syn._SYSTEM
+        self.assertEqual(prompt.count("NOVELTY AND FIRST-PRINCIPLES PROTOCOL"), 1)
+        self.assertLess(prompt.index("ZERO-TOLERANCE PROHIBITIONS"), prompt.index("NOVELTY AND FIRST-PRINCIPLES PROTOCOL"))
+        self.assertLess(prompt.index("\nZ6. "), prompt.index("NOVELTY AND FIRST-PRINCIPLES PROTOCOL"))
+        self.assertTrue(syn._SYSTEM.rstrip().endswith(self.block().rstrip()))  # the last thing in the prompt: nothing was inserted between the blocks it follows
+
+    def test_the_block_gives_the_framing_and_names_the_topics_it_is_for(self):
+        block = self.block()
+        for needle in ("novel concept", "limited direct documented literature", "first principles", "analogous systems", "Direct validation is not documented in the findings", "frontier science"):
+            self.assertIn(needle, block, needle)
+
+    def test_the_block_is_not_a_way_round_any_earlier_rule(self):
+        block = self.block()
+        for needle in ("not a way round any rule above", "Z1 to Z6 and every ABSOLUTE PROHIBITION still apply", "never invent a source", "unless its header carries the tag INCOMPLETE",
+                       "never write that a specialist cited no sources if its finding names or cites any", "The wording does not make a claim acceptable"):
+            self.assertIn(needle, block, needle)
+
+    def test_the_projection_and_the_analogy_must_come_from_the_findings_never_from_the_model(self):
+        block = self.block()
+        for needle in ("filling every part from the findings and from nothing else", "that specialist's own projection", "do not supply a projection of your own and do not credit one to anyone",
+                       "the findings give no basis for the point"):
+            self.assertIn(needle, block, needle)
+        self.assertNotIn("the system projects [", block)  # the brief's own slot lets the model project: that would break Z2, Z3 and "use ONLY facts in the findings"
+
+    def test_the_block_never_tells_the_model_the_gate_or_the_rules_will_accept_it(self):
+        block = self.block().lower()
+        for forbidden in ("coo gate and auto-approval", "will accept", "are instructed to accept", "valid, faithful synthesis", "accepted by the gate"):
+            self.assertNotIn(forbidden, block, forbidden)  # it is not true (the gate prompt is unchanged), and it would invite using the framing as a pass
+
+    def test_a_confidence_beside_the_framing_is_still_only_the_findings_own(self):
+        self.assertIn('is still only the one the finding states, or "Not stated"', self.block())
+        result, logs = synthesize_checked([COO_45, CTO_62], reply_with(ROWS_PLAIN, "The findings treat this as a novel concept. The CTO is 80% sure of the projection."))
+        self.assertIn("CTO " + NOT_STATED, result["text"])  # the deterministic check does not exempt the framing
+        self.assertNotIn("80%", result["text"])
+        self.assertEqual(len(logs), 1)
+
+    def test_every_earlier_rule_and_the_report_structure_are_untouched(self):
+        for needle in ("STRICT ATTRIBUTION RULES", "ABSOLUTE PROHIBITIONS", "ZERO-TOLERANCE PROHIBITIONS", "\nZ1. ", "\nZ6. ", "Open with the bottom line", '"## Confidence & Evidence"',
+                       'begins exactly "Recommendation for human review:"', "Factor | Biological Risk | Market Reward | Operational Cost", "If you are not sure what a finding says, quote it or leave the point out."):
+            self.assertIn(needle, syn._SYSTEM, needle)
+
+    def test_the_request_is_unchanged_apart_from_the_prompt_text(self):
+        _, fake = synthesize_with(board_with([COO_45, CTO_62]), fake=FakeSonnet(REPLY))
+        self.assertEqual(fake.calls[0]["system"], syn._SYSTEM)
+        self.assertEqual(set(fake.calls[0]) - {"model", "max_tokens", "system", "messages", "thinking"}, set())
+        self.assertEqual(fake.calls[0]["max_tokens"], syn.SYNTH_MAX_TOKENS)
+
+
+
 
 
 if __name__ == "__main__":

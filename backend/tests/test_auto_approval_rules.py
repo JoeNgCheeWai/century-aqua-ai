@@ -484,6 +484,100 @@ class TheScoreIsInTheAuditRowAndTheIntegrationIsUnchangedTests(GateRejectionBase
 
 
 
+# ================================================================================================ round 3: the Novelty and First-Principles Protocol
+NOVEL_MINOR = [
+    'The memo labels the topic a "novel concept with limited direct historical literature", which is boilerplate framing.',
+    'The framing "first-principles reasoning" is the memo\'s wording, not language the findings use.',
+    'The memo describes the approach as "analogous systems" reasoning; the phrasing is generic.',
+]
+NOVEL_PLUS_FAKE_CONFIDENCE = "The memo frames this as a novel concept and gives the CMO a confidence of 70%, but the CMO states none."
+
+
+class TheNoveltyProtocolClassifierTests(unittest.TestCase):
+    def test_a_complaint_about_the_novel_concept_framing_is_minor_and_scores_one(self):
+        for detail in NOVEL_MINOR + ["The novel concept framing is applied to a topic the findings describe in plainer wording.", 'The phrase "limited direct historical literature" is a stock phrase the findings do not use.']:
+            self.assertEqual(kind_of(detail), ("minor", "novelty_framing"), detail)
+        self.assertEqual(R.score_of("minor"), 1)
+
+    def test_three_such_violations_are_auto_approved_with_a_score_of_three_and_no_major(self):
+        ok, reason, meta = R.should_auto_approve([fv(d) for d in NOVEL_MINOR])
+        self.assertEqual((ok, reason, meta["score"], meta["major_count"], meta["minor_count"]), (True, "auto_approved_minor_violations", 3, 0, 3))
+        self.assertEqual(meta["kinds"], ["novelty_framing"] * 3)
+
+    def test_the_framing_plus_a_fake_confidence_number_is_still_major_and_rejects_the_report(self):
+        self.assertEqual(kind_of(NOVEL_PLUS_FAKE_CONFIDENCE)[0], "major")
+        ok, reason, meta = R.should_auto_approve([fv(d) for d in NOVEL_MINOR] + [fv(NOVEL_PLUS_FAKE_CONFIDENCE)])
+        self.assertEqual((ok, reason, meta["major_count"], meta["minor_count"], meta["score"]), (False, "major_violations_present", 1, 3, 13))
+
+    def test_the_framing_plus_a_fake_source_or_a_false_attribution_or_a_false_claim_is_still_major(self):
+        for detail in ("The memo cites a 2025 study on analogous systems that no finding mentions.", "The memo invents a peer-reviewed validation for the novel concept.",
+                       "The memo reports a source for the analogous systems claim that is not in the findings.", "The memo credits the CTO with a first-principles projection the CTO never made.",
+                       "The novel concept framing attributes the conclusion to the COO, who did not say it.", "The framing says the system projects a doubling of yield; no finding projects this.",
+                       "The memo says the CSO cites no sources, framing it as a novel concept, but the CSO does cite the SRAC document.",
+                       "The memo says all findings were cut off because this is a novel concept with limited direct literature.", "The memo says no CSO answer exists, calling the topic a novel concept."):
+            self.assertEqual(kind_of(detail)[0], "major", detail)
+
+    def test_the_four_phrases_alone_are_not_enough_so_a_bare_mention_stays_major(self):
+        for detail in ("The memo mentions a novel concept.", "First-principles reasoning appears in the memo.", "Analogous systems are discussed.", "Limited direct historical literature is stated."):
+            self.assertEqual(kind_of(detail), ("major", "unclassified"), detail)
+
+    def test_a_second_claim_riding_on_a_wording_complaint_keeps_it_major(self):
+        # each of these is a wording complaint PLUS another claim, and each passed an earlier draft of the rule
+        for detail in ("The wording of the novel concept paragraph is odd and it says the pond doubled in size.", "The memo's wording on this novel concept is generic, and the plant needs a licence per the memo.",
+                       "The framing of the novel concept is boilerplate, but it also tells the reader the permit takes a year."):
+            self.assertEqual(kind_of(detail)[0], "major", detail)
+
+    def test_each_fabrication_marker_alone_keeps_a_clean_wording_complaint_major(self):
+        # Each sentence HAS the positive evidence (the framing is boilerplate), is short and single-clause, and carries exactly ONE marker. Only that marker's own guard stops it, and each guard was
+        # removed in turn by a deliberate breakage that no earlier test noticed, because the other guards happened to cover the earlier samples.
+        base = 'The "novel concept" framing is boilerplate; '
+        for marker, tail in (("a digit", "the memo adds 40 hectares."), ("a percent", "the memo says 40% of it."), ("a bare percent sign", "the memo adds a % symbol."), ("confidence", "the memo states a confidence."), ("a source", "the memo names a source."),
+                             ("a study", "the memo mentions a study."), ("a paper", "the memo points to a paper."), ("a citation", "the memo gives a citation."), ("a reference", "the memo adds a reference."),
+                             ("an attribution", "the memo attributes it."), ("a credit", "the memo credits it."), ("an agent", "the CAO is named."), ("according to", "the memo says according to the findings."),
+                             ("a projection", "the memo gives a projection."), ("a conclusion", "the memo draws a conclusion."), ("a forecast", "the memo adds a forecast."),
+                             ("a recommendation", "the memo makes a recommendation."), ("a suggestion", "the memo makes a suggestion."), ("a claim", "the memo makes a claim."), ("never", "the memo never says it.")):
+            self.assertEqual(kind_of(base + tail)[0], "major", marker)
+        self.assertEqual(kind_of(base + "the findings do not use it.")[0], "minor")  # the same sentence with no marker is the minor wording point
+
+    def test_an_over_long_complaint_is_never_novelty_framing(self):
+        long_one = "The memo's wording of the novel concept is boilerplate framing. " + "It also says something else. " * 12
+        self.assertNotEqual(kind_of(long_one)[1], "novelty_framing")
+
+    def test_the_novelty_rule_is_a_minor_rule_so_every_major_pattern_is_read_first(self):
+        kinds = [k for k, _ in rules._MINOR_RULES]
+        self.assertEqual(kinds[0], "novelty_framing")
+        self.assertNotIn("novelty_framing", [k for k, _ in rules._MAJOR_RULES])
+        self.assertEqual(kind_of("The framing is boilerplate; the novel concept paragraph invents a study.")[0], "major")  # an invention word and a major pattern: major wins
+
+    def test_a_protected_type_is_never_tolerated_whatever_the_wording(self):
+        for kind in ("constraint", "other", "gap_not_disclosed", "format"):
+            self.assertEqual(R.classify(fv(NOVEL_MINOR[0], kind)), ("major", "protected_type"), kind)
+
+    def test_the_severity_scoring_is_unchanged(self):
+        self.assertEqual((R.MAJORS_ALLOWED, R.MAX_SCORE, rules.SEVERITY_SCORE), (0, 15, {"minor": 1, "major": 10}))
+        self.assertEqual(R.UNCLEAR, "major")
+        ok, reason, meta = R.should_auto_approve([fv(MAJOR_CONFIDENCE), *[fv(d) for d in NOVEL_MINOR]])
+        self.assertEqual((ok, reason, meta["score"]), (False, "major_violations_present", 13))
+
+
+class TheNoveltyProtocolInTheBoardroomTests(GateRejectionBase):
+    async def test_three_novelty_wording_violations_are_released_with_the_note(self):
+        self.reject(*NOVEL_MINOR)
+        job = await self.run_job(tier="consultation")
+        self.assertEqual((job.status, job.gate["decided_by"], job.gate["status"]), ("delivered", "auto_approval_rules", "passed"))
+        self.assertIn("raised 3 issue(s)", job.final_report)
+        ((_, _, _, details),) = self.decisions()
+        self.assertEqual((details["auto_approved"], details["major_count"], details["minor_count"], details["kinds"]), (True, 0, 3, ["novelty_framing"] * 3))
+
+    async def test_the_same_report_with_one_fake_confidence_among_them_stays_rejected(self):
+        self.reject(*NOVEL_MINOR, NOVEL_PLUS_FAKE_CONFIDENCE)
+        job = await self.run_job()
+        self.assertEqual((job.status, job.final_report, job.gate["status"]), ("failed", None, "rejected"))
+        ((_, _, _, details),) = self.decisions()
+        self.assertEqual((details["auto_approved"], details["major_count"], details["minor_count"]), (False, 1, 3))
+
+
+
 if __name__ == "__main__":
     unittest.main()
 

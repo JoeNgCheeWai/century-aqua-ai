@@ -19,6 +19,10 @@ rejected: those cannot both hold (10 <= 15, and 1 major + 5 minor = 15), and the
 says every violation was minor, which would then be untrue: change the note first. A violation the COO typed constraint or other, or that code raised, is never tolerated whatever MAJORS_ALLOWED is. The gate lists at
 most 6 violations (consult_quality_gate.MAX_VIOLATIONS), so in practice only 6 minor violations (score 6) can reach this check.
 
+NOVELTY PROTOCOL. A complaint about the wording of the novelty framing the synthesizer prompt prescribes ("novel concept", "first-principles reasoning", "limited direct historical literature", "analogous systems") is minor
+(``novelty_framing``, score 1), but only when it is plainly about the framing and shows none of the signs of a fabrication (a figure, a source, a confidence, an agent credited, a projection). Major patterns are read first,
+so a report that uses the framing AND invents a source, a number or an attribution is still major, and MAJORS_ALLOWED stays 0.
+
 SWITCH. Off unless ENABLE_GATE_AUTO_APPROVAL is on/true/1/yes (read on every call). Off, nothing here runs and the gate is exactly what it was. The caller (api/boardroom) also refuses to auto-approve
 when the verdict was not the COO model's, listed no violation, or the decision row could not be written: every auto-approval is audited, or it does not happen.
 """
@@ -55,6 +59,13 @@ _MAJOR_RULES = (
     ("false_negative_sources", re.compile(r"\bno\s+sources?\b|\bcites?\s+no\s+(?:sources?|citations?|references?)|\b(?:did not|does not|didn't|doesn't)\s+cite\s+(?:any\s+)?(?:sources?|citations?|references?)|\bwithout\s+(?:any\s+)?(?:sources?|citations?)")),
 )
 _MINOR_RULES = (
+    # The Novelty and First-Principles Protocol (synthesizer prompt): a complaint about the WORDING of the novelty framing ("a novel concept with limited direct historical literature", "first-principles reasoning",
+    # "analogous systems") is a minor wording point. It needs positive evidence that the complaint is about the framing (fram*, phrase, wording, language, label, describes) and NONE of the signs of a fabrication or
+    # a false attribution: a digit or %, a confidence, a source, study, citation or reference, an agent named, a credit or attribution, a projection or conclusion, an invented or never-made claim. Any of those, and it
+    # does not match here: a major pattern above already caught the obvious ones, and the rest fall to the MAJOR default. So a memo that uses the framing AND invents a source or a figure is still major.
+    # A blacklist of fabrication words always has holes (the first draft passed "the wording ... is odd and it says the pond doubled in size"), so the rule ALSO needs positive evidence that the complaint is about the
+    # words themselves (the memo's own wording, boilerplate, generic, plainer wording than the findings use) and is one short, single-clause sentence (240 characters, no ", and ..." / "but" / "so"), which leaves little room for a second claim. LITTLE, not none: a regex cannot read meaning, so this is a heuristic and the switch is off.
+    ("novelty_framing", re.compile(r"(?s)^(?=.{0,240}$)(?!.*(?:,\s*(?:and|but|so|yet)\b|\band\s+(?:it|the|that|says|states|adds)\b|\bper the memo\b))(?!.*(?:\d|%|\bconfiden|\bcit(?:e|es|ed|ing|ation|ations)\b|\bsources?\b|\bstud(?:y|ies)\b|\bpapers?\b|\bpublications?\b|\bjournals?\b|\breferences?\b|\bdoi\b|\bet al\b|\battribut\w*|\bcredit\w*|\b(?:cao|cmo|coo|cto|cso)\b|\baccording to\b|\bproject\w*|\bconclu\w*|\bforecast\w*|\bpredict\w*|\brecommend\w*|\bsuggest\w*|\bclaims?\b|\bnever\b|\binvent\w*|\bfabricat\w*))(?=.*(?:novel concept|first[- ]principles|limited direct (?:historical )?literature|analogous systems?|frontier science|peer-reviewed validation))(?=.*(?:boilerplate|\bgeneric\b|stock phrase|formulaic|\btemplate\b|plainer wording|simpler wording|memo's (?:own )?(?:wording|phrasing|language|framing|label)|not (?:the )?(?:language|wording|words|terms|phrasing) (?:that )?(?:the )?(?:findings|specialists?)(?: use| used)?|findings do not use|framing is (?:the memo's|generic|boilerplate)))")),
     ("logical_inference", re.compile(r"inference|\binferred\b|\binfers?\b|not explicitly|extends? beyond|memo's own")),
     ("over_generalization", re.compile(r"blanket claim|over-?generali[sz]|\bgenerali[sz]\w*|\bno specialists?\b|\bnone of the (?:specialists|domains|executives)\b|\b(?:all|every) (?:the )?(?:specialists|executives|domains)\b|\bthe specialists (?:all )?agree")),
     ("narrative_coherence", re.compile(r"partly to the wrong frame|\bnarrative\b|\bfills? (?:in )?(?:the |a )?gaps?\b|\bsmooth")),
