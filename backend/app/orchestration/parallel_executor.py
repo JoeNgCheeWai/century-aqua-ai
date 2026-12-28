@@ -53,7 +53,7 @@ from app.agents import registry as live_registry
 from app.orchestration import orchestration_ledger
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
 from app.orchestration.shared_context import (
-    EXECUTOR, GAPS_KEY, RESERVED_PREFIX, ContextError, SharedContext, epistemic_tags, valid_key,
+    EXECUTOR, GAPS_KEY, RESERVED_PREFIX, ContextError, SharedContext, ends_abruptly, epistemic_tags, valid_key,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +68,7 @@ MAX_DESCRIPTION_IN_RESULT = 500
 CHARS_PER_TOKEN = 4
 DEFAULT_MAX_OUTPUT_TOKENS = 2500
 MIN_OUTPUT_TOKENS = 200
+NEAR_CAP_FRACTION = 0.9  # an answer this close to its size limit (within 10%) that also stops mid-sentence is treated as cut off, even though the clip below did not fire
 MAX_OUTPUT_TOKENS_CEILING = 6000  # raised from 4000 (16000 chars) to 6000 tokens (24000 chars): the most a sub-task may be allowed to KEEP. It is a ceiling on a sub-task's own max_output_tokens, not the default clip.
 DEFAULT_USER_ID = "chief_of_staff"
 
@@ -319,7 +320,10 @@ async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str,
             return _record(task, FAILED, wave=wave, started=began, error="empty_answer")
         cap = _token_cap(task) * CHARS_PER_TOKEN
         clipped = len(raw) > cap
-        return _record(task, COMPLETED, wave=wave, started=began, output=raw[:cap] if clipped else raw, truncated=clipped)
+        # An answer that fits under the clip but sits within 10% of it AND stops mid-sentence was cut off somewhere (its own token limit, a provider stop) with no notice: say so, so the synthesizer is
+        # not shown it as whole. Both conditions are needed: a complete answer can be long, and a short one can lack a full stop. The cap is the PLAN's (``max_output_tokens``); an agent's own larger limit is not visible here.
+        cut_short = not clipped and len(raw) >= cap * NEAR_CAP_FRACTION and ends_abruptly(raw)
+        return _record(task, COMPLETED, wave=wave, started=began, output=raw[:cap] if clipped else raw, truncated=clipped or cut_short)
 
 
 
