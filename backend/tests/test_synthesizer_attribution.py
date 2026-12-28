@@ -697,5 +697,81 @@ class TheEachAgentInATagIsJudgedAloneTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
 
 
+# ================================================================================================ round 5: the six zero-tolerance prohibitions (Z1 to Z6)
+CAO_GEO = ("cao", "bio", "Geosmin and MIB are a risk in biofloc ponds. Confidence: 70%.")
+CMO_RANK = ("cmo", "mkt", "Markets in order: Japan, Korea, Singapore. Treat these as a ranking. A price premium is possible for clean-tasting fish. Confidence: 55%.")
+CSO_FULL = ("cso", "sci", "Strain notes are complete here. Confidence: 60%.")
+COO_EXPORT = ("coo", "ops", "Export compliance is covered: the plant needs a food-safety licence. Cold-chain cost is high. Confidence: 45%.")
+CTO_62 = ("cto", "tech", "Use the SRAC biofloc publication. Confidence: 62%.")
+
+
+class TheZeroTolerancePromptTests(unittest.TestCase):
+    def zone(self, number):
+        """The text of zero-tolerance rule Z<number> (up to the next one, or to the end of the prompt)."""
+        start = syn._SYSTEM.index(f"\nZ{number}. ")
+        found = re.search(rf"\nZ{number + 1}\. ", syn._SYSTEM[start + 1:])
+        return syn._SYSTEM[start:start + 1 + found.start()] if found else syn._SYSTEM[start:]
+
+    def test_z1_truncation_is_claimed_only_for_a_finding_whose_header_carries_the_incomplete_tag(self):
+        prompt = syn._SYSTEM
+        self.assertEqual(prompt.count("ZERO-TOLERANCE PROHIBITIONS"), 1)  # the earlier blocks keep their own names and numbers: this one is Z1 to Z6, after them
+        self.assertLess(prompt.index("ABSOLUTE PROHIBITIONS"), prompt.index("ZERO-TOLERANCE PROHIBITIONS"))
+        for number in range(1, 7):
+            self.assertEqual(prompt.count(f"\nZ{number}. "), 1, number)
+        for needle in ("No false truncation claims", "ONLY when that finding's own header carries the tag INCOMPLETE", "do not mention truncation", "never write that all the findings were cut off"):
+            self.assertIn(needle, self.zone(1), needle)
+        found = findings_in(prompt_body([CAO_GEO, CSO_FULL, COO_EXPORT], truncated=("coo",)))
+        self.assertIn("INCOMPLETE", found["COO"][0])
+        for whole in ("CAO", "CSO"):  # nothing in a whole finding's header lets the model call it cut off
+            self.assertNotIn("INCOMPLETE", found[whole][0], whole)
+
+    def test_z2_no_recommendation_or_framing_is_given_to_a_specialist_who_did_not_use_it(self):
+        for needle in ("No invented recommendations or framing", "unless that specialist's finding uses that concept", "the memo's own framing", "lighter start", "partner processor", "leave it out"):
+            self.assertIn(needle, self.zone(2), needle)
+        coo = findings_in(prompt_body([COO_EXPORT, CTO_62]))["COO"]
+        for invented in ("partner processor", "lighter start", "recommend"):
+            self.assertNotIn(invented, (coo[0] + coo[1]).lower(), invented)  # nothing in the COO's finding the model could honestly hand to it
+
+    def test_z3_two_ideas_no_single_finding_links_stay_unlinked(self):
+        for needle in ("No unsupported inferences or links", "do not link them", "never credit the link to that specialist", "two separate facts, not a contradiction"):
+            self.assertIn(needle, self.zone(3), needle)
+        found = findings_in(prompt_body([CAO_GEO, CMO_RANK]))
+        self.assertIn("Geosmin", found["CAO"][1])
+        self.assertIn("premium", found["CMO"][1])
+        for agent, (_, text) in found.items():
+            self.assertFalse("geosmin" in text.lower() and "premium" in text.lower(), agent)  # the two ideas sit in two findings, so the model has no link to quote
+
+
+    def test_z4_a_topic_that_is_in_the_finding_is_never_reported_as_missing_from_it(self):
+        for needle in ("No false negative claims", "present in its finding", "look for the topic in that finding", "AND the topic is not visible"):
+            self.assertIn(needle, self.zone(4), needle)
+        self.assertIn("Export compliance is covered", findings_in(prompt_body([COO_EXPORT, CTO_62]))["COO"][1])
+        reply = reply_with(ROWS_PLAIN, "The COO did not mention export compliance.")  # the false negative the model wrote in the last run
+        result, logs = synthesize_checked([COO_EXPORT, CTO_62], reply)
+        self.assertIn("The COO mentioned export compliance.", result["text"])
+        self.assertNotIn("did not mention export compliance", result["text"])
+        self.assertEqual(len(logs), 1)
+
+    def test_z5_confidence_figures_are_only_the_ones_the_findings_state(self):
+        for needle in ("Exact confidence numbers only", "Never round, average, combine, split or restate one", "45% and 62% are not", "do not restate or recompute them"):
+            self.assertIn(needle, self.zone(5), needle)
+        result, logs = synthesize_checked([COO_EXPORT, CTO_62], reply_with(ROWS_PLAIN, "COO 50% and CTO 50%."))  # 45% and 62% rewritten as "50% each"
+        self.assertIn("COO " + NOT_STATED + " and CTO " + NOT_STATED + ".", result["text"])
+        self.assertNotIn("50%", result["text"])
+        self.assertEqual(len(logs), 2)
+        self.assertIn("- COO: stated confidence: 45% (Low)", result["text"])  # the code-written block keeps each specialist's own figure
+        self.assertIn("- CTO: stated confidence: 62% (Medium)", result["text"])
+
+    def test_z6_what_a_finding_says_explicitly_is_never_contradicted(self):
+        for needle in ("No direct contradictions of a source", "never write the opposite", "do not call it \"unranked\"", "quote it or leave the point out"):
+            self.assertIn(needle, self.zone(6), needle)
+        found = findings_in(prompt_body([CMO_RANK, COO_EXPORT]))
+        self.assertIn("Treat these as a ranking.", found["CMO"][1])  # the explicit statement reaches the model whole, so it can quote it
+        self.assertNotIn("unranked", found["CMO"][1].lower())
+        for later in ("ABSOLUTE PROHIBITIONS", "STRICT ATTRIBUTION RULES", "Open with the bottom line", '"## Confidence & Evidence"'):
+            self.assertIn(later, syn._SYSTEM, later)  # the earlier rules and the report structure are untouched
+
+
+
 if __name__ == "__main__":
     unittest.main()
