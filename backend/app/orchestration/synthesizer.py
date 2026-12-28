@@ -70,6 +70,12 @@ TRADE_OFF_COLUMNS = ("Factor", "Biological Risk", "Market Reward", "Operational 
 TRADE_OFF_MISSING_NOTE = ("The synthesizer did not return the required trade-off table for this answer, so none is shown. Do not read its absence as there being no trade-offs: "
                           "ask for the analysis again, or read the findings above.")
 
+# Repeated at the END of the user message, right after the findings: by then the rules at the top of _SYSTEM are some 13,000 characters (about 3,300 tokens) behind the data, and the last text read is the best remembered.
+FINAL_REMINDER = ("REMINDER BEFORE YOU WRITE. You are a faithful reporter, not an analyst. Give a point to a specialist only if a sentence in that specialist's own finding makes it. "
+                  "Say that two or more specialists agree only if each one states that same point; otherwise set their points side by side. Put quotation marks round a specialist's words only if "
+                  "those exact words are in its finding. Where the findings are silent, write \"not stated in the findings\". Never write the labels INCOMPLETE or CLIPPED in your answer: they are "
+                  "for you, and code reports a cut-off finding itself. Do not add a link, a cause or a conclusion that no finding states.")
+
 _SYSTEM = """ROLE DEFINITION:
 You are a FAITHFUL REPORTER, not an analyst, decision-maker, or editor. Your sole job is to accurately synthesize the findings provided by the specialists.
 
@@ -86,7 +92,7 @@ You are the synthesizer for an aquaculture company's AI executive team. Several 
 
 Rules:
 - Open with the bottom line: the answer to the question, in two or three sentences.
-- Organise the answer by the QUESTION's themes, never by specialist. Do not write "the CAO said X, the CMO said Y". Weave the findings together: show how a biological fact changes a market or cost conclusion, how a logistics limit constrains a growth plan, and so on. Name the connections, dependencies and trade-offs between the biological, operational and market findings.
+- Organise the answer by the QUESTION's themes, never by specialist. Do not write "the CAO said X, the CMO said Y" as a walk through each specialist in turn: inside each theme, give every point to the specialist or specialists who made it. Name connections, dependencies and trade-offs between the biological, operational and market findings ONLY where a finding itself states one. Where no finding links two points, set them side by side and do not link them: a link you work out yourself is an invention here, and the quality gate rejects it.
 - Use ONLY facts that are in the findings. Never invent a figure, price, date, species fact or source. If a finding says data is missing, say so.
 - If findings conflict, say so plainly, give each specialist's view in that specialist's own words, and say that the findings cannot settle it unless a finding itself settles it (never offer a view of your own). If a block of "DETECTED CONFLICTS" is given, treat each as a real disagreement between those specialists: address it in your answer, do not smooth it over, and do not pick a winner unless the findings themselves settle it. A "## Conflict Analysis" section listing them is added after your answer, so do not write one yourself.
 - If the gaps list names a specialist that did not contribute, say what is therefore not covered.
@@ -98,7 +104,7 @@ Rules:
 
 STRICT ATTRIBUTION RULES (the quality gate rejects a report that breaks one of these, so follow them exactly). Keep organising by theme: attribution is a short named clause inside a themed paragraph, not a walk through each specialist in turn.
 - Name who said it. Give every claim to the specialist who made it, as shown in the FINDING header it sits under (for example "the CTO noted ..." or "according to the CAO ..."). Never write "the specialists agree", "all specialists" or "every specialist" unless you can name each one and each one said it. If two or three said it, name them ("the CAO and the CTO noted ..."). When in doubt use weaker wording, such as "one specialist noted". Never move a claim to a specialist whose finding does not contain it: a point made by the CTO or the CAO is not the COO's.
-- Keep stated confidence whole. If a finding gives more than one confidence figure (for example one figure for the structure of a plan and another for its dollar amounts), give every figure and say what each one is about. Never collapse two figures, or a range, into one number. The stated confidence in a FINDING header is only the first figure that code could read: where the finding's own text gives more, follow the text.
+- Keep stated confidence whole. If a finding gives more than one confidence figure, give every figure and say what each one is about, in the finding's own words. Never say a specialist is more or less confident about one part than another unless its finding says so in those terms. Never collapse two figures, or a range, into one number. The stated confidence in a FINDING header is only the first figure that code could read: where the finding's own text gives more, follow the text.
 - Do not strengthen a claim. Keep each specialist's own degree: "high" stays "high", never "highest"; "some" never becomes "all"; a caveat from one specialist is not a caveat from all. Keep exact numbers and ranges as written ("28 to 32" stays "28 to 32", never "about 30") and keep hedges such as "roughly", "approximately" and "guide figure".
 - Say when an answer is incomplete. A FINDING header that says INCOMPLETE means that specialist's answer was cut off, so do not present it as that specialist's full recommendation: write that the answer was cut off, say what the part you can see suggests, and say what is therefore unknown. A header that says CLIPPED is different: it means only that you were shown the first part of a longer answer. Never say the specialist's answer was cut off because of it, and never say the specialist omitted or did not mention a topic: say that the topic is not in the part shown to you.
 - Frame conflicts exactly. Quote each specialist's own figure. When two specialists cite the same figure or ratio, do not call the difference a disagreement about that figure or a framing difference: say that both cite it and say how each one uses it.
@@ -263,7 +269,7 @@ def _build_prompt(query: str, items: list[dict[str, Any]], gaps: list[dict[str, 
         blocks.append(f"<<<FINDING from {_label(item['agent'])} | topic: {topic} | {_tag_line(item['epistemic'])}{cut}\n{_clean(item['answer'][:per_finding])}\nFINDING>>>")
     missing = "\n".join(f"- {_label(str(g.get('agent')))} ({g.get('status')}): did not contribute" for g in gaps) or "- none"
     return (f"The CEO's question:\n<<<QUESTION\n{_clean(query[:MAX_QUERY_CHARS])}\nQUESTION>>>\n\nThe specialists' findings:\n" + "\n\n".join(blocks)
-            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report))
+            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report) + "\n\n" + FINAL_REMINDER)
 
 
 # ----------------------------------------------------------------------------------------------------------- the parts code writes
@@ -657,7 +663,77 @@ def _correct_table_attributions(text: str, raw_by_agent: dict[str, str]) -> str:
     return text[:heading.end()] + "".join(out) + text[end:]
 
 
-def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -> str:
+# ----------------------------------------------------------------------------------------------------------- two more checks on the model's own words (code, no model)
+_INTERNAL_LABEL = re.compile(r"\b(?:INCOMPLETE|CLIPPED)\b")  # UPPER CASE only: the labels this module writes into a FINDING header. A specialist's own lower-case "incomplete data" is not one.
+_QUOTED = re.compile(r'"([^"\n]{10,400})"|\u201c([^\u201d\n]{10,400})\u201d')
+_QUOTE_GAP = re.compile(r"\.\.\.|\u2026|\[[^\]]*\]")  # an ellipsis or a bracketed edit inside a quotation splits it into parts, each checked on its own
+QUOTE_MIN_WORDS = 4  # a quoted part shorter than this (a term of art, a label) is not checked: too short to tell a quotation from a name
+
+
+def _words(text: Any) -> str:
+    """Lower-case words and numbers only, joined by single spaces and padded, so one text can be searched inside another on whole words (case, punctuation, markdown and apostrophes ignored)."""
+    body = (text if isinstance(text, str) else "").lower().replace("'", "").replace("\u2019", "")
+    return " " + " ".join(re.findall(r"[a-z0-9]+", body)) + " "
+
+
+def _split_sentences(line: str) -> list[str]:
+    """One line as its sentences, each with its trailing space. A full stop inside a quotation, or between two digits, does not end one."""
+    masked = _QUOTED.sub(lambda found: re.sub(r"[.!?]", "\x00", found.group(0)), line)
+    masked = re.sub(r"(?<=\d)\.(?=\d)", "\x00", masked)
+    return [line[found.start():found.end()] for found in re.finditer(r"[^.!?]+[.!?]*\s*|[.!?]+\s*", masked)]
+
+
+def _drop_sentences(text: str, should_drop: Any, *, quotes_matter: bool) -> tuple[str, int]:
+    """(``text`` without the sentences ``should_drop`` picks, how many went). Table rows and headings are never touched. With ``quotes_matter``, neither is a line with an odd number of
+    straight quotes (the pairs cannot be told apart, so nothing on it is judged)."""
+    out: list[str] = []
+    dropped = 0
+    for line in text.split("\n"):
+        if line.lstrip().startswith(("|", "#")) or (quotes_matter and line.count('"') % 2):
+            out.append(line)
+            continue
+        kept = []
+        for piece in _split_sentences(line):
+            if should_drop(piece):
+                dropped += 1
+            else:
+                kept.append(piece)
+        if kept:
+            out.append("".join(kept))
+        elif not line.strip():
+            out.append(line)  # a blank line stays; a line whose every sentence went goes with them
+    return "\n".join(out), dropped
+
+
+def _strip_internal_labels(text: str) -> str:
+    """CHECK 5. A sentence that names INCOMPLETE or CLIPPED is removed. They are labels in the header the MODEL is shown; the COO gate never sees that header, so a memo that says "all five findings are
+    marked INCOMPLETE" reads to the gate as an invented claim (it was rejected for exactly that). A finding the executor cut is still reported, by CODE, in the evidence section."""
+    stripped, dropped = _drop_sentences(text, lambda piece: bool(_INTERNAL_LABEL.search(piece)), quotes_matter=False)
+    if dropped:
+        logger.warning("synthesizer: removed %d sentence(s) that cite an internal finding label (INCOMPLETE or CLIPPED)", dropped)
+    return stripped
+
+
+def _drop_unsupported_quotations(text: str, sources: list[Any]) -> str:
+    """CHECK 4. A sentence that puts quotation marks round words found in NO finding (and not in the question, a header or the conflict list the model was shown) is removed: marks claim the words are
+    the specialist's own, and these are not. Parts of QUOTE_MIN_WORDS or more words are judged; case, punctuation and markdown are ignored. Dropping a sentence loses a point, never makes one up."""
+    corpus = _words(" ".join(source for source in sources if isinstance(source, str)))
+
+    def invented(piece: str) -> bool:
+        for found in _QUOTED.finditer(piece):
+            for part in _QUOTE_GAP.split(found.group(1) or found.group(2) or ""):
+                words = _words(part)
+                if len(words.split()) >= QUOTE_MIN_WORDS and words not in corpus:
+                    return True
+        return False
+
+    kept, dropped = _drop_sentences(text, invented, quotes_matter=True)
+    if dropped:
+        logger.warning("synthesizer: removed %d sentence(s) that quote wording no finding contains", dropped)
+    return kept
+
+
+def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict, *, sources: Any = ()) -> str:
     """
     Three deterministic checks of the MODEL's text against what each specialist actually wrote (``raw_findings``: agent id -> that agent's finding text). Pure code, no model call, fast.
       1. A confidence percentage written beside a specialist ("CTO 70%", "CAO confidence is 80%") must be a figure that specialist's finding states (within CONFIDENCE_TOLERANCE_PCT; a range end, a
@@ -666,6 +742,8 @@ def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -
          least TABLE_CLAIM_MIN_SHARED of them). EACH specialist in a tag such as "(COO, CMO)" is judged alone. If one is not backed, it is dropped from the tag ("(Not stated)" when none is left).
       3. A NEGATIVE claim about a specialist that its finding contradicts: "cites no sources" when the finding cites one, "states no confidence" when it states a figure, "did not mention X" when a
          sentence of the finding holds X. It is rewritten to the true positive ("cites sources"). Run FIRST, so a figure it writes is then checked by 1.
+      4. A sentence with words in quotation marks that no finding contains (nor the ``sources``: the question, the headers and the conflict list the model was shown) is removed.
+      5. A sentence that names the internal labels INCOMPLETE or CLIPPED is removed (the COO gate cannot see them; code reports a cut-off finding itself).
     A correction is silent to the reader and one ``logger.warning`` for us (the agent and the position, never the text, which can carry request data). It never fails the job, never raises, and a text
     with nothing to correct comes back unchanged. NARROW ON PURPOSE: prose claims ("the CTO noted ...") cannot be checked by matching, so they stay with the prompt rules and the COO gate.
     """
@@ -673,10 +751,24 @@ def validate_and_correct_attributions(synthesis_text: str, raw_findings: dict) -
         return synthesis_text
     try:
         raw_by_agent = {str(agent).lower(): answer if isinstance(answer, str) else "" for agent, answer in raw_findings.items()}
-        return _correct_table_attributions(_correct_confidences(_correct_false_negatives(synthesis_text, raw_by_agent), raw_by_agent), raw_by_agent)
+        text = _correct_table_attributions(_correct_confidences(_correct_false_negatives(synthesis_text, raw_by_agent), raw_by_agent), raw_by_agent)
+        text = _drop_unsupported_quotations(text, [*raw_by_agent.values(), *(sources if isinstance(sources, (list, tuple)) else ())])
+        return _strip_internal_labels(text)
     except Exception as exc:  # a check must never cost the user an answer
         logger.warning("synthesizer: the attribution check failed (%s); the text is returned as the model wrote it", type(exc).__name__)
         return synthesis_text
+
+
+def _log_findings(items: list[dict[str, Any]]) -> None:
+    """ONE printed line per finding: how long it is, how much of it the model is shown, and whether it carries the INCOMPLETE tag. Numbers and labels only, never text. Printed (not only logged) because
+    logger.info never reaches Render. It settles, on the next run, whether a finding was cut by its specialist, by the executor's clip or only by this module's own budget. Never raises."""
+    try:
+        per_finding = min(MAX_FINDING_CHARS, MAX_TOTAL_FINDING_CHARS // max(1, len(items)))
+        for item in items:
+            size = len(item["answer"])
+            print("synthesizer finding: agent=%s chars=%d shown=%d incomplete=%s clipped=%s" % (item["agent"], size, min(size, per_finding), bool(item["truncated"]), size > per_finding), flush=True)
+    except Exception:
+        pass
 
 
 def _findings_by_agent(items: list[dict[str, Any]]) -> dict[str, str]:
@@ -737,6 +829,7 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     run_id = context.orchestration_run_id
     if not items:
         return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
+    _log_findings(items)
     if len(items) < MIN_FINDINGS_TO_SYNTHESIZE:  # one voice has nothing to be combined with: no model call, no tokens
         return _result(labelled_join(items, gaps, conflict_report, scenario_report), "single_finding", items, gaps, run_id, 0, conflict_report, scenario_report)
     try:
@@ -748,7 +841,7 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     if not raw.strip():
         logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
         return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
-    raw = validate_and_correct_attributions(raw, _findings_by_agent(items))  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
+    raw = validate_and_correct_attributions(raw, _findings_by_agent(items), sources=[query, _conflict_block(conflict_report), *(_tag_line(i["epistemic"]) for i in items)])  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
     text = assemble(raw, items, gaps, conflict_report, scenario_report)
     if stop == "max_tokens":
         text = LENGTH_NOTE + "\n\n" + text

@@ -10,6 +10,8 @@ every sub-task and fails closed; a tier cannot reach an agent the live registry 
 """
 
 import asyncio
+import contextlib
+import io
 import json
 import sys
 import unittest
@@ -328,6 +330,24 @@ class FailuresTimeoutsAndOutputLimitsTests(unittest.TestCase):
         self.assertIn("### CAO: Biology\nBio text", payload["combined_text"])
         self.assertIn("### CMO: Marketing\nMarket text", payload["combined_text"])
         self.assertIn("No model has merged", payload["note"])
+
+
+class ACutAnswerIsSaidSoInTheLogTests(unittest.TestCase):
+    """The synthesizer's INCOMPLETE tag comes from this clip. Live run 3369ddd4 had no line saying when it fired, so "all five are INCOMPLETE" could not be traced. Labels and numbers only."""
+
+    def lines_for(self, behaviour, **constraints):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            Harness(behaviour=behaviour).run([task("a", "cao", **constraints)])
+        return [line for line in out.getvalue().splitlines() if line.startswith("parallel_executor: sub-task a")]
+
+    def test_a_clipped_answer_prints_how_long_it_was_how_much_was_kept_and_the_cap(self):
+        (line,) = self.lines_for({"cao": "SECRET-ANSWER " * 600}, max_output_tokens=300)
+        self.assertIn("wrote 8400 characters and 1200 were kept (cap 300 tokens = 1200 characters); flagged cut off (clipped at the cap)", line)
+        self.assertNotIn("SECRET", line)
+
+    def test_an_answer_that_fits_prints_nothing(self):
+        self.assertEqual(self.lines_for({"cao": "A short, complete answer."}, max_output_tokens=300), [])
 
 
 if __name__ == "__main__":
