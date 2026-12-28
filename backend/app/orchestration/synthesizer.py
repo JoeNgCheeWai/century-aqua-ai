@@ -338,7 +338,7 @@ def labelled_join(items: list[dict[str, Any]], gaps: list[dict[str, Any]], confl
 
 # ----------------------------------------------------------------------------------------------------------- the deterministic attribution checks (code, no model)
 ATTRIBUTION_AGENTS = ("CAO", "CMO", "COO", "CTO", "CSO")  # the labels the model writes, matched in CAPITALS only, so the English word "coo" is never an agent
-NOT_STATED_CONFIDENCE = "Confidence: Not stated by agent"
+NOT_STATED_CONFIDENCE = "confidence not stated"  # lower case and short, so it sits inside a sentence ("CTO confidence not stated"), not a label with a colon
 NOT_STATED_TAG = "(Not stated)"
 CONFIDENCE_TOLERANCE_PCT = 0.5  # a figure is in a finding when it is within half a point of one the finding states (69.8% for 70%): a rounding, not an invention
 TABLE_CLAIM_MIN_SHARED = 2  # ...AND at least this many of them (fewer when the claim has fewer): ONE shared word ("price") is not support for a three-word claim
@@ -411,7 +411,9 @@ def _correct_confidences(text: str, raw_by_agent: dict[str, str]) -> str:
     def phrase(found: re.Match[str]) -> str:
         if backed(found.group("agent"), found.group("num")):
             return found.group(0)
-        close = "" if "(" in found.group("gap") else found.group("close")  # the bracket the figure sat in is gone with it
+        if "(" in found.group("gap") and not found.group("close"):  # the figure OPENED a list: "confidence (50%, 45% and 55%)". Keep the bracket (the list closes it later): it used to be dropped, leaving a lone ")"
+            return found.group("agent") + found.group("mid") + found.group("conf") + NOT_STATED_CONFIDENCE
+        close = "" if "(" in found.group("gap") else found.group("close")  # the figure was the whole bracket: "confidence (75%)" -> "confidence not stated"
         return found.group("agent") + found.group("mid") + NOT_STATED_CONFIDENCE + close
 
     def direct(found: re.Match[str]) -> str:
@@ -437,7 +439,15 @@ _NO_SOURCES = re.compile(
     r"\b(?P<v1>cites?|cited|gives?|gave|names?|named|provides?|provided|offers?|offered|lists?|listed)\s+no\s+(?P<n1>" + _SRC_NOUN + r")"
     r"|\b(?P<aux>did not|didn't|does not|doesn't)\s+(?P<v2>cite|name|give|provide|list|reference)\s+(?:any\s+)?(?P<n2>" + _SRC_NOUN + r")"
     r"|\bwithout\s+(?P<v3>citing\s+|naming\s+)?(?:any\s+)?(?P<n3>" + _SRC_NOUN + r")"
+    r"|\b(?P<v4>has|have|had)\s+no\s+(?P<n4>" + _SRC_NOUN + r")"
+    r"|\b(?P<v5>lacks?|lacked|lacking)\s+(?:any\s+|a\s+)?(?P<n5>" + _SRC_NOUN + r")"
+    r"|\b(?P<aux7>did not|didn't|does not|doesn't)\s+have\s+(?:any\s+|a\s+)?(?P<n7>" + _SRC_NOUN + r")"
+    r"|\bno\s+(?P<n6>" + _SRC_NOUN + r")\s+(?P<aux6>(?:was|were|is|are)\s+)?(?P<v6>cited|given|provided|listed|named)"
     r"))(?:\s+at\s+all)?" + _QUALIFIED)
+# "No sources cited for the CAO", "No sources were cited by the CAO": the agent comes LAST (run with agent_last=True)
+_NO_SOURCES_AFTER = re.compile(
+    r"(?P<neg>(?i:\bno\s+(?P<n8>" + _SRC_NOUN + r")\s+(?P<aux8>(?:was|were|is|are)\s+)?(?P<v8>cited|given|provided|listed|named)\s+(?P<tail8>(?:for|by|from)\s+(?:the\s+)?)))" + rf"(?P<agent>{_AGENT})\b")
+_LACK_TRUE = {"lack": "has", "lacks": "has", "lacked": "had", "lacking": "having"}
 _NO_CONFIDENCE = re.compile(
     _LEAD + r"(?P<neg>(?i:"
     r"\b(?P<v1>states?|stated|gives?|gave|reports?|reported|offers?|offered|provides?|provided|expresses?|expressed)\s+no\s+(?P<n1>" + _CONF_NOUN + r")"
@@ -475,8 +485,21 @@ def _correct_false_negatives(text: str, raw_by_agent: dict[str, str]) -> str:
             return f"{found.group('v1')} {_a(found.group('n1'))}"
         if found.group("v2"):
             return f"{_VERB_FORMS[found.group('v2').lower()][0 if found.group('aux').lower().startswith('did') else 1]} {_a(found.group('n2'))}"
+        if found.group("v4"):  # "has no sources" -> "has sources"
+            return f"{found.group('v4')} {_a(found.group('n4'))}"
+        if found.group("v5"):  # "lacks citations" -> "has citations"
+            return f"{_LACK_TRUE[found.group('v5').lower()]} {_a(found.group('n5'))}"
+        if found.group("aux7"):  # "does not have sources" -> "has sources"
+            return f"{'had' if found.group('aux7').lower().startswith('did') else 'has'} {_a(found.group('n7'))}"
+        if found.group("n6"):  # "no sources cited" -> "sources cited"
+            return f"{found.group('n6')} {found.group('aux6') or ''}{found.group('v6')}"
         verb = (found.group("v3") or "").strip()
         return f"{verb} {_a(found.group('n3'))}" if verb else f"with {_a(found.group('n3'))}"
+
+    def no_sources_after(found: re.Match[str], raw: str) -> str | None:
+        if not cites_sources(raw):
+            return None
+        return f"{found.group('n8')} {found.group('aux8') or ''}{found.group('v8')} {found.group('tail8')}{found.group('agent')}"
 
     def no_confidence(found: re.Match[str], raw: str) -> str | None:
         value = stated_confidence(raw)
@@ -517,6 +540,7 @@ def _correct_false_negatives(text: str, raw_by_agent: dict[str, str]) -> str:
         return pattern.sub(callback, current)
 
     text = run(_NO_SOURCES, "no sources", no_sources, text)
+    text = run(_NO_SOURCES_AFTER, "no sources", no_sources_after, text, agent_last=True)
     text = run(_NO_CONFIDENCE, "no confidence", no_confidence, text)
     text = run(_NO_CONFIDENCE_AFTER, "no confidence", no_confidence_after, text, agent_last=True)
     return run(_NO_MENTION, "no mention", no_mention, text)

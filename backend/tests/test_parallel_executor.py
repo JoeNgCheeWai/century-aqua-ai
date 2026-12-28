@@ -241,6 +241,81 @@ class FailuresTimeoutsAndOutputLimitsTests(unittest.TestCase):
         too_much = Harness(behaviour={"cao": long_answer}).run([task("a", "cao", max_output_tokens=9000)])["results"][0]
         self.assertEqual(len(too_much["output"]), 24000)  # still clamped to the ceiling
 
+    # ---- Phase 1, bug 3: an answer cut off WITHOUT the executor's own clip firing
+    CAP_TOKENS = 300  # 1200 characters
+    CAP_CHARS = CAP_TOKENS * pe.CHARS_PER_TOKEN
+
+    def one(self, text):
+        return Harness(behaviour={"cao": text}).run([task("a", "cao", max_output_tokens=self.CAP_TOKENS)])["results"][0]
+
+    def stem(self, n):
+        """About ``n`` characters of running prose, with no sentence end (it is cut where it falls)."""
+        return ("the pond needs aeration because oxygen falls at night and the stock suffers " * (n // 50 + 2))[:n]
+
+    def test_an_answer_near_its_limit_that_stops_mid_sentence_is_flagged_cut_off(self):
+        record = self.one(self.stem(int(self.CAP_CHARS * 0.95)))
+        self.assertEqual(record["status"], "completed")
+        self.assertTrue(record["truncated"])
+        self.assertEqual(len(record["output"]), int(self.CAP_CHARS * 0.95))  # the text itself is not touched: only the flag says it was cut
+
+    def test_the_flag_becomes_the_incomplete_tag_the_synthesizer_model_is_shown(self):
+        from app.orchestration import synthesizer as syn
+        from app.orchestration import shared_context as sc
+
+        record = self.one(self.stem(int(self.CAP_CHARS * 0.95)))
+        board = asyncio.run(self._board(record))
+        items, _ = syn.contributions(asyncio.run(board.get_all_findings()))
+        self.assertTrue(items[0]["truncated"])
+        self.assertIn("INCOMPLETE: the specialist's answer was cut off", syn._build_prompt("q", items, []))
+
+    async def _board(self, record):
+        from app.orchestration import shared_context as sc
+
+        ctx = sc.SharedContext("u1", "run-x")
+        self.assertIsNone(await pe._write_finding(ctx, task("a", "cao"), record))
+        return ctx
+
+    def test_a_long_answer_that_ends_properly_is_not_flagged(self):
+        sentence = "The pond needs aeration because oxygen falls at night. "
+        text = (sentence * 40)[: int(self.CAP_CHARS * 0.97)].rsplit(".", 1)[0] + "."
+        self.assertGreaterEqual(len(text), self.CAP_CHARS * pe.NEAR_CAP_FRACTION)  # long enough that only its ending can save it
+        self.assertTrue(text.endswith("."))
+        record = self.one(text)
+        self.assertEqual((record["status"], record["truncated"]), ("completed", False))
+
+    def test_a_short_answer_that_stops_mid_sentence_is_not_flagged_it_is_not_near_the_limit(self):
+        record = self.one(self.stem(int(self.CAP_CHARS * 0.5)))
+        self.assertFalse(record["truncated"])
+
+    def test_the_ten_percent_boundary(self):
+        just_in = self.one(self.stem(int(self.CAP_CHARS * pe.NEAR_CAP_FRACTION) + 1))
+        just_out = self.one(self.stem(int(self.CAP_CHARS * pe.NEAR_CAP_FRACTION) - 5))
+        self.assertEqual((just_in["truncated"], just_out["truncated"]), (True, False))
+        self.assertEqual(pe.NEAR_CAP_FRACTION, 0.9)
+
+    def whole_sentences(self, length):
+        """Prose of EXACTLY ``length`` characters that ends in a full stop: one repeated sentence, with the last word stretched to make up the difference. Exact, so no test depends on where a boundary falls."""
+        text = "The pond needs aeration because oxygen falls at night. " * (length // 50 + 2)
+        head = text[: length - 1].rstrip(" .")
+        return head + "e" * (length - 1 - len(head)) + "."
+
+    def test_a_near_limit_answer_ending_in_a_list_item_or_the_specialists_own_closing_lines_is_not_flagged_by_this_check(self):
+        for label, tail in (("a last bullet with no full stop", "\n- keep a standby generator on site"), ("the review line", "\n\nRecommendation for human review: decide."),
+                            ("the length notice", "\n\n[Response reached the length limit. Ask me to continue for the remainder.]")):
+            floor = int(self.CAP_CHARS * pe.NEAR_CAP_FRACTION) + 1
+            text = self.whole_sentences(floor - len(tail)) + tail
+            self.assertGreaterEqual(len(text), self.CAP_CHARS * pe.NEAR_CAP_FRACTION, label)  # near the limit, so only the ending decides
+            self.assertLessEqual(len(text), self.CAP_CHARS, label)  # and under the clip, so the clip is not what flags it
+            self.assertFalse(self.one(text)["truncated"], label)  # the notice is the specialist's own and the synthesizer already tags it from the text: no second signal here
+
+    def test_the_clip_still_flags_what_it_always_flagged(self):
+        self.assertTrue(self.one("x" * (self.CAP_CHARS + 50))["truncated"])
+        self.assertFalse(self.one("A short, complete answer.")["truncated"])
+
+    def test_an_answer_is_never_edited_by_the_check(self):
+        text = self.stem(int(self.CAP_CHARS * 0.95))
+        self.assertEqual(self.one(text)["output"], text)
+
     def test_constraints_are_clamped(self):
         result = Harness().run([task("a", "cao", max_output_tokens=10 ** 9, max_tool_rounds=-3)])
         self.assertEqual(result["results"][0]["constraints"], {"max_tool_rounds": 0, "max_output_tokens": pe.MAX_OUTPUT_TOKENS_CEILING})

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import datetime
 import json
 import re
 import uuid
@@ -117,15 +118,75 @@ _NAMED_SOURCE = re.compile(
 _FOOTER_CUT = re.compile(r"(?im)^\s*(?:-{3,}\s*)?knowledge base documents retrieved for this answer:.*\Z", re.DOTALL)  # what was RETRIEVED, not what the answer relied on
 
 
+# Publications the knowledge base holds and the specialists name in their prose. A bare title cannot be told from any other capitalised phrase, so these are NAMED, not guessed at: add a journal here when a
+# specialist cites one the check does not know. A DOI is a citation by itself. Both are in addition to _NAMED_SOURCE, which is unchanged.
+KNOWN_PUBLICATIONS = ("Aquaculture Asia Pacific", "Responsible Seafood Advocate", "Global Seafood Alliance", "Global Aquaculture Advocate", "Reviews in Aquaculture", "Aquaculture International",
+                      "Aquacultural Engineering", "Journal of the World Aquaculture Society", "World Aquaculture Society", "Frontiers in Marine Science")
+_EXTRA_SOURCE = re.compile(r"\bdoi\s*:?\s*10\.\d{4,9}/\S+|\b10\.\d{4,9}/[^\s)\]]+|\b[\w\-]+\.(?:pdf|docx?)\b|\b(?:" + "|".join(re.escape(name) for name in KNOWN_PUBLICATIONS) + r")\b", re.IGNORECASE)
+
+# "Boyd 2020", "Boyd (2020)", "per Boyd 2020", "Smith and Jones 2019": an author and a year. A capitalised word beside a year is NOT enough on its own ("Singapore 2024 trials", "March 2027", "Q3 2025",
+# "Revenue 2025" are not citations) and a lone year never is, so the name must not be a month, a role label, a place or a business word, and the year must be from 1950 to this year (not "Demand 2030").
+# A bracket round the year, a citing word before the name or a verb of reporting after the year is the evidence a plain "Boyd 2020" does not give, and it is what is asked for first; the bare form still counts,
+# with the known risk that an unlisted capitalised word before a past year (for example "Overall 2024") reads as an author. The switch that matters is on the SYNTHESIZER side: a false "cites sources" is rewritten
+# only for a specialist whose finding passes this check.
+_CITE_CUE = r"(?i:per|see|from|after|via|following|according to|cf\.?|ref\.?|based on|citing|cited|reported by|reviewed by|in|by)\s+"
+_CITE_VERB = r"(?i:reports?|reported|found|finds|shows?|showed|gives?|gave|states?|stated|estimates?|estimated|notes?|noted|measured|observed|says|said|puts?|suggests?|suggested|reviews?|reviewed|documents?|documented)"
+_AUTHOR_YEAR = re.compile(r"\b(?P<cue>" + _CITE_CUE + r")?(?P<name>[A-Z][a-z]{2,}(?:-[A-Z][a-z]+)?)(?:\s+(?:and|&)\s+[A-Z][a-z]{2,})?(?:\s+et al\.?)?(?P<join>\s*\(\s*|\s*,\s*|\s+)"
+                          r"(?P<year>(?:19[5-9]\d|20\d\d))[a-z]?(?P<close>\)?)(?P<verb>\s+" + _CITE_VERB + r"\b)?")
+_NOT_AN_AUTHOR = frozenset(word.lower() for word in (
+    "January February March April May June July August September October November December Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec CAO CMO COO CTO CSO CEO CFO "
+    "Vietnam Singapore Mekong Asia Asian China Chinese Thailand Indonesia Malaysia Philippines India Bangladesh Japan Korea Taiwan Africa Europe America Brazil Egypt Norway Chile Australia Delta Pacific "
+    "Phase Year Tier Round Stage Cycle Version Fiscal Season Batch Budget Plan Quarter Revision Draft Revenue Demand Growth Costs Cost Sales Profit Prices Price Forecast Target Targets Capex Opex Margin Margins "
+    "Expected Estimated Projected Planned Current Baseline Scenario Total Annual Average Peak Base Best Worst Overall Summer Winter Spring Autumn Monsoon Harvest Cohort Production Capacity Output").split())
+
+
+def _author_year(body: str) -> bool:
+    this_year = datetime.date.today().year
+    for found in _AUTHOR_YEAR.finditer(body):
+        if found.group("name").lower() in _NOT_AN_AUTHOR or int(found.group("year")) > this_year:
+            continue
+        return True
+    return False
+
+
 def named_source(text: Any) -> bool:
-    """True when the text names a source without a [n] marker (see _NAMED_SOURCE). Pure; never raises."""
-    return bool(_NAMED_SOURCE.search(_FOOTER_CUT.sub("", text if isinstance(text, str) else "")))
+    """True when the text names a source without a [n] marker (see _NAMED_SOURCE, _EXTRA_SOURCE and _author_year). Pure; never raises."""
+    body = _FOOTER_CUT.sub("", text if isinstance(text, str) else "")
+    return bool(_NAMED_SOURCE.search(body) or _EXTRA_SOURCE.search(body)) or _author_year(body)
 
 
 def cites_sources(text: Any) -> bool:
     """True when an answer cites at least one source: a [n] knowledge-base marker, a [M#] memory marker or a named source. \"general knowledge\" is not a source. Pure; never raises."""
     body = text if isinstance(text, str) else ""
     return bool(_DOCUMENT_CITE.search(body) or _MEMORY_CITE.search(body) or named_source(body))
+
+
+_LENGTH_NOTICE = re.compile(r"(?im)^\s*\[response reached the length limit[^\]]*\]\s*$")
+_REVIEW_TAIL = re.compile(r"(?mi)^[ \t>*_-]*recommendation for (?:human|ceo) review\s*:.*$")
+_STRUCTURE_LINE = re.compile(r"^\s*(?:[-*\u2022]\s|\d{1,2}[.)]\s|#{1,6}\s|\|)")
+
+
+def prose_body(text: Any) -> str:
+    """An answer's own prose: without the retrieved-documents footer, the length-limit notice and the review lines the specialist's code appends AFTER the model's text. Pure; never raises."""
+    body = _FOOTER_CUT.sub("", text if isinstance(text, str) else "")
+    return _REVIEW_TAIL.sub("", _LENGTH_NOTICE.sub("", body)).rstrip()
+
+
+def ends_abruptly(text: Any) -> bool:
+    """
+    True when an answer's own prose stops mid-sentence: it ends in an ellipsis, a comma, a dash, a slash or an ampersand, or its last line is running prose (not a list item, heading or table row) whose last
+    character is a letter or a digit. A closing full stop, bracket, quote, colon, percent sign or markdown mark is an ending. CONSERVATIVE ON PURPOSE: a last bullet with no full stop is not called abrupt, because a
+    false "cut off" is the very mistake the synthesizer is told never to make. A heuristic: the executor also asks that the answer be near its size limit. Pure; never raises.
+    """
+    body = prose_body(text)
+    if not body:
+        return False
+    if body.endswith(("...", "\u2026")):
+        return True
+    last_line = body.splitlines()[-1]
+    if body[-1] in ",-\u2013\u2014/&+":
+        return len(last_line.strip()) > 1
+    return body[-1].isalnum() and not _STRUCTURE_LINE.match(last_line) and len(last_line.strip()) >= 25
 
 
 def epistemic_tags(text: Any) -> dict[str, Any]:

@@ -948,5 +948,115 @@ class TheNoveltyProtocolPromptTests(unittest.TestCase):
 
 
 
+# ================================================================================================ round 8 (phase 1): the wording of a corrected confidence, and more ways to say "no sources"
+class TheCorrectedConfidenceReadsNaturallyTests(unittest.TestCase):
+    RAW = {"cto": "Use the SRAC publication. Confidence: 62%.", "coo": "Cold chain cost is high. Confidence: 45%.", "cmo": "Demand is price-sensitive. Confidence: 55%.", "cao": "Disease pressure is high. Confidence: 80%."}
+
+    def test_the_replacement_is_lower_case_short_and_has_no_by_agent(self):
+        self.assertEqual(syn.NOT_STATED_CONFIDENCE, "confidence not stated")
+        self.assertNotIn("by agent", syn.NOT_STATED_CONFIDENCE)
+        self.assertTrue(syn.NOT_STATED_CONFIDENCE.islower())
+        self.assertNotIn(":", syn.NOT_STATED_CONFIDENCE)  # a label with a colon is what read badly inside a sentence
+
+    def test_the_run_sentence_keeps_its_brackets_and_reads_as_prose(self):
+        out, logs = check("COO, CMO and CTO each state low-to-medium confidence (50%, 45% and 55%).", self.RAW)
+        self.assertEqual(out, "COO, CMO and CTO each state low-to-medium confidence (confidence not stated, 45% and 55%).")
+        self.assertEqual(out.count("("), out.count(")"))  # the first draft dropped the open bracket's partner and left a lone ")"
+        self.assertEqual(len(logs), 1)
+
+    def test_every_common_shape_still_gets_the_new_text(self):
+        for text, want in (("the CTO (70%) says go", "the CTO (confidence not stated) says go"), ("The CTO: 70%.", "The CTO: confidence not stated."), ("CTO 70% sure it works", "CTO confidence not stated it works"),
+                           ("CAO confidence is 75%", "CAO confidence not stated"), ("CAO confidence (75%)", "CAO confidence not stated"), ("the CTO at 70% confidence", "the CTO confidence not stated")):
+            self.assertEqual(check(text, self.RAW)[0], want, text)
+
+    def test_a_figure_the_specialist_stated_is_left_alone(self):
+        for text in ("The CAO is 80% sure.", "CAO confidence is 80%", "COO, CMO and CTO state (45%, 55% and 62%)."):
+            self.assertEqual(check(text, self.RAW), (text, []), text)
+
+    def test_the_old_label_no_longer_appears_anywhere_in_a_report(self):
+        result, logs = synthesize_checked([CAO, CTO_SILENT], reply_with(ROWS_PLAIN, "The CTO is 70% sure and the CAO confidence is 75%."))
+        self.assertIn("confidence not stated", result["text"])
+        self.assertNotIn("Not stated by agent", result["text"])
+        self.assertEqual(len(logs), 2)
+        self.assertTrue(all("invented confidence" in line for line in logs))  # the audit warning is unchanged
+
+
+class TheSourceReaderKnowsMoreKindsOfCitationTests(unittest.TestCase):
+    def test_a_journal_a_surname_and_year_a_doi_a_url_and_a_file_name_are_each_a_source(self):
+        for text in ("Growth data from Aquaculture Asia Pacific, Nov-Dec issue.", "Marine tilapia reach harvest in 6 months (Aquaculture Asia Pacific, Nov-Dec 2024).",
+                     "Boyd 2020 gives 6 months.", "Boyd (2020) gives 6 months.", "See Boyd, 2020 for the limit.", "Per Smith and Jones 2019, survival was 80%.", "Smith et al reported survival.",
+                     "Smith et al. 2021 reported survival.", "See doi:10.1016/j.aquaculture.2020.735111.", "DOI 10.1016/j.aquaculture.2020.735111 is the reference.", "See https://example.org/study.",
+                     "Per Biofloc.pdf, survival is 80%.", "The Responsible Seafood Advocate review puts it at 40 percent."):
+            self.assertTrue(shared.cites_sources(text), text)
+
+    def test_a_bare_year_a_place_with_a_year_a_month_a_label_or_a_future_year_is_not(self):
+        for text in ("Demand will rise by 2030.", "The Singapore 2024 trials ran six months.", "Permits are due in March 2027.", "Revenue in Q3 2025 was flat.", "Revenue 2025 was flat.",
+                     "Demand 2030 is the target.", "The CTO 2026 plan covers power.", "Vietnam 2024 prices fell.", "Boyd 2099 will say so.", "Phase 2 2025 starts in May.", "Source: general knowledge."):
+            self.assertFalse(shared.cites_sources(text), text)
+
+    def test_the_retrieved_documents_footer_is_still_not_a_citation(self):
+        text = "Tilapia like warm water.\n\n---\nKnowledge base documents retrieved for this answer:\n- Aquaculture Asia Pacific Nov-Dec 2024.pdf (public literature, p. 1)\n- Boyd 2020.pdf"
+        self.assertFalse(shared.cites_sources(text))
+
+    def test_a_named_publication_is_still_recorded_as_evidence(self):
+        self.assertEqual(shared.epistemic_tags("Growth data from Aquaculture Asia Pacific.")["evidence"], ["named publications or links"])
+
+
+class TheNoSourcesCheckCatchesMoreWaysOfSayingItTests(unittest.TestCase):
+    CITES = {"cao": "Growth data from Aquaculture Asia Pacific, Nov-Dec issue. Boyd 2020 gives 6 months. Smith et al reported survival."}
+    NOTHING = {"cao": "Disease pressure is high. Source: general knowledge. Demand will rise by 2030. The Singapore 2024 trials ran six months."}
+
+    def test_the_three_cases_from_the_brief(self):
+        self.assertEqual(check("CAO cites no sources", {"cao": "Growth data from Aquaculture Asia Pacific, Nov-Dec issue."})[0], "CAO cites sources")
+        self.assertEqual(check("CAO provides no citations", {"cao": "Boyd 2020 gives 6 months."})[0], "CAO provides citations")
+        self.assertEqual(check("CAO lacks citations", {"cao": "Smith et al reported survival."})[0], "CAO has citations")
+
+    def test_each_phrasing_is_corrected_to_the_true_positive_and_logged_once(self):
+        for text, want in (("The CAO cited no sources.", "The CAO cited sources."), ("The CAO did not cite any sources.", "The CAO cited sources."), ("The CAO answered without citations.", "The CAO answered with citations."),
+                           ("No sources cited for the CAO.", "Sources cited for the CAO."), ("No sources were cited by the CAO.", "Sources were cited by the CAO."), ("The CAO has no sources.", "The CAO has sources."),
+                           ("The CAO lacks any references.", "The CAO has references."), ("The CAO does not have sources.", "The CAO has sources."), ("The CAO offers no references at all.", "The CAO offers references.")):
+            out, logs = check(text, self.CITES)
+            self.assertEqual(out, want, text)
+            self.assertEqual(logs, ["synthesizer: corrected a false negative claim (agent=CAO, claim=no sources): the agent's finding contradicts it"], text)
+
+    def test_the_same_phrasings_are_left_alone_when_the_finding_really_cites_nothing(self):
+        for text in ("CAO cites no sources", "The CAO lacks citations.", "No sources cited for the CAO.", "The CAO provides no citations.", "The CAO has no sources.", "The CAO did not cite any sources."):
+            self.assertEqual(check(text, self.NOTHING), (text, []), text)
+
+    def test_a_qualified_or_grouped_claim_is_still_not_judged(self):
+        for text in ("The CAO cites no sources for the Vietnam figures.", "The CMO and CAO cite no sources.", "The CAO lacks citations on disease."):
+            self.assertEqual(check(text, self.CITES), (text, []), text)
+
+    def test_a_bare_year_in_the_finding_does_not_make_a_true_negative_false(self):
+        self.assertEqual(check("The CAO cites no sources.", {"cao": "Demand will rise by 2030. The Singapore 2024 trials ran six months. Permits are due in March 2027."}), ("The CAO cites no sources.", []))
+
+    def test_the_corrected_text_reaches_the_report(self):
+        result, logs = synthesize_checked([("cao", "bio", "Growth data from Aquaculture Asia Pacific, Nov-Dec issue. Confidence: 80%."), CTO_SILENT], reply_with(ROWS_PLAIN, "The CAO cites no sources."))
+        self.assertIn("The CAO cites sources.", result["text"])
+        self.assertEqual(len(logs), 1)
+
+
+class TheAbruptEndingReaderTests(unittest.TestCase):
+    def test_prose_that_stops_mid_sentence_is_abrupt(self):
+        for text in ("The plan should cover aeration if the mains power is cut off during an outage and the generator fails to", "Salinity swings stress the stock, so we recommend a staged rollout beginning with",
+                     "Demand is rising in Japan, Korea and...", "Costs are driven by feed, power,", "Water quality notes continue below \u2013"):
+            self.assertTrue(shared.ends_abruptly(text), text)
+
+    def test_proper_endings_lists_tables_and_the_specialists_own_appended_lines_are_not(self):
+        for text in ("Demand is rising in Japan and Korea.", "Is demand rising in Japan?", "The cost is 45%", "The pond holds 30 tonnes (see [1])", "The cost is **high**", "Key figures:\n- Feed cost\n- Power cost",
+                     "Steps:\n1. Build the pond\n2. Stock the fish", "| Factor | Cost |\n|---|---|\n| Power | High |", "", None, 7,
+                     "Biology notes done.\n\n[Response reached the length limit. Ask me to continue for the remainder.]\n\nRecommendation for human review: decide.",
+                     "All good.\n\nRecommendation for human review: decide.\n\n---\nKnowledge base documents retrieved for this answer:\n- Biofloc.pdf (trial_data, p. 10)"):
+            self.assertFalse(shared.ends_abruptly(text), repr(text))
+
+    def test_the_appended_lines_are_ignored_when_judging_the_prose_before_them(self):
+        cut = "Salinity swings stress the stock, so we recommend a staged rollout beginning with\n\n[Response reached the length limit. Ask me to continue.]\n\nRecommendation for human review: decide."
+        self.assertTrue(shared.ends_abruptly(cut))
+        self.assertEqual(shared.prose_body(cut), "Salinity swings stress the stock, so we recommend a staged rollout beginning with")
+
+    def test_a_short_last_line_is_never_called_abrupt_a_known_limit(self):
+        self.assertFalse(shared.ends_abruptly("Depth 1.5 m"))  # under 25 characters on the last line: too little to say it stopped mid-sentence
+
+
 if __name__ == "__main__":
     unittest.main()
