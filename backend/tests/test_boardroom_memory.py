@@ -16,6 +16,8 @@ NOT proven: that a real model weighs a note or a caution, or that the COO gate a
 """
 
 import asyncio
+import contextlib
+import io
 import os
 import re
 import sys
@@ -288,9 +290,11 @@ class TheGatesTests(ReadCase):
         async def slow(*args, **kwargs):
             await asyncio.sleep(1)
 
-        with mock.patch.object(bm, "READ_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_read_notes", slow):
+        with mock.patch.object(bm, "READ_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_read_notes", slow), self.assertLogs("app.orchestration.boardroom_memory", level="WARNING") as logs:
             system, read = self.read(world())
-        self.assertEqual((system, read), ("BASE", None))
+        self.assertEqual(system, "BASE")  # no notes, the prompt untouched ...
+        self.assertEqual((read.episodic_allowed, read.notes), (False, []))  # ... and a read object (the notes part timed out alone: the caution part still ran)
+        self.assertTrue(any("timed out" in line for line in logs.output))
 
     def test_a_cross_check_a_non_boardroom_tier_and_no_tier_each_read_nothing(self):
         for kwargs in ({"audit": False}, {"tier": "enterprise"}, {"tier": "pro"}, {"tier": None}):
@@ -796,6 +800,136 @@ class ThePremiseAsFoundTests(unittest.TestCase):
         for path in (BACKEND_DIR / "app" / "orchestration" / "boardroom_memory.py", Path(__file__)):
             raw = path.read_bytes()
             self.assertEqual(raw.count(b"\n"), raw.count(b"\r\n"), path.name)
+
+
+# ================================================================================================ 6. A SLOW MEMORY FAILS FAST AND NEVER BLOCKS A SPECIALIST
+class AMemoryTimeoutNeverBlocksTheAgentTests(ReadCase):
+    """The live run logged "memory controller: could not count the recall (TimeoutError)". The controller served the notes anyway, but the whole read had a 20 s ceiling, so a slow database could hold every
+    specialist of a session for that long. Each part now has its own short timeout and an empty result, and the specialist answers."""
+
+    @staticmethod
+    def slow(seconds=1.0):
+        async def go(*args, **kwargs):
+            await asyncio.sleep(seconds)
+
+        return go
+
+    def test_the_defaults_are_short_and_the_recall_count_is_shorter_than_the_controllers_own(self):
+        self.assertLessEqual(bm.READ_TIMEOUT_SECONDS, 8.0)
+        self.assertLessEqual(bm.RECALL_TIMEOUT_SECONDS, 2.0)
+        self.assertLessEqual(bm.CAUTION_TIMEOUT_SECONDS, 2.0)
+        self.assertLess(bm.RECALL_TIMEOUT_SECONDS, bm.READ_TIMEOUT_SECONDS)
+        self.assertEqual(ctl._Hooks(True).recall_timeout, 3.0)  # every other caller of the controller's hooks keeps its 3 s
+
+    def test_the_recall_count_is_given_the_short_timeout_and_a_slow_one_still_serves_the_notes_with_one_warning(self):
+        rows = {k: {**v, "recallCount": 0} for k, v in ROWS.items()}  # the column exists, so the count is attempted
+        w = FakeWorld(memories=[note(i) for i in range(1, 4)], rows=rows)
+        waited = []
+        real_wait_for = asyncio.wait_for
+
+        async def slow_count_wait_for(awaitable, timeout=None):
+            waited.append(timeout)
+            if timeout == bm.RECALL_TIMEOUT_SECONDS:  # the recall count: make it hang, then let the REAL wait_for time it out quickly
+                async def hang():
+                    await asyncio.sleep(5)
+
+                awaitable.close() if hasattr(awaitable, "close") else None
+                return await real_wait_for(hang(), timeout=0.05)
+            return await real_wait_for(awaitable, timeout=timeout)
+
+        with mock.patch.object(ctl.asyncio, "wait_for", slow_count_wait_for), self.assertLogs("app.memory.controller", level="WARNING") as logs:
+            system, read = self.read(w)
+        self.assertIn(bm.RECALL_TIMEOUT_SECONDS, waited)  # asked to finish within 2 s, not the controller's 3 s
+        self.assertTrue(any("could not count the recall (TimeoutError)" in line for line in logs.output))
+        self.assertEqual([n["handle"] for n in read.notes], ["M1", "M2", "M3"])  # the notes were NOT lost to the slow count
+        self.assertIn("Note 1", system)
+
+    def test_a_notes_read_that_times_out_gives_zero_notes_a_warning_and_the_specialist_still_answers(self):
+        with mock.patch.object(bm, "READ_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_read_notes", self.slow()), self.assertLogs("app.orchestration.boardroom_memory", level="WARNING") as logs:
+            system, read = self.read(world())
+        self.assertEqual((system, read.notes, read.episodic_allowed), ("BASE", [], False))
+        self.assertTrue(any("notes read timed out" in line for line in logs.output))
+
+    def test_the_databases_own_timeout_error_is_handled_the_same_way(self):
+        async def raises(*args, **kwargs):
+            raise TimeoutError("db timeout")
+
+        with mock.patch.object(bm, "_read_notes", raises), self.assertLogs("app.orchestration.boardroom_memory", level="WARNING"):
+            system, read = self.read(world())
+        self.assertEqual((system, read.notes), ("BASE", []))
+
+    def test_the_whole_read_is_bounded_so_a_hung_memory_cannot_hold_a_specialist(self):
+        import time
+
+        with mock.patch.dict(os.environ, {bm.TIMEOUT_ENV: "1"}), mock.patch.object(bm, "_read_notes", self.slow(30)), self.assertLogs("app.orchestration.boardroom_memory", level="WARNING"):
+            began = time.monotonic()
+            self.read(world())
+            took = time.monotonic() - began
+        self.assertLess(took, 3.0)
+
+    def test_a_slow_notes_read_does_not_take_the_learned_caution_down_with_it(self):
+        learned = LearnedController(self)
+        docs = [RetrievedSource("Cycle Doc", "trial_data", 1, "H", 0.8)]
+        with mock.patch.object(mc, "get_controller", return_value=learned.controller), mock.patch.object(bm, "READ_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_read_notes", self.slow()), \
+                self.assertLogs("app.orchestration.boardroom_memory", level="WARNING"):
+            system, read = self.read(world(), sources=docs)
+        self.assertEqual(read.notes, [])
+        self.assertIn("SOURCE RELIABILITY", system)
+        self.assertIn("- Cycle Doc:", system)
+
+    def test_a_slow_caution_lookup_does_not_take_the_notes_down_with_it(self):
+        def slow_sync(labels):
+            import time
+
+            time.sleep(0.5)
+            return [("Cycle Doc", 0.5, 40)]
+
+        with mock.patch.object(bm, "CAUTION_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_cautions_sync", slow_sync), self.assertLogs("app.orchestration.boardroom_memory", level="WARNING"):
+            system, read = self.read(world(), sources=[RetrievedSource("Cycle Doc", "trial_data", 1, "H", 0.8)])
+        self.assertIn("RECALLED NOTES", system)
+        self.assertNotIn("SOURCE RELIABILITY", system)
+        self.assertEqual(len(read.notes), 3)
+
+    def test_the_timeout_can_be_overridden_by_the_environment_and_is_clamped(self):
+        for raw, expected in (("", bm.READ_TIMEOUT_SECONDS), ("4", 4.0), ("0.1", 1.0), ("999", 30.0), ("abc", bm.READ_TIMEOUT_SECONDS), ("nan", bm.READ_TIMEOUT_SECONDS), ("-5", 1.0)):
+            with mock.patch.dict(os.environ, {bm.TIMEOUT_ENV: raw}):
+                self.assertEqual(bm._read_timeout(), expected, raw)
+
+
+class ARealAgentStillAnswersWhenTheMemoryTimesOutTests(AgentCase):
+    def test_the_cao_coo_cmo_and_cto_answer_normally_with_no_notes_and_a_warning(self):
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(1)
+
+        for agent in FOUR:
+            with self.subTest(agent=agent), mock.patch.object(bm, "READ_TIMEOUT_SECONDS", 0.05), mock.patch.object(bm, "_read_notes", slow), \
+                    self.assertLogs("app.orchestration.boardroom_memory", level="WARNING") as logs:
+                raw, text = self.ask(agent)
+            self.assertIn("a staged start is sensible", text)  # the specialist's answer came back whole
+            self.assertNotIn("RECALLED NOTES", text_of(raw))
+            self.assertEqual(text_of(raw), AGENTS[agent][0].BASE_SYSTEM_PROMPT)
+            self.assertTrue(any("timed out" in line for line in logs.output))
+
+
+class TheMemoryLineReachesTheOperatorTests(ReadCase):
+    """The same finding as the novelty line: logger.info never reaches Render, so the one status line is also printed."""
+
+    def test_the_status_line_is_printed_as_well_as_logged(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertLogs("app.orchestration.boardroom_memory", level="INFO") as logs:
+            self.read(world())
+        printed = [line for line in out.getvalue().splitlines() if line.startswith("boardroom memory:")]
+        self.assertEqual(len(printed), 1)
+        self.assertIn("role=cao tier=consultation", printed[0])
+        logged = [line for line in logs.output if "boardroom memory: role=" in line]
+        self.assertEqual(logged[0].split(":", 2)[2].strip(), printed[0])
+
+    def test_the_printed_line_never_holds_the_question(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.read(world())
+        self.assertNotIn("oral vaccines", out.getvalue())
+        self.assertNotIn("tilapia", out.getvalue())
 
 
 if __name__ == "__main__":
