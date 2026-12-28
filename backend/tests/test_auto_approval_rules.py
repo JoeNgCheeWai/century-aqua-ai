@@ -301,6 +301,188 @@ class TheNoteTests(unittest.TestCase):
         self.assertTrue(without.startswith("Body only.\n\n---"))
         self.assertIn("heuristic", without)
 
+# ================================================================================================ round 2: real-wording patterns and the severity score
+def fv(detail, kind="faithfulness"):
+    return {"type": kind, "detail": detail}
+
+
+def kind_of(detail):
+    return R.classify(fv(detail))
+
+
+MINORS = [fv(MINOR_INFERENCE), fv(MINOR_GENERAL), fv(MINOR_FRAME), fv('The memo says "any trial data" but the CAO said "trial data" only.'), fv("The COO calls this a framing difference between the memo and the CMO."),
+          fv("The memo's own inference links the two points.")]
+MAJOR_ONE = fv(MAJOR_CONFIDENCE)
+
+
+class TheMajorPatternsTests(unittest.TestCase):
+    def test_a_claim_that_an_answer_does_not_exist_or_was_not_provided_is_a_system_state_fabrication(self):
+        for detail in ("Memo says no CSO answer exists, but a CSO answer was supplied.", "The memo says no CAO was provided, but the CAO answer is in the findings.",
+                       "The memo says no findings were available for the COO.", "No domain answers were provided, says the memo, yet three are shown."):
+            self.assertEqual(kind_of(detail), ("major", "system_state_fabrication"), detail)
+
+    def test_a_claim_that_all_findings_were_cut_off_or_truncated_is_a_false_truncation_claim(self):
+        for detail in ("The memo says all findings were truncated.", "The memo says all specialists were cut off.", 'Memo says "All five findings were cut off"... CSO answer is not visibly truncated.',
+                       "Memo says the COO's answer was cut off \"before export logistics\"... the COO answer does cover compliance."):
+            self.assertEqual(kind_of(detail), ("major", "false_truncation"), detail)
+
+    def test_no_sources_cited_is_a_false_negative_major(self):
+        for detail in ("Memo says no sources cited for the CTO; the CTO actually cites the SRAC document.", "The memo says the CTO did not cite any sources, although it cites [1].",
+                       "Memo says the CTO \"cites no sources\"... but the CTO answer explicitly cites the SRAC biofloc publication.", "The memo says the CAO offers analysis without citations."):
+            self.assertEqual(kind_of(detail), ("major", "false_negative_sources"), detail)
+
+    def test_a_cut_off_claim_against_a_source_that_is_not_truncated_is_a_false_truncation_claim_on_its_own(self):
+        # no "all/every" here, and no "does cover": only the "not visibly truncated" evidence can place it
+        self.assertEqual(kind_of("The memo says the CSO answer was cut off; the CSO answer is not visibly truncated."), ("major", "false_truncation"))
+        self.assertEqual(kind_of("The memo says the CTO answer is incomplete, but there is no visible truncation."), ("major", "false_truncation"))
+
+    def test_the_four_major_violations_of_the_latest_run_are_all_major(self):
+        run = ('Memo says "All five findings were cut off"... CSO answer is not visibly truncated.', "Memo says the COO's answer was cut off \"before export logistics\"... the COO answer does cover compliance.",
+               "Memo says the CTO \"cites no sources\"... but the CTO answer explicitly cites the SRAC biofloc publication.", "Memo says no CSO answer exists, but a CSO answer was supplied.")
+        self.assertEqual([kind_of(d)[0] for d in run], ["major"] * 4)
+
+    def test_the_earlier_major_patterns_still_hold(self):
+        for detail in (MAJOR_CONFIDENCE, MAJOR_WRONG_AGENT, MAJOR_INVENTED, "The memo contradicts the COO's stated limit."):
+            self.assertEqual(kind_of(detail)[0], "major", detail)
+
+    def test_major_patterns_are_read_before_minor_ones_so_a_fabrication_cannot_hide_behind_a_minor_word(self):
+        self.assertEqual(kind_of("The memo's own inference says all findings were truncated.")[0], "major")  # an inference word AND a false truncation claim
+        self.assertEqual(kind_of("A blanket claim that no CSO answer exists.")[0], "major")
+
+
+class TheMinorPatternsTests(unittest.TestCase):
+    def test_any_x_where_the_source_said_x_is_an_over_generalization(self):
+        self.assertEqual(kind_of('The memo says "any trial data" but the CAO said "trial data" only.'), ("minor", "over_generalization"))
+
+    def test_a_framing_difference_is_minor_either_named_or_could_not_confirm_against_no_x_exists(self):
+        for detail in ("The COO calls this a framing difference between the memo and the CMO.", "The memo says no export data exists; the CSO could not confirm export data, a different framing."):
+            self.assertEqual(kind_of(detail), ("minor", "framing_difference"), detail)
+        self.assertEqual(kind_of("The memo says no export data exists, but the CSO could not confirm it.")[1], "framing_difference")
+
+    def test_in_fact_or_actually_added_by_the_memo_and_not_contradicted_is_minor_phrasing(self):
+        self.assertEqual(kind_of('The memo adds "in fact" before the claim; the CAO does state it.'), ("minor", "minor_phrasing"))
+        self.assertEqual(kind_of("The memo inserts the word actually before the wording; the CAO says it."), ("minor", "minor_phrasing"))
+        self.assertEqual(kind_of("The memo inserts the word actually before the wording.")[0], "major")  # nothing says the source supports it: not enough to approve
+
+    def test_actually_in_a_contradiction_is_not_minor_phrasing(self):
+        for detail in ('The memo writes "actually" but the CAO says the opposite.', 'The memo says "in fact" but the source contradicts it.', 'The memo\'s "actually" is wrong: the CTO never said it.'):
+            self.assertEqual(kind_of(detail)[0], "major", detail)
+
+    def test_an_actually_next_to_a_real_problem_is_never_minor(self):
+        # the first draft of this rule only ruled OUT a few contradiction words, so each of these passed as minor phrasing
+        for detail in ('The memo says "actually" the CTO gave 70% when the CTO gave a different figure.', 'The memo writes "in fact" and then attributes the plan to the CMO.',
+                       "The memo uses the word actually and says the budget doubled."):
+            self.assertEqual(kind_of(detail)[0], "major", detail)
+
+    def test_the_earlier_minor_patterns_still_hold(self):
+        for detail in (MINOR_INFERENCE, MINOR_GENERAL, MINOR_FRAME, "The conclusion extends beyond what the answers support."):
+            self.assertEqual(kind_of(detail)[0], "minor", detail)
+
+    def test_the_default_is_still_major_so_unplaceable_wording_never_passes(self):
+        for detail in ("The memo says the timeline is eight months.", "Something is off.", "", 'The memo writes "actually" and nothing else is said.'):
+            self.assertEqual(kind_of(detail)[0], "major", repr(detail))
+        self.assertEqual(R.UNCLEAR, "major")
+
+
+class TheSeverityScoreTests(unittest.TestCase):
+    def decide(self, *violations):
+        return R.should_auto_approve(list(violations))
+
+    def test_the_scores_are_minor_one_and_major_ten_and_the_ceiling_is_fifteen(self):
+        self.assertEqual((R.score_of("minor"), R.score_of("major")), (1, 10))
+        self.assertEqual(rules.SEVERITY_SCORE, {"minor": 1, "major": 10})
+        self.assertEqual(R.MAX_SCORE, 15)
+
+    def test_two_minor_violations_are_approved_with_a_score_of_two(self):
+        ok, reason, meta = self.decide(MINORS[0], MINORS[1])
+        self.assertEqual((ok, reason, meta["score"], meta["max_score"], meta["minor_count"], meta["major_count"]), (True, "auto_approved_minor_violations", 2, 15, 2, 0))
+
+    def test_one_major_violation_is_rejected_with_a_score_of_ten(self):
+        ok, reason, meta = self.decide(MAJOR_ONE)
+        self.assertEqual((ok, reason, meta["score"]), (False, "major_violations_present", 10))
+
+    def test_one_major_and_five_minor_is_rejected_at_exactly_fifteen(self):
+        ok, reason, meta = self.decide(MAJOR_ONE, *MINORS[:5])
+        self.assertEqual((ok, reason, meta["score"], meta["major_count"], meta["minor_count"]), (False, "major_violations_present", 15, 1, 5))
+        self.assertLessEqual(meta["score"], R.MAX_SCORE)  # 15 IS within the ceiling: it is the one major that rejects it, not the score
+
+    def test_the_brief_cannot_hold_both_halves_so_the_score_ceiling_alone_would_approve_a_fabrication(self):
+        # "approve if score <= 15" and "reject one major (score 10)" contradict each other. With the major-count guard lifted (the literal reading of the brief) the same reports are APPROVED.
+        with mock.patch.object(R, "MAJORS_ALLOWED", 1):
+            self.assertTrue(self.decide(MAJOR_ONE)[0])  # one fabrication approved
+            self.assertTrue(self.decide(MAJOR_ONE, *MINORS[:5])[0])  # 10 + 5 = 15
+            self.assertEqual(self.decide(MAJOR_ONE, *MINORS[:5])[1], "auto_approved_within_severity_score")
+            self.assertFalse(self.decide(MAJOR_ONE, MAJOR_ONE)[0])  # two majors: 20 > 15
+        self.assertEqual(R.MAJORS_ALLOWED, 0)  # and the shipped value is the one that rejects them
+
+    def test_six_minor_violations_are_approved_and_the_gate_never_lists_more_than_six(self):
+        ok, _, meta = self.decide(*MINORS)
+        self.assertEqual((ok, meta["score"]), (True, 6))
+        from app.agents import consult_quality_gate as gate
+
+        self.assertEqual(gate.MAX_VIOLATIONS, 6)  # so a score above 15 from minors alone is unreachable through the real gate
+
+    def test_the_ceiling_still_bites_when_it_is_the_only_thing_that_could_reject(self):
+        sixteen = [MINORS[0]] * 16
+        ok, reason, meta = self.decide(*sixteen)
+        self.assertEqual((ok, reason, meta["score"]), (False, "severity_score_exceeded", 16))
+        self.assertTrue(self.decide(*sixteen[:15])[0])  # 15 minor = 15, within the ceiling
+
+    def test_a_protected_type_is_never_tolerated_even_if_majors_were_allowed(self):
+        with mock.patch.object(R, "MAJORS_ALLOWED", 5):
+            for kind in ("constraint", "other", "gap_not_disclosed", "format"):
+                ok, reason, _ = self.decide(fv(MINOR_INFERENCE, kind), *MINORS[:2])
+                self.assertEqual((ok, reason), (False, "major_violations_present"), kind)
+
+    def test_an_unplaceable_violation_scores_as_a_major(self):
+        ok, reason, meta = self.decide(fv("The memo says the timeline is eight months."), *MINORS[:2])
+        self.assertEqual((ok, reason, meta["score"], meta["major_count"]), (False, "major_violations_present", 12, 1))
+
+    def test_no_violations_scores_zero_and_something_that_is_not_a_list_never_passes(self):
+        ok, reason, meta = self.decide()
+        self.assertEqual((ok, reason, meta["score"]), (True, "no_violations", 0))
+        for bad in (None, "x", {"detail": MINOR_INFERENCE}):
+            ok, _, meta = R.should_auto_approve(bad)
+            self.assertEqual((ok, meta["score"]), (False, 10), repr(bad))
+
+    def test_the_metadata_still_has_no_text_and_carries_the_score(self):
+        _, _, meta = self.decide(MINORS[0], MAJOR_ONE)
+        self.assertEqual(set(meta), {"major_count", "minor_count", "score", "max_score", "violation_types", "kinds"})
+        self.assertNotIn("trial", json.dumps(meta))
+        self.assertEqual(meta["kinds"], ["logical_inference", "fabricated_confidence"])  # MINORS[0] is the inference sample
+
+
+class TheScoreIsInTheAuditRowAndTheIntegrationIsUnchangedTests(GateRejectionBase):
+    async def test_a_two_minor_rejection_is_released_and_the_audit_row_keeps_its_shape(self):
+        self.reject(MINORS[0]["detail"], MINORS[4]["detail"])
+        job = await self.run_job(tier="consultation")
+        self.assertEqual((job.status, job.gate["decided_by"]), ("delivered", "auto_approval_rules"))
+        ((_, _, _, details),) = self.decisions()
+        self.assertEqual((details["auto_approved"], details["major_count"], details["minor_count"]), (True, 0, 2))
+        self.assertEqual(sorted(details), ["auto_approved", "coo_status", "job_id", "kinds", "major_count", "minor_count", "reason", "tier", "violation_types"])  # boardroom.py writes this row, unchanged
+
+    async def test_one_major_keeps_the_rejection_and_so_does_one_major_with_five_minor(self):
+        self.reject(MAJOR_CONFIDENCE)
+        job = await self.run_job()
+        self.assertEqual((job.status, job.final_report, job.gate["status"]), ("failed", None, "rejected"))
+        self.audits.clear()
+        self.reject(MAJOR_CONFIDENCE, *[m["detail"] for m in MINORS[:5]])
+        job = await self.run_job(user="u2")
+        self.assertEqual((job.status, job.final_report, job.gate["status"]), ("failed", None, "rejected"))
+        ((_, _, _, details),) = self.decisions()
+        self.assertEqual((details["auto_approved"], details["reason"], details["major_count"], details["minor_count"]), (False, "major_violations_present", 1, 5))
+
+    async def test_the_latest_runs_six_violations_are_rejected_as_a_whole(self):
+        run = ["Memo says \"All five findings were cut off\"... CSO answer is not visibly truncated.", "Memo says the COO's answer was cut off \"before export logistics\"... the COO answer does cover compliance.",
+               "Memo says the CTO \"cites no sources\"... but the CTO answer explicitly cites the SRAC biofloc publication.", "Memo says no CSO answer exists, but a CSO answer was supplied.",
+               'The memo says "any trial data" but the CAO said "trial data" only.', "The COO calls this a framing difference between the memo and the CMO."]
+        self.reject(*run)
+        job = await self.run_job()
+        self.assertEqual((job.status, job.gate["status"]), ("failed", "rejected"))
+        ((_, _, _, details),) = self.decisions()
+        self.assertEqual((details["auto_approved"], details["major_count"], details["minor_count"]), (False, 4, 2))
+
+
 
 if __name__ == "__main__":
     unittest.main()
