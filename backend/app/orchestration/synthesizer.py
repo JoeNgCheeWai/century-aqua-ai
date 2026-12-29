@@ -78,7 +78,7 @@ TRADE_OFF_MISSING_NOTE = ("The synthesizer did not return the required trade-off
 # Repeated at the END of the user message, right after the findings: by then the rules at the top of _SYSTEM are some 13,000 characters (about 3,300 tokens) behind the data, and the last text read is the best remembered.
 FINAL_REMINDER = ("REMINDER BEFORE YOU WRITE. You are a faithful reporter, not an analyst. Give a point to a specialist only if a sentence in that specialist's own finding makes it. "
                   "Say that two or more specialists agree only if each one states that same point; otherwise set their points side by side. Put quotation marks round a specialist's words only if "
-                  "those exact words are in its finding. Where the findings are silent, write \"not stated in the findings\". Never write the labels INCOMPLETE or CLIPPED in your answer: they are "
+                  "those exact words are in its finding. Where the findings are silent, write \"not stated in the findings\". Never sum up confidence for several specialists in one sentence (such as all low, or none): give each specialist's own figure from its header, or \"not stated\". A header's evidence tags show what the text cites, not what a figure rests on: never say a figure rests on documents unless that finding says so. Never write the labels INCOMPLETE or CLIPPED in your answer: they are "
                   "for you, and code reports a cut-off finding itself. Do not add a link, a cause or a conclusion that no finding states.")
 
 _SYSTEM = """ROLE DEFINITION:
@@ -158,6 +158,14 @@ def _clean(text: str) -> str:
 _SELF_REPORTED_CUT = re.compile(r"(?i)\[\s*response reached the length limit[^\]]*\]")
 
 
+def _cut_facts(truncated: Any, clipped: Any, full_chars: Any, answer: str) -> dict[str, Any]:
+    """``truncated`` (the INCOMPLETE tag) is the SPECIALIST's cut only: its own length-limit notice, or the executor's guess that it stopped mid-sentence near the cap. A finished answer the executor's cap
+    clipped is ``executor_clipped`` (the CLIPPED tag): a system limit, not the specialist's failure. A finding with no ``clipped`` key (written before this) reads as it always did."""
+    own = (bool(truncated) and not bool(clipped)) or reports_its_own_cut(answer)
+    full = full_chars if isinstance(full_chars, int) and not isinstance(full_chars, bool) else len(answer)
+    return {"truncated": own, "executor_clipped": bool(clipped), "full_chars": full}
+
+
 def reports_its_own_cut(answer: Any) -> bool:
     """True when an answer ends with (or holds) the "[Response reached the length limit...]" notice the specialist's own code appended. Pure; never raises."""
     return isinstance(answer, str) and bool(_SELF_REPORTED_CUT.search(answer))
@@ -179,7 +187,7 @@ def contributions(snapshot: dict[str, Any]) -> tuple[list[dict[str, Any]], list[
             continue
         tags = value.get("epistemic") if isinstance(value.get("epistemic"), dict) else epistemic_tags(answer)
         found.append({"key": entry.get("key"), "agent": entry.get("agent_id"), "sub_task_id": value.get("sub_task_id"), "description": str(value.get("description") or "")[:300],
-                      "answer": answer, "epistemic": tags, "truncated": bool(value.get("truncated")) or reports_its_own_cut(answer)})
+                      "answer": answer, "epistemic": tags, **_cut_facts(value.get("truncated"), value.get("clipped"), value.get("full_chars"), answer)})
     return found, gaps
 
 
@@ -273,6 +281,8 @@ def finding_header(item: dict[str, Any], per_finding: int) -> str:
     (only this module's budget). The COO gate is given THIS SAME text (api/boardroom.domain_blocks), so the two readers never see different headers. Pure."""
     topic = _clean(item["description"]).replace("\n", " ")
     cut = " | INCOMPLETE: the specialist's answer was cut off at its length limit" if item["truncated"] else ""  # the model must not read a partial answer as a full recommendation
+    if item.get("executor_clipped"):  # the executor's cap cut a FINISHED answer: say whose limit it was
+        cut += f" | CLIPPED: the specialist finished its answer ({item.get('full_chars')} characters); the pipeline kept only the first {len(item['answer'])} characters of it, which is NOT a cut-off by the specialist"
     if len(item["answer"]) > per_finding:  # the clip is silent otherwise: say so in the header
         cut += f" | CLIPPED: only the first {per_finding} characters of this finding are shown to you; the specialist's answer is longer, which is NOT a cut-off by the specialist"
     return f"{_label(item['agent'])} | topic: {topic} | {_tag_line(item['epistemic'])}{cut}"
@@ -286,7 +296,7 @@ def items_from_parallel(parallel: Any) -> list[dict[str, Any]]:
         if not isinstance(result, dict) or result.get("status") != "completed" or not isinstance(answer, str) or not answer.strip():
             continue
         found.append({"key": None, "agent": result.get("assigned_agent"), "sub_task_id": result.get("sub_task_id"), "description": str(result.get("description") or "")[:300], "answer": answer,
-                      "epistemic": epistemic_tags(answer), "truncated": bool(result.get("truncated")) or reports_its_own_cut(answer)})
+                      "epistemic": epistemic_tags(answer), **_cut_facts(result.get("truncated"), result.get("clipped"), result.get("full_chars"), answer)})
     return found
 
 
@@ -317,7 +327,7 @@ def evidence_section(items: list[dict[str, Any]], gaps: list[dict[str, Any]]) ->
     """The exact figures behind "Confidence & Evidence", from the agents' own tags: per-contributor confidence and evidence, the weakest stated link, who stated none, and the gaps."""
     lines = ["### Confidence figures as stated by each contributor"]
     for item in items:
-        lines.append(f"- {_label(item['agent'])}: {_tag_line(item['epistemic'])}" + (" (answer was cut at its length limit)" if item["truncated"] else ""))
+        lines.append(f"- {_label(item['agent'])}: {_tag_line(item['epistemic'])}" + (" (answer was cut at its length limit)" if item["truncated"] else "") + (f" (the pipeline kept only the first {len(item['answer'])} of {item.get('full_chars')} characters)" if item.get("executor_clipped") else ""))
     stated = [(i["epistemic"]["confidence_pct"], i["agent"]) for i in items if isinstance(i["epistemic"].get("confidence_pct"), int)]
     if stated:
         low = min(stated)
@@ -806,7 +816,7 @@ def _log_findings(items: list[dict[str, Any]]) -> None:
         per_finding = min(MAX_FINDING_CHARS, MAX_TOTAL_FINDING_CHARS // max(1, len(items)))
         for item in items:
             size = len(item["answer"])
-            print("synthesizer finding: agent=%s chars=%d shown=%d incomplete=%s clipped=%s" % (item["agent"], size, min(size, per_finding), bool(item["truncated"]), size > per_finding), flush=True)
+            print("synthesizer finding: agent=%s chars=%d shown=%d incomplete=%s clipped=%s executor_clipped=%s full_chars=%d" % (item["agent"], size, min(size, per_finding), bool(item["truncated"]), size > per_finding or bool(item.get("executor_clipped")), bool(item.get("executor_clipped")), int(item.get("full_chars") or size)), flush=True)
     except Exception:
         pass
 

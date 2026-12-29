@@ -326,9 +326,9 @@ class TheBoardroomRetriesOnceTests(BoardroomBase):
         self.assertFalse(boardroom._should_retry({"status": "rejected", "decided_by": "coo_model", "violations": [VIOLATION]}, began))
         self.assertTrue(boardroom._should_retry({"status": "rejected", "decided_by": "coo_model", "violations": [VIOLATION]}, time.monotonic()))
 
-    async def test_what_a_retry_may_cost_still_fits_inside_the_session_limit(self):
-        self.assertLessEqual(boardroom.RETRY_MIN_REMAINING_SECONDS, boardroom.SESSION_TIMEOUT_SECONDS)
-        self.assertGreaterEqual(boardroom.RETRY_MIN_REMAINING_SECONDS, syn.SYNTH_TIMEOUT_SECONDS + 5 + council.CALL_TIMEOUT_SECONDS - 5)  # one synthesis plus one gate call
+    async def test_the_minimum_time_is_inside_the_session_limit_and_a_started_retry_is_bounded_by_what_is_left(self):
+        self.assertLess(boardroom.RETRY_MIN_REMAINING_SECONDS, boardroom.SESSION_TIMEOUT_SECONDS)
+        self.assertGreater(boardroom.RETRY_SAFETY_SECONDS, 0)
 
     async def test_the_audit_row_carries_the_retry_counts_and_types_but_never_the_violations_text(self):
         self.gate_replies = [self.rejection(VIOLATION, CONSTRAINT), verdict()]

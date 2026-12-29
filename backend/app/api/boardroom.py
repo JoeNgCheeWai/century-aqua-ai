@@ -25,7 +25,7 @@ Staff's synthesizer writes a different format, which that check would always rej
 
 VERIFY AND RETRY (opt-in: ENABLE_SYNTHESIS_RETRY, default off; SYSTEM_MANUAL 8.13). When the COO MODEL rejects the memo with at least one violation, the synthesizer writes it ONCE more with those violations in its
 prompt as things not to repeat and the same gate judges the new memo. At most one retry (the synthesizer refuses a second request for a run); the LATEST verdict is the one delivered or reported; with less than
-RETRY_MIN_REMAINING_SECONDS left of the 240 s the retry is not started. The gate is shown the same finding headers and the same clip as the memo writer (domain_blocks). Auto-approval, below, then judges the LATEST rejection.
+RETRY_MIN_REMAINING_SECONDS left of the 240 s the retry is not started, and a printed line says why; a started retry is bounded by what is left. The gate is shown the same finding headers and the same clip as the memo writer (domain_blocks). Auto-approval, below, then judges the LATEST rejection.
 
 AUTO-APPROVAL RULES (opt-in: ENABLE_GATE_AUTO_APPROVAL, default off; SYSTEM_MANUAL 8.8). When the COO MODEL rejects a report and every violation it listed is MINOR by orchestration/auto_approval_rules (a logical
 inference, an over-generalisation, narrative smoothing), the rejection is overridden and the report goes on as if the gate had passed, with a note in it and the original verdict kept in the job's gate. Anything else stays
@@ -309,17 +309,31 @@ def _elapsed(began: float) -> float:
     return round(time.monotonic() - began, 1)
 
 
-RETRY_MIN_REMAINING_SECONDS = 150.0  # a retry is one synthesis call (up to ~95 s) and one gate call (up to 45 s): with less time left than this it is not started, so the 240 s limit can never throw a finished first result away
+RETRY_MIN_REMAINING_SECONDS = 60.0  # was 150: a first verdict after ~90 s (the usual case: decompose, five specialists, conflict check, synthesis, gate) then never retried, and said nothing. A synthesis is typically 20-60 s and a gate call ~10 s; the retry is ALSO bounded by what is left (RETRY_SAFETY_SECONDS), so starting it cannot cost a finished first verdict
+RETRY_SAFETY_SECONDS = 5.0
 RETRY_ACTION = "synthesis_retry"
 
 
-def _should_retry(gate: dict[str, Any], began: float) -> bool:
-    """Retry the memo ONCE? Only when ENABLE_SYNTHESIS_RETRY is on, the COO MODEL rejected it with at least one violation (not a code check, an error or a pass), and enough of the session's time is left. Pure."""
+def _retry_skip_reason(gate: dict[str, Any], began: float) -> str | None:
+    """None when the memo should be retried ONCE; else a short fixed reason it is not (a label, never text). Retry only when ENABLE_SYNTHESIS_RETRY is on, the COO MODEL rejected the memo with at least one
+    violation (not a code check, an error or a pass) and at least RETRY_MIN_REMAINING_SECONDS of the session limit are left. Pure."""
     try:
-        return (synthesizer.retry_enabled() and gate.get("status") == "rejected" and gate.get("decided_by") == "coo_model" and bool(gate.get("violations"))
-                and SESSION_TIMEOUT_SECONDS - (time.monotonic() - began) >= RETRY_MIN_REMAINING_SECONDS)
+        if gate.get("status") != "rejected":
+            return "gate_not_rejected"
+        if not synthesizer.retry_enabled():
+            return "flag_off"
+        if gate.get("decided_by") != "coo_model":
+            return "decided_by_%s" % gate.get("decided_by")
+        if not gate.get("violations"):
+            return "no_violations"
+        left = SESSION_TIMEOUT_SECONDS - (time.monotonic() - began)
+        return None if left >= RETRY_MIN_REMAINING_SECONDS else "time_left_%ds_under_%ds" % (max(0, int(left)), int(RETRY_MIN_REMAINING_SECONDS))
     except Exception:
-        return False
+        return "check_failed"
+
+
+def _should_retry(gate: dict[str, Any], began: float) -> bool:
+    return _retry_skip_reason(gate, began) is None
 
 
 def _with_retry_facts(gate: dict[str, Any], first: dict[str, Any], *, regenerated: bool) -> dict[str, Any]:
@@ -350,6 +364,17 @@ async def _retry_once(job: Job, parallel: dict[str, Any], report: str, first: di
         return report, first
 
 
+async def _retry_bounded(job: Job, parallel: dict[str, Any], report: str, first: dict[str, Any], run_id: Any, began: float) -> tuple[str, dict[str, Any]]:
+    """_retry_once under what is LEFT of the session limit (less RETRY_SAFETY_SECONDS). Out of time, the first memo and its rejection stand and the retry is recorded as not regenerated. The model call runs in a
+    worker thread that cannot be killed, so it may finish in the background and its result is dropped. NEVER RAISES."""
+    left = max(1.0, SESSION_TIMEOUT_SECONDS - (time.monotonic() - began) - RETRY_SAFETY_SECONDS)
+    try:
+        return await asyncio.wait_for(_retry_once(job, parallel, report, first, run_id), timeout=left)
+    except asyncio.TimeoutError:
+        print("boardroom retry: job=%s regenerated=False (out of time after %.0f s; the first rejection stands)" % (job.job_id, left), flush=True)
+        return report, _with_retry_facts(first, {}, regenerated=False)
+
+
 async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
     """The session proper: the Chief of Staff run, then the COO gate. Returns (parallel, report, gate), or None after failing the job (no report was produced)."""
     plan = await asyncio.to_thread(_orchestrate, job.query, job.user_id)
@@ -364,8 +389,12 @@ async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, di
     run_id = (plan.get("synthesis") or {}).get("orchestration_run_id") if isinstance(plan.get("synthesis"), dict) else None
     try:
         gate = await coo_quality_gate(job.query, parallel, report)
-        if _should_retry(gate, began):
-            report, gate = await _retry_once(job, parallel, report, gate, run_id)
+        if gate.get("status") == "rejected":  # printed either way (logger.info never reaches Render): a retry that did not happen must say why
+            why = _retry_skip_reason(gate, began)
+            if why is not None:
+                print("boardroom retry: job=%s skipped (%s) elapsed=%.0fs violations=%d" % (job.job_id, why, time.monotonic() - began, len(gate.get("violations") or [])), flush=True)
+            else:
+                report, gate = await _retry_bounded(job, parallel, report, gate, run_id, began)
     finally:
         synthesizer.forget(run_id)  # the remembered findings are for this one retry only
     return parallel, report, gate

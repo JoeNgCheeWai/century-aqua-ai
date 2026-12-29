@@ -232,7 +232,7 @@ def _answer_function(agent_id: str):
         return None
 
 
-def _record(task: dict, status: str, *, wave: int, started: float | None = None, output: str | None = None, error: str | None = None, truncated: bool = False) -> dict:
+def _record(task: dict, status: str, *, wave: int, started: float | None = None, output: str | None = None, error: str | None = None, truncated: bool = False, clipped: bool = False, full_chars: int | None = None) -> dict:
     return {
         "sub_task_id": task["sub_task_id"],
         "assigned_agent": task["assigned_agent"],
@@ -242,7 +242,9 @@ def _record(task: dict, status: str, *, wave: int, started: float | None = None,
         "status": status,
         "output": output,
         "error": error,
-        "truncated": truncated,
+        "truncated": truncated,  # the kept text is not the whole answer (the clip below, or a guessed cut near the cap)
+        "clipped": clipped,  # the executor's OWN cap cut a FINISHED answer: not the specialist's cut-off. ``full_chars`` is how long the specialist wrote
+        "full_chars": full_chars,
         "constraints": {"max_tool_rounds": _rounds(task), "max_output_tokens": _token_cap(task)},
         "duration_ms": 0 if started is None else int((time.monotonic() - started) * 1000),
     }
@@ -282,7 +284,7 @@ async def _read_upstream(task: dict, by_id: dict[str, dict], context: Any) -> tu
 async def _write_finding(context: Any, task: dict, record: dict) -> str | None:
     """Put a completed sub-task's finding on the whiteboard AS ITS AGENT. Returns None on success, else why it could not (a type name, never text). Never raises."""
     finding = {"sub_task_id": task["sub_task_id"], "agent": task["assigned_agent"], "description": record["description"], "answer": record["output"],
-               "epistemic": epistemic_tags(record["output"]), "truncated": record["truncated"]}
+               "epistemic": epistemic_tags(record["output"]), "truncated": record["truncated"], "clipped": record["clipped"], "full_chars": record["full_chars"]}
     try:
         await context.view_for(task["assigned_agent"]).write(_output_key(task), finding)
     except ContextError as exc:
@@ -325,9 +327,9 @@ async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str,
         # not shown it as whole. Both conditions are needed: a complete answer can be long, and a short one can lack a full stop. The cap is the PLAN's (``max_output_tokens``); an agent's own larger limit is not visible here.
         cut_short = not clipped and len(raw) >= cap * NEAR_CAP_FRACTION and ends_abruptly(raw)
         if clipped or cut_short:  # printed so Render shows it: this is the moment a finished answer is cut and flagged, and nothing said so (numbers and labels only, never text)
-            print("parallel_executor: sub-task %s (%s) wrote %d characters and %d were kept (cap %d tokens = %d characters); flagged cut off (%s)"
-                  % (task["sub_task_id"], agent, len(raw), min(len(raw), cap), _token_cap(task), cap, "clipped at the cap" if clipped else "near the cap and stops mid-sentence"), flush=True)
-        return _record(task, COMPLETED, wave=wave, started=began, output=raw[:cap] if clipped else raw, truncated=clipped or cut_short)
+            print("parallel_executor: sub-task %s (%s) wrote %d characters and %d were kept (cap %d tokens = %d characters); flagged %s"
+                  % (task["sub_task_id"], agent, len(raw), min(len(raw), cap), _token_cap(task), cap, "clipped by the cap (the specialist finished its answer; this is not its cut-off)" if clipped else "cut off (near the cap and stops mid-sentence)"), flush=True)
+        return _record(task, COMPLETED, wave=wave, started=began, output=raw[:cap] if clipped else raw, truncated=clipped or cut_short, clipped=clipped, full_chars=len(raw))
 
 
 

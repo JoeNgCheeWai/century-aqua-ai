@@ -343,7 +343,7 @@ class ACutAnswerIsSaidSoInTheLogTests(unittest.TestCase):
 
     def test_a_clipped_answer_prints_how_long_it_was_how_much_was_kept_and_the_cap(self):
         (line,) = self.lines_for({"cao": "SECRET-ANSWER " * 600}, max_output_tokens=300)
-        self.assertIn("wrote 8400 characters and 1200 were kept (cap 300 tokens = 1200 characters); flagged cut off (clipped at the cap)", line)
+        self.assertIn("wrote 8400 characters and 1200 were kept (cap 300 tokens = 1200 characters); flagged clipped by the cap (the specialist finished its answer; this is not its cut-off)", line)
         self.assertNotIn("SECRET", line)
 
     def test_an_answer_that_fits_prints_nothing(self):
