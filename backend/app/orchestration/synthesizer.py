@@ -891,13 +891,19 @@ def _result(text: str, status: str, items: list[dict[str, Any]], gaps: list[dict
     }
 
 
-def finalize(raw: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any, scenario_report: Any, *, query: str) -> str:
+def check_narrative(raw: str, items: list[dict[str, Any]], conflict_report: Any, *, query: str) -> str:
+    """STEP 3a: the deterministic checks of the model's TEXT (validate_and_correct_attributions: a confidence figure no finding states, a table tag no finding backs, a negative claim a finding contradicts, a
+    quotation no finding contains, an internal label). Pure code, no model call, never raises. They run BEFORE code adds its own sections."""
+    return validate_and_correct_attributions(raw, _findings_by_agent(items), sources=[query, _conflict_block(conflict_report), *(_tag_line(i["epistemic"]) for i in items)])
+
+
+def apply_code_law(raw: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any, scenario_report: Any) -> str:
     """
-    The model's text to the finished report, ONE path for the first memo and for the retry: the attribution checks, the code-written sections (assemble), then, with ENABLE_DETERMINISTIC_SYNTHESIS on, THE CODE LAW
-    (cos_deterministic): sentences that say a specialist's answer was cut off when its finding is not flagged are removed, and every constraint the specialists stated that the report does not carry is appended
-    word for word. Printed (counts only) as ``cos cognitive synthesis: ...``. With the switch off this is exactly the two lines it replaces. The Code Law never raises: on any error the report is as it was.
+    STEP 3b: THE CODE LAW, the part that is NOT the model's. With ENABLE_DETERMINISTIC_SYNTHESIS on: a sentence that says a specialist's answer was cut off when its finding is not flagged is removed, the code-written
+    sections are added (``assemble``), and every constraint the specialists stated that the report does not carry is appended word for word (cos_deterministic). With it off this is ``assemble`` alone, exactly as
+    before. Printed (counts only) as ``cos cognitive synthesis: ...``. The Chief of Staff calls this step itself (chief_of_staff._synthesize_as_chief_of_staff); ``finalize`` calls it for every other caller.
+    It never raises: on any error in the Code Law the report is as it was.
     """
-    raw = validate_and_correct_attributions(raw, _findings_by_agent(items), sources=[query, _conflict_block(conflict_report), *(_tag_line(i["epistemic"]) for i in items)])  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
     if not cos_deterministic.enabled():
         return assemble(raw, items, gaps, conflict_report, scenario_report)
     cos_deterministic.say("narrative generated, applying deterministic constraint enforcement...", findings=len(items), narrative_chars=len(raw))
@@ -909,6 +915,14 @@ def finalize(raw: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], 
     else:
         cos_deterministic.say("constraints enforced", ledger=facts["ledger"], carried_by_the_narrative=facts["present"], appended_verbatim=facts["appended"], agents=",".join(facts["agents"]) or "none", false_cut_off_sentences_removed=false_cuts, report_chars=len(text))
     return text
+
+
+def finalize(raw: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any, scenario_report: Any, *, query: str) -> str:
+    """
+    The model's text to the finished report in ONE call: ``check_narrative`` then ``apply_code_law``. The retry (``resynthesize``) and every caller that is not the Chief of Staff use this; the Chief of Staff
+    drives the two steps itself so that the Code Law runs under ITS authority and is logged as its act. The output is the same either way (a test pins it).
+    """
+    return apply_code_law(check_narrative(raw, items, conflict_report, query=query), items, gaps, conflict_report, scenario_report)
 
 
 # ----------------------------------------------------------------------------------------------------------- verify and retry (ONE regeneration, asked for by the boardroom after the COO gate rejects)
@@ -967,6 +981,46 @@ async def resynthesize(run_id: Any, violations: Any) -> dict[str, Any] | None:
 
 
 # ----------------------------------------------------------------------------------------------------------- the entry points
+def gather(findings_snapshot: dict[str, Any], original_query: Any) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """STEP 1 of a synthesis, the gathering: (the question, the findings, the gaps) from ``SharedContext.get_all_findings()``. The findings are the specialists' COMPLETE answers (the clip, if any, is
+    decided later by per_finding_chars). Pure; never raises."""
+    items, gaps = contributions(findings_snapshot)
+    return (original_query.strip() if isinstance(original_query, str) else ""), items, gaps
+
+
+async def write_narrative(query: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None) -> tuple[str, str | None] | None:
+    """STEP 2, the narrative: ONE Sonnet call on the prompt this module builds (``_build_prompt``), as (the model's text, its stop_reason); None when the call failed or returned no text (the caller then uses the
+    labelled join). Only the error's TYPE is logged: its text and the question can carry request data. NEVER RAISES."""
+    try:
+        client = _get_client()
+        raw, stop = await asyncio.wait_for(asyncio.to_thread(_ask_model, _build_prompt(query, items, gaps, conflict_report), client), timeout=SYNTH_TIMEOUT_SECONDS + 5)
+    except Exception as exc:  # no key, a timeout, a 4xx/5xx
+        logger.warning("synthesizer: the model call failed (%s); returning the labelled join", type(exc).__name__)
+        return None
+    if not raw.strip():
+        logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
+        return None
+    return raw, stop
+
+
+def finish(text: str, stop: str | None, query: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], run_id: str, conflict_report: Any, scenario_report: Any) -> dict[str, Any]:
+    """STEP 4, the result: the finished report as the plan's ``synthesis`` dict. Adds the length note when the writer stopped at its cap and, with ENABLE_SYNTHESIS_RETRY on, remembers the run so the COO gate's
+    rejection can be answered by ONE regeneration (``resynthesize``). Pure apart from that one remembered entry."""
+    if stop == "max_tokens":
+        text = LENGTH_NOTE + "\n\n" + text
+    if retry_enabled():
+        _remember(run_id, query, items, gaps, conflict_report, scenario_report)  # for ONE regeneration, should the COO gate reject this memo (resynthesize)
+    return _result(text, "synthesized", items, gaps, run_id, 1, conflict_report, scenario_report)
+
+
+def fallback(status: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], run_id: str, llm_calls: int, conflict_report: Any = None, scenario_report: Any = None) -> dict[str, Any]:
+    """The result when no narrative was made: ``status`` "fallback_join" (the writer failed: the labelled join of the findings), "single_finding" (one voice, nothing to combine: no model call) or "no_findings".
+    The same dict ``synthesize`` has always returned for those cases. Pure."""
+    if status == "no_findings":
+        return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
+    return _result(labelled_join(items, gaps, conflict_report, scenario_report), status, items, gaps, run_id, llm_calls, conflict_report, scenario_report)
+
+
 async def synthesize(context: SharedContext, original_query: str, *, user_id: str | None = None, conflict_report: ConflictReport | None = None,
                      scenario_report: ScenarioReport | None = None) -> dict[str, Any]:
     """
@@ -977,36 +1031,29 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     (scenario_modeler.run_scenarios): code appends its "## Scenario Analysis" section, built from the report; the synthesizing model is not shown it and cannot change a number in it.
     ``user_id`` (when given) must be the user the context was made for: a context that belongs to anybody else raises ScopeError before anything is read. Never raises for a
     model failure; a bad ``context`` raises TypeError, as a programming error.
+
+    THE STEPS (since 1.43 the Chief of Staff drives them itself, see chief_of_staff._synthesize_as_chief_of_staff; this function runs the same steps for every other caller and returns the same dict):
+    gather -> (fallback | write_narrative -> finalize -> finish).
     """
     if not isinstance(context, SharedContext):
         raise TypeError("context must be a SharedContext")
     if user_id is not None and not context.belongs_to(user_id, context.orchestration_run_id):
         raise ScopeError("the shared context does not belong to this user")
-    query = original_query.strip() if isinstance(original_query, str) else ""
-    items, gaps = contributions(await context.get_all_findings())
+    query, items, gaps = gather(await context.get_all_findings(), original_query)
     run_id = context.orchestration_run_id
     if not items:
-        return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
+        return fallback("no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
     _log_findings(items)
     if cos_synthesis.enabled():  # printed (logger.info never reaches Render): the phase the Chief of Staff is in, and what it was given (numbers only)
         print("cos executive synthesis: on findings=%d chars_total=%d shown_each_up_to=%d constraints_in_ledger=%d" % (len(items), sum(len(i["answer"]) for i in items), per_finding_chars(len(items)), len(cos_synthesis.constraint_lines(items))), flush=True)
     if len(items) < MIN_FINDINGS_TO_SYNTHESIZE:  # one voice has nothing to be combined with: no model call, no tokens
-        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "single_finding", items, gaps, run_id, 0, conflict_report, scenario_report)
-    try:
-        client = _get_client()
-        raw, stop = await asyncio.wait_for(asyncio.to_thread(_ask_model, _build_prompt(query, items, gaps, conflict_report), client), timeout=SYNTH_TIMEOUT_SECONDS + 5)
-    except Exception as exc:  # no key, a timeout, a 4xx/5xx. Only the type is logged: the text can carry request data.
-        logger.warning("synthesizer: the model call failed (%s); returning the labelled join", type(exc).__name__)
-        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
-    if not raw.strip():
-        logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
-        return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
+        return fallback("single_finding", items, gaps, run_id, 0, conflict_report, scenario_report)
+    written = await write_narrative(query, items, gaps, conflict_report)
+    if written is None:
+        return fallback("fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
+    raw, stop = written
     text = finalize(raw, items, gaps, conflict_report, scenario_report, query=query)
-    if stop == "max_tokens":
-        text = LENGTH_NOTE + "\n\n" + text
-    if retry_enabled():
-        _remember(run_id, query, items, gaps, conflict_report, scenario_report)  # for ONE regeneration, should the COO gate reject this memo (resynthesize)
-    return _result(text, "synthesized", items, gaps, run_id, 1, conflict_report, scenario_report)
+    return finish(text, stop, query, items, gaps, run_id, conflict_report, scenario_report)
 
 
 async def synthesize_response(context: SharedContext, original_query: str) -> str:
