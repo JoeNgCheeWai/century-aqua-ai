@@ -145,6 +145,8 @@ services:
         value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "false"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_USER_AUTHORITY
+        value: "false"  # the COO AUDITS a boardroom report instead of blocking it: its findings are shown to the user as notes, the report waits as a recommendation and the user accepts, rejects or asks to refine (POST /api/boardroom/{id}/decision); the specialists acknowledge the Chief of Staff. A missing verdict, a code check, no report and a timeout still stop it. Memory, code and RAG approvals are unchanged (SYSTEM_MANUAL 8.18)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
@@ -322,6 +324,8 @@ services:
         value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "false"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_USER_AUTHORITY
+        value: "false"  # the COO AUDITS a boardroom report instead of blocking it: its findings are shown to the user as notes, the report waits as a recommendation and the user accepts, rejects or asks to refine (POST /api/boardroom/{id}/decision); the specialists acknowledge the Chief of Staff. A missing verdict, a code check, no report and a timeout still stop it. Memory, code and RAG approvals are unchanged (SYSTEM_MANUAL 8.18)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
