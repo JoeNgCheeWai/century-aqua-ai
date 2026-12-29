@@ -52,6 +52,7 @@ from typing import Any
 from app.agents import registry as live_registry
 from app.orchestration import boardroom_memory, orchestration_ledger
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
+from app.orchestration import cos_synthesis
 from app.orchestration.shared_context import (
     EXECUTOR, GAPS_KEY, RESERVED_PREFIX, ContextError, SharedContext, ends_abruptly, epistemic_tags, valid_key,
 )
@@ -321,14 +322,15 @@ async def _run_sub_task(task: dict, *, wave: int, upstream: list[tuple[str, str,
             return _record(task, FAILED, wave=wave, started=began, error=type(exc).__name__)
         if not isinstance(raw, str) or not raw.strip():
             return _record(task, FAILED, wave=wave, started=began, error="empty_answer")
-        cap = _token_cap(task) * CHARS_PER_TOKEN
+        plan_cap = _token_cap(task) * CHARS_PER_TOKEN
+        cap = cos_synthesis.answer_budget(plan_cap)  # ENABLE_COS_EXECUTIVE_SYNTHESIS: keep a finished answer up to the sub-task ceiling, not the plan's clip; the same number with the flag off
         clipped = len(raw) > cap
         # An answer that fits under the clip but sits within 10% of it AND stops mid-sentence was cut off somewhere (its own token limit, a provider stop) with no notice: say so, so the synthesizer is
         # not shown it as whole. Both conditions are needed: a complete answer can be long, and a short one can lack a full stop. The cap is the PLAN's (``max_output_tokens``); an agent's own larger limit is not visible here.
-        cut_short = not clipped and len(raw) >= cap * NEAR_CAP_FRACTION and ends_abruptly(raw)
+        cut_short = not clipped and len(raw) >= plan_cap * NEAR_CAP_FRACTION and ends_abruptly(raw)
         if clipped or cut_short:  # printed so Render shows it: this is the moment a finished answer is cut and flagged, and nothing said so (numbers and labels only, never text)
-            print("parallel_executor: sub-task %s (%s) wrote %d characters and %d were kept (cap %d tokens = %d characters); flagged %s"
-                  % (task["sub_task_id"], agent, len(raw), min(len(raw), cap), _token_cap(task), cap, "clipped by the cap (the specialist finished its answer; this is not its cut-off)" if clipped else "cut off (near the cap and stops mid-sentence)"), flush=True)
+            print("parallel_executor: sub-task %s (%s) wrote %d characters and %d were kept (cap %d tokens = %d characters%s); flagged %s"
+                  % (task["sub_task_id"], agent, len(raw), min(len(raw), cap), _token_cap(task), plan_cap, "" if cap == plan_cap else ", kept up to %d with ENABLE_COS_EXECUTIVE_SYNTHESIS" % cap, "clipped by the cap (the specialist finished its answer; this is not its cut-off)" if clipped else "cut off (near the cap and stops mid-sentence)"), flush=True)
         return _record(task, COMPLETED, wave=wave, started=began, output=raw[:cap] if clipped else raw, truncated=clipped or cut_short, clipped=clipped, full_chars=len(raw))
 
 

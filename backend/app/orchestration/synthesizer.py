@@ -50,7 +50,7 @@ from typing import Any
 from app.agents.model_tiers import tier_model
 from app.models.conflict import SEVERITIES, ConflictReport
 from app.models.scenario import ScenarioReport
-from app.orchestration import orchestration_ledger
+from app.orchestration import cos_synthesis, orchestration_ledger
 from app.orchestration.scenario_modeler import scenario_section
 from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, cites_sources, epistemic_tags, stated_confidence
 
@@ -273,7 +273,7 @@ def conflict_section(conflict_report: Any, items: list[dict[str, Any]] | None = 
 
 def per_finding_chars(count: int) -> int:
     """How many characters of ONE finding are shown, to the model and to the COO gate alike (one rule, so the two readers get the same text)."""
-    return min(MAX_FINDING_CHARS, MAX_TOTAL_FINDING_CHARS // max(1, count))
+    return min(cos_synthesis.answer_budget(MAX_FINDING_CHARS), cos_synthesis.total_budget(MAX_TOTAL_FINDING_CHARS) // max(1, count))  # ENABLE_COS_EXECUTIVE_SYNTHESIS raises both; the defaults with it off
 
 
 def finding_header(item: dict[str, Any], per_finding: int) -> str:
@@ -319,7 +319,7 @@ def _build_prompt(query: str, items: list[dict[str, Any]], gaps: list[dict[str, 
     blocks = [f"<<<FINDING from {finding_header(item, per_finding)}\n{_clean(item['answer'][:per_finding])}\nFINDING>>>" for item in items]
     missing = "\n".join(f"- {_label(str(g.get('agent')))} ({g.get('status')}): did not contribute" for g in gaps) or "- none"
     return (f"The CEO's question:\n<<<QUESTION\n{_clean(query[:MAX_QUERY_CHARS])}\nQUESTION>>>\n\nThe specialists' findings:\n" + "\n\n".join(blocks)
-            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report) + retry_block(violations) + "\n\n" + FINAL_REMINDER)
+            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report) + cos_synthesis.constraint_block(items) + retry_block(violations) + "\n\n" + FINAL_REMINDER)
 
 
 # ----------------------------------------------------------------------------------------------------------- the parts code writes
@@ -813,7 +813,7 @@ def _log_findings(items: list[dict[str, Any]]) -> None:
     """ONE printed line per finding: how long it is, how much of it the model is shown, and whether it carries the INCOMPLETE tag. Numbers and labels only, never text. Printed (not only logged) because
     logger.info never reaches Render. It settles, on the next run, whether a finding was cut by its specialist, by the executor's clip or only by this module's own budget. Never raises."""
     try:
-        per_finding = min(MAX_FINDING_CHARS, MAX_TOTAL_FINDING_CHARS // max(1, len(items)))
+        per_finding = per_finding_chars(len(items))
         for item in items:
             size = len(item["answer"])
             print("synthesizer finding: agent=%s chars=%d shown=%d incomplete=%s clipped=%s executor_clipped=%s full_chars=%d" % (item["agent"], size, min(size, per_finding), bool(item["truncated"]), size > per_finding or bool(item.get("executor_clipped")), bool(item.get("executor_clipped")), int(item.get("full_chars") or size)), flush=True)
@@ -829,9 +829,19 @@ def _findings_by_agent(items: list[dict[str, Any]]) -> dict[str, str]:
     return {agent: "\n\n".join(answers) for agent, answers in joined.items()}
 
 # ----------------------------------------------------------------------------------------------------------- the model call
+def system_prompt() -> str:
+    """The synthesizer's system prompt. With ENABLE_COS_EXECUTIVE_SYNTHESIS on, the Chief of Staff's executive framing (cos_synthesis.EXECUTIVE_PERSONA) is inserted AFTER the role definition and rules R1 to R5, which stay first;
+    with it off, exactly ``_SYSTEM``. Pure."""
+    if not cos_synthesis.enabled():
+        return _SYSTEM
+    marker = "You are the synthesizer for an aquaculture company"
+    at = _SYSTEM.find(marker)
+    return _SYSTEM if at < 0 else _SYSTEM[:at] + cos_synthesis.EXECUTIVE_PERSONA + _SYSTEM[at:]
+
+
 def _ask_model(prompt: str, client: Any) -> tuple[str, str | None]:
     """ONE Sonnet call -> (text, stop_reason). RAISES on an API error (the caller falls back to the labelled join)."""
-    params: dict[str, Any] = {"model": tier_model(SYNTH_TIER), "max_tokens": SYNTH_MAX_TOKENS, "system": _SYSTEM, "messages": [{"role": "user", "content": prompt}]}
+    params: dict[str, Any] = {"model": tier_model(SYNTH_TIER), "max_tokens": SYNTH_MAX_TOKENS, "system": system_prompt(), "messages": [{"role": "user", "content": prompt}]}
     try:
         from app.orchestration.llm_executor import thinking_for  # the measured, per-model thinking setting (a wrong value is a 400)
 
@@ -936,6 +946,8 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     if not items:
         return _result("No specialist produced a finding for this request, so there is nothing to synthesize.\n\n" + DEFAULT_REVIEW_LINE, "no_findings", items, gaps, run_id, 0, conflict_report, scenario_report)
     _log_findings(items)
+    if cos_synthesis.enabled():  # printed (logger.info never reaches Render): the phase the Chief of Staff is in, and what it was given (numbers only)
+        print("cos executive synthesis: on findings=%d chars_total=%d shown_each_up_to=%d constraints_in_ledger=%d" % (len(items), sum(len(i["answer"]) for i in items), per_finding_chars(len(items)), len(cos_synthesis.constraint_lines(items))), flush=True)
     if len(items) < MIN_FINDINGS_TO_SYNTHESIZE:  # one voice has nothing to be combined with: no model call, no tokens
         return _result(labelled_join(items, gaps, conflict_report, scenario_report), "single_finding", items, gaps, run_id, 0, conflict_report, scenario_report)
     try:

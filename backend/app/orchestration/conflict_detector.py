@@ -34,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from typing import Any
 
+from app.orchestration import cos_synthesis
 from app.agents import specialist_debug
 from app.agents.model_tiers import tier_model
 from app.models.conflict import CLAIM_TYPES, SEVERITIES, Claim, Conflict, ConflictReport
@@ -213,7 +214,7 @@ def extract_claims(agent_response: str, agent_role: str, *, client: Any = None) 
     text = strip_boilerplate(agent_response) if isinstance(agent_response, str) else ""
     if not text or not role:  # an answer that is only a footer or a notice has nothing to extract: no model call
         return []
-    prompt = f"The specialist's role: {_clean(role.upper())}\nThe specialist's answer:\n<<<ANSWER\n{_clean(text[:MAX_RESPONSE_CHARS])}\nANSWER>>>"
+    prompt = f"The specialist's role: {_clean(role.upper())}\nThe specialist's answer:\n<<<ANSWER\n{_clean(text[:cos_synthesis.answer_budget(MAX_RESPONSE_CHARS)])}\nANSWER>>>"
     data = _parse_json(_ask(_EXTRACT_SYSTEM, prompt, extract_max_tokens(), client or _get_client(), call=f"extract-claims:{role}"))
     entries = data.get("claims") if isinstance(data, dict) else None
     if not isinstance(entries, list):
