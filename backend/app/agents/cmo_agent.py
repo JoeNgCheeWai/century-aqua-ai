@@ -39,7 +39,7 @@ from app.agents.cao_reasoning import STRUCTURED_CHAT_REPLY_CHARS, load_json_obje
 from app.agents.chat_reply import vetted_chat_reply
 from app.agents.cmo_authorization import audit_summary, normalize_authorization_request
 from app.agents.model_tiers import resolve_model
-from app.orchestration import boardroom_memory, internal_knowledge, novelty_protocol, strategic_layer, tone_adjuster
+from app.orchestration import authority, boardroom_memory, internal_knowledge, novelty_protocol, strategic_layer, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.governance import audit as audit_module
 from app.governance import strategy_store
@@ -329,6 +329,7 @@ async def get_cmo_result(
     system = await internal_knowledge.with_internal_context(system, query, AGENT_ID, user_tier, is_report=not images)
     system, boardroom_read = await boardroom_memory.with_notes(system, query, AGENT_ID, user_id=user_id, sources=sources, chunks=kb_chunks, audit=audit and not memory)  # BOARDROOM MEMORY READ (orchestration/boardroom_memory.py; ships OFF: ENABLE_BOARDROOM_MEMORY_READ): only for a boardroom sub-task (the executor set a Tier 4 tier) that is not a cross-check, AFTER the cached prefix: read-only recalled notes with their confidence and the learned source-reliability caution. Unchanged otherwise. Never raises.
     system, novelty = novelty_protocol.with_novelty(system, query, AGENT_ID, retrieved={"ran": use_rag, "sources": sources, "chunks": kb_chunks}, user_tier=user_tier if boardroom_read is None else boardroom_memory.current_tier(), memory=memory or (boardroom_read is not None and boardroom_read.episodic_allowed), predictions_offered=False, internal_call=not audit)  # NOVELTY PROTOCOL (orchestration/novelty_protocol.py; ships OFF: ENABLE_NOVELTY_PROTOCOL): for a frontier question the library barely covers, a block AFTER the cached prefix; unchanged otherwise (a cross-check, audit off, never gets it). Never raises.
+    system = authority.with_reporting_line(system, AGENT_ID, audit=audit)  # AUTHORITY LAYER (orchestration/authority.py; ships OFF: ENABLE_USER_AUTHORITY): for a boardroom sub-task the reporting line, AFTER the cached prefix; unchanged otherwise. Never raises.
     system = llm_cache.cacheable(system, BASE_SYSTEM_PROMPT)  # Anthropic's native prompt cache: the constitution + role prompt carry the marker;
     # RAG excerpts, recalled memory and facts come AFTER it in their own block, so they never break the cached prefix.
 

@@ -61,7 +61,7 @@ from pydantic import BaseModel, Field
 from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
-from app.orchestration import cos_synthesis, synthesizer
+from app.orchestration import authority, cos_synthesis, synthesizer
 from app.orchestration import orchestration_ledger as cost_ledger
 from app.orchestration.auto_approval_rules import AutoApprovalRules
 from app.orchestration.auto_approval_rules import enabled as auto_approval_enabled
@@ -89,6 +89,10 @@ PENDING_NOTE = "Report is awaiting CEO review."
 FAILED_GENERIC = "The boardroom session could not produce a report. No report was delivered."
 QUEUED, RUNNING, PENDING_APPROVAL, APPROVED, DELIVERED, FAILED = "queued", "running", "pending_approval", "approved", "delivered", "failed"
 ACTIVE = (QUEUED, RUNNING)
+USER_REJECTED, REFINEMENT_REQUESTED = "rejected_by_user", "refinement_requested"  # the user's decisions on a recommendation (ENABLE_USER_AUTHORITY)
+DECISION_ACTION = "boardroom_user_decision"
+MISSING_USER_ID = {"error": "missing_user_id", "message": "Send the job owner's user_id in the X-User-Id HTTP header, not in the request body."}  # the 400 body of /decision when the header is absent: a developer's first instinct is the body, which is ignored
+RECOMMENDATION_PENDING_NOTE = "This is a recommendation, not a decision. Read it with the COO audit notes, then accept, reject or ask for refinement."
 RELEASED = (APPROVED, DELIVERED)  # the two states in which the report is the owner's to read
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -111,6 +115,9 @@ class Job:
     audit_id: int | None = None
     approved_by: str | None = None
     approved_at: str | None = None
+    audit_notes: dict[str, Any] | None = None  # ENABLE_USER_AUTHORITY: the COO's audit as the user reads it (None when the switch is off or no usable verdict)
+    decision: str | None = None  # the user's decision on the recommendation, once made
+    decided_at: str | None = None
     tier: str = "internal"  # the CALLER's tier: it alone decides whether our CEO must release the report. The DEFAULT is the held one, so a Job made without a tier fails closed
 
 
@@ -473,6 +480,18 @@ async def _session(job: Job) -> None:
         parallel, report, gate = out
         gate, report = await _apply_auto_approval(job, gate, report)  # a no-op unless ENABLE_GATE_AUTO_APPROVAL is on and the COO model rejected with violations
         job.gate, job.token_count, job.draft_report = gate, token_count(job.query, parallel, report, gate), report  # the draft is for the CEO's eyes only
+        if authority.enabled():  # TRACK B (a deliverable for the user): the COO audits, the user decides
+            if authority.is_hard_stop(gate):  # no verdict, or a code check failed: nothing sound to put in front of the user
+                authority.say("hard stop", status=gate.get("status"), decided_by=gate.get("decided_by"), job=job.job_id)
+                await _fail(job, FAILED_GENERIC, details={"reason": f"quality_gate_{gate['status']}", "elapsed_seconds": _elapsed(began)})
+                return
+            job.audit_notes = authority.audit_notes(gate)
+            job.draft_report = authority.recommendation_text(report, job.audit_notes)  # the user reads a RECOMMENDATION with the COO's notes, never a bare report
+            authority.say("coo audited, user decides", audit=(job.audit_notes or {}).get("status"), notes=(job.audit_notes or {}).get("note_count"), blocked=False, job=job.job_id)
+            job.status, job.finished_at = PENDING_APPROVAL, _now()
+            await _finish(job, {"reason": "awaiting_user_decision", "elapsed_seconds": _elapsed(began), "audit_status": (job.audit_notes or {}).get("status"), "audit_note_count": (job.audit_notes or {}).get("note_count"), **_auto_flag(gate)})
+            await _decision(job, AWAITING_ACTION)
+            return
         if gate["status"] != "passed":  # fail closed: a rejection or no verdict never reaches the CEO as a deliverable
             await _fail(job, FAILED_GENERIC, details={"reason": f"quality_gate_{gate['status']}", "elapsed_seconds": _elapsed(began)})
             return
@@ -579,7 +598,13 @@ def _view(job: Job, *, ceo: bool) -> dict[str, Any]:
     out: dict[str, Any] = {"job_id": job.job_id, "status": job.status, "final_report": job.final_report if job.status in RELEASED else None, "audit_id": job.audit_id,
                            "created_at": job.created_at, "started_at": job.started_at, "finished_at": job.finished_at}
     if job.status == PENDING_APPROVAL:
-        out["note"] = PENDING_NOTE
+        out["note"] = RECOMMENDATION_PENDING_NOTE if (authority.enabled() and job.audit_notes is not None) else PENDING_NOTE
+    if authority.enabled() and job.audit_notes is not None:
+        out["audit_notes"] = job.audit_notes  # the COO's findings, transparent to the user
+        if job.status in (PENDING_APPROVAL, USER_REJECTED, REFINEMENT_REQUESTED):
+            out["recommendation"] = job.draft_report  # the user reads it BEFORE deciding
+        if job.decision:
+            out["decision"], out["decided_at"] = job.decision, job.decided_at
     if job.status == FAILED:
         out["error"] = job.error
     if job.status == APPROVED:
@@ -630,6 +655,45 @@ async def boardroom_status(job_id: str, x_internal_boardroom_key: str | None = H
     if job.user_id != owner:  # another user's job looks exactly like one that does not exist
         raise HTTPException(status_code=404, detail="No such boardroom job.")
     return _view(job, ceo=False)
+
+
+class DecisionRequest(BaseModel):
+    decision: str = Field(..., min_length=1, max_length=16)  # accept | reject | refine
+    comment: str | None = Field(default=None, max_length=1000)  # the user's own words; kept as a LENGTH in the audit row, never the text
+
+
+@router.post("/api/boardroom/{job_id}/decision")
+async def decide_boardroom(job_id: str, request: DecisionRequest, x_internal_boardroom_key: str | None = Header(default=None), x_user_id: str | None = Header(default=None)):
+    """
+    THE USER'S DECISION on a recommendation (ENABLE_USER_AUTHORITY; 404 with the switch off, so nothing is exposed that is not live). The owner (the Boardroom key plus X-User-Id) says ``accept`` (the
+    recommendation is released as the final report), ``reject`` (closed; no report is released) or ``refine`` (recorded as a request: nothing is rerun here). Only a job in pending_approval can be decided,
+    once (409 otherwise), and only by the user it was made for (another user's job looks like one that does not exist). Audited: ids, the decision and the audit status, never the report or the comment. A missing X-User-Id is a 400 whose body says to send it in the header, not the body (MISSING_USER_ID); a wrong or unknown owner is still a 404.
+    """
+    if not authority.enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    require_boardroom_key(x_internal_boardroom_key)  # the key first: a caller without it learns nothing, not even what header to send
+    if not x_user_id:
+        raise HTTPException(status_code=400, detail=dict(MISSING_USER_ID))  # only an ABSENT header: a malformed one still gets require_actor's answer below, and a WRONG owner is still a 404
+    owner = require_actor(x_user_id, "X-User-Id", required=True)
+    job = _job_or_404(job_id)
+    if job.user_id != owner:
+        raise HTTPException(status_code=404, detail="No such boardroom job.")
+    choice = authority.validate_decision(request.decision)
+    if choice is None:
+        raise HTTPException(status_code=422, detail="decision must be accept, reject or refine.")
+    if job.status != PENDING_APPROVAL or not job.draft_report or job.audit_notes is None:
+        raise HTTPException(status_code=409, detail=f"The job is {job.status}; only a recommendation in {PENDING_APPROVAL} can be decided.")
+    job.decided_at = _now()  # no await between the check and the change: two decisions cannot both pass
+    if choice == "accept":
+        job.status, job.final_report, job.decision, job.approved_by, job.approved_at = APPROVED, job.draft_report, authority.ACCEPTED, owner, job.decided_at
+    elif choice == "reject":
+        job.status, job.decision, job.final_report = USER_REJECTED, authority.REJECTED, None
+    else:
+        job.status, job.decision, job.final_report = REFINEMENT_REQUESTED, authority.REFINE_REQUESTED, None
+    authority.say("user decided", decision=choice, audit=(job.audit_notes or {}).get("status"), notes=(job.audit_notes or {}).get("note_count"), job=job.job_id)
+    audit_id = await _audit(DECISION_ACTION, owner, job.job_id, {"job_id": job.job_id, "user_id": job.user_id, "decision": choice, "status": job.status, "audit_status": (job.audit_notes or {}).get("status"),
+                                                                  "audit_note_count": (job.audit_notes or {}).get("note_count"), "comment_chars": len(request.comment or ""), "session_audit_id": job.audit_id})
+    return {"job_id": job.job_id, "status": job.status, "decision": job.decision, "decided_at": job.decided_at, "final_report": job.final_report, "decision_audit_id": audit_id}
 
 
 @router.post("/api/boardroom/{job_id}/approve")
