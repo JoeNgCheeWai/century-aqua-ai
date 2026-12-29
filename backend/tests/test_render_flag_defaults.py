@@ -5,7 +5,7 @@ THE FLAG DEFAULTS IN render.yaml (SYSTEM_MANUAL 8.19): the owner's core boardroo
 
 No network. PROVEN: the file is valid YAML; each core flag is "true" on BOTH web services (the two stay identical, as tests/test_render_yaml.py requires) and appears nowhere on the cron job; each optional
 flag is still "false"; no variable was added, removed or renamed by the change (the flag names are the ones the code reads); the file is pure CRLF; the comment block names every core and optional flag; a
-flag that is not in the file on this branch (ENABLE_DETERMINISTIC_SYNTHESIS) is not invented. NOT PROVEN: what Render does with the file (the Blueprint sync is Render's).
+the Code Law flag (ENABLE_DETERMINISTIC_SYNTHESIS, merged in 1.42) is "true" on both services and appears exactly once in each. NOT PROVEN: what Render does with the file (the Blueprint sync is Render's).
 """
 
 import re
@@ -23,7 +23,7 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None
 
-CORE_TRUE = ("ENABLE_NOVELTY_PROTOCOL", "ENABLE_BOARDROOM_MEMORY_READ", "ENABLE_COS_EXECUTIVE_SYNTHESIS", "ENABLE_SYNTHESIS_RETRY", "ENABLE_USER_AUTHORITY", "ENABLE_CONFLICT_DETECTION",
+CORE_TRUE = ("ENABLE_NOVELTY_PROTOCOL", "ENABLE_BOARDROOM_MEMORY_READ", "ENABLE_COS_EXECUTIVE_SYNTHESIS", "ENABLE_SYNTHESIS_RETRY", "ENABLE_DETERMINISTIC_SYNTHESIS", "ENABLE_USER_AUTHORITY", "ENABLE_CONFLICT_DETECTION",
              "ENABLE_STRATEGIC_LAYER", "ENABLE_SCENARIO_MODELING", "ENABLE_CLAUDE_ROUTING", "ENABLE_CONSCIOUS_LAYER", "ENABLE_ORCHESTRATION_COST_TRACKING")
 OPTIONAL_FALSE = ("ENABLE_GATE_AUTO_APPROVAL", "ENABLE_DEEPAQUA_STUDIO", "ENABLE_DOC_AUTOMATOR", "ENABLE_QWEN_ROUTING")
 
@@ -77,8 +77,10 @@ class TheFlagDefaultsTests(unittest.TestCase):
                 if var["key"] in CORE_TRUE:
                     self.assertIsInstance(var["value"], str, var["key"])  # Render env values are strings: an unquoted true would parse as a bool
 
-    def test_a_flag_that_is_not_on_this_branch_is_not_invented(self):
-        self.assertEqual(self.raw.count("key: ENABLE_DETERMINISTIC_SYNTHESIS"), 0)
+    def test_the_code_law_flag_is_declared_once_per_web_service_and_is_true_since_its_branch_merged(self):
+        self.assertEqual(self.raw.count("key: ENABLE_DETERMINISTIC_SYNTHESIS"), 2)  # production and staging, never the cron job
+        for service in self.web:
+            self.assertEqual(self.env(service)["ENABLE_DETERMINISTIC_SYNTHESIS"], "true", service["name"])
 
     def test_the_comment_block_names_every_core_and_optional_flag(self):
         block = self.raw.split("TIER 4 BOARDROOM AND GOVERNANCE FLAGS", 1)[1].split("- key:", 1)[0]

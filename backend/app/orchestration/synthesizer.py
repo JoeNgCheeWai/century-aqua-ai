@@ -50,7 +50,7 @@ from typing import Any
 from app.agents.model_tiers import tier_model
 from app.models.conflict import SEVERITIES, ConflictReport
 from app.models.scenario import ScenarioReport
-from app.orchestration import cos_synthesis, orchestration_ledger
+from app.orchestration import cos_deterministic, cos_synthesis, orchestration_ledger
 from app.orchestration.scenario_modeler import scenario_section
 from app.orchestration.shared_context import EXECUTOR, GAPS_KEY, ScopeError, SharedContext, cites_sources, epistemic_tags, stated_confidence
 
@@ -323,12 +323,23 @@ def retry_block(violations: Any) -> str:
             + "\n".join(lines) + "\nREVIEW>>>")
 
 
+def cut_off_rule(items: list[dict[str, Any]]) -> str:
+    """With ENABLE_DETERMINISTIC_SYNTHESIS on, ONE line after the findings that says which specialists' answers were cut off and that no other may be called truncated, cut off or incomplete ('' with it off: the
+    default prompt is unchanged). Names agents only. Pure."""
+    if not cos_deterministic.enabled():
+        return ""
+    cut = sorted({_label(str(i["agent"])) for i in items if i.get("truncated")})
+    whole = sorted({_label(str(i["agent"])) for i in items} - set(cut))
+    return ("\n\nCUT-OFF STATUS (set by code): " + ("answers cut off: " + ", ".join(cut) + ". " if cut else "no answer was cut off. ")
+            + ("Complete answers: " + ", ".join(whole) + ". NEVER write truncated, cut off, incomplete, stops mid-sentence or any such claim about a complete answer." if whole else ""))
+
+
 def _build_prompt(query: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any = None, violations: Any = None) -> str:
     per_finding = per_finding_chars(len(items))
     blocks = [f"<<<FINDING from {finding_header(item, per_finding)}\n{_clean(item['answer'][:per_finding])}\nFINDING>>>" for item in items]
     missing = "\n".join(f"- {_label(str(g.get('agent')))} ({g.get('status')}): did not contribute" for g in gaps) or "- none"
     return (f"The CEO's question:\n<<<QUESTION\n{_clean(query[:MAX_QUERY_CHARS])}\nQUESTION>>>\n\nThe specialists' findings:\n" + "\n\n".join(blocks)
-            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report) + cos_synthesis.constraint_block(items) + retry_block(violations) + "\n\n" + FINAL_REMINDER)
+            + f"\n\nSpecialists that did not contribute:\n{missing}" + _conflict_block(conflict_report) + cos_synthesis.constraint_block(items) + cut_off_rule(items) + retry_block(violations) + "\n\n" + FINAL_REMINDER)
 
 
 # ----------------------------------------------------------------------------------------------------------- the parts code writes
@@ -880,6 +891,26 @@ def _result(text: str, status: str, items: list[dict[str, Any]], gaps: list[dict
     }
 
 
+def finalize(raw: str, items: list[dict[str, Any]], gaps: list[dict[str, Any]], conflict_report: Any, scenario_report: Any, *, query: str) -> str:
+    """
+    The model's text to the finished report, ONE path for the first memo and for the retry: the attribution checks, the code-written sections (assemble), then, with ENABLE_DETERMINISTIC_SYNTHESIS on, THE CODE LAW
+    (cos_deterministic): sentences that say a specialist's answer was cut off when its finding is not flagged are removed, and every constraint the specialists stated that the report does not carry is appended
+    word for word. Printed (counts only) as ``cos cognitive synthesis: ...``. With the switch off this is exactly the two lines it replaces. The Code Law never raises: on any error the report is as it was.
+    """
+    raw = validate_and_correct_attributions(raw, _findings_by_agent(items), sources=[query, _conflict_block(conflict_report), *(_tag_line(i["epistemic"]) for i in items)])  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
+    if not cos_deterministic.enabled():
+        return assemble(raw, items, gaps, conflict_report, scenario_report)
+    cos_deterministic.say("narrative generated, applying deterministic constraint enforcement...", findings=len(items), narrative_chars=len(raw))
+    raw, false_cuts = cos_deterministic.remove_false_cut_off_claims(raw, items, _drop_sentences)
+    text = assemble(raw, items, gaps, conflict_report, scenario_report)
+    text, facts = cos_deterministic.enforce_constraints(text, items)
+    if facts is None:
+        cos_deterministic.say("constraint enforcement skipped", reason="no report or an error")
+    else:
+        cos_deterministic.say("constraints enforced", ledger=facts["ledger"], carried_by_the_narrative=facts["present"], appended_verbatim=facts["appended"], agents=",".join(facts["agents"]) or "none", false_cut_off_sentences_removed=false_cuts, report_chars=len(text))
+    return text
+
+
 # ----------------------------------------------------------------------------------------------------------- verify and retry (ONE regeneration, asked for by the boardroom after the COO gate rejects)
 RETRY_ENV = "ENABLE_SYNTHESIS_RETRY"
 _remembered: "collections.OrderedDict[str, dict[str, Any]]" = collections.OrderedDict()  # run id -> what a regeneration needs. In memory, bounded, and a run's entry is USED ONCE
@@ -924,8 +955,7 @@ async def resynthesize(run_id: Any, violations: Any) -> dict[str, Any] | None:
         if not raw.strip():
             logger.warning("synthesizer: the retry returned no text (stop_reason=%s); the first memo stands", stop)
             return None
-        raw = validate_and_correct_attributions(raw, _findings_by_agent(entry["items"]), sources=[entry["query"], _conflict_block(entry["conflict_report"]), *(_tag_line(i["epistemic"]) for i in entry["items"])])
-        text = assemble(raw, entry["items"], entry["gaps"], entry["conflict_report"], entry["scenario_report"])
+        text = finalize(raw, entry["items"], entry["gaps"], entry["conflict_report"], entry["scenario_report"], query=entry["query"])
         if stop == "max_tokens":
             text = LENGTH_NOTE + "\n\n" + text
         if entry["suffix"]:
@@ -971,8 +1001,7 @@ async def synthesize(context: SharedContext, original_query: str, *, user_id: st
     if not raw.strip():
         logger.warning("synthesizer: the model returned no text (stop_reason=%s); returning the labelled join", stop)
         return _result(labelled_join(items, gaps, conflict_report, scenario_report), "fallback_join", items, gaps, run_id, 1, conflict_report, scenario_report)
-    raw = validate_and_correct_attributions(raw, _findings_by_agent(items), sources=[query, _conflict_block(conflict_report), *(_tag_line(i["epistemic"]) for i in items)])  # CODE checks the MODEL's text before code adds its own sections (those come from the tags and the detector, never from the model)
-    text = assemble(raw, items, gaps, conflict_report, scenario_report)
+    text = finalize(raw, items, gaps, conflict_report, scenario_report, query=query)
     if stop == "max_tokens":
         text = LENGTH_NOTE + "\n\n" + text
     if retry_enabled():

@@ -132,6 +132,7 @@ services:
       #   CORE ("true"): the boardroom and its governance layer, switched on together because they are designed to run together.
       #     ENABLE_NOVELTY_PROTOCOL, ENABLE_BOARDROOM_MEMORY_READ     what the specialists are told and may read (no model call of their own).
       #     ENABLE_COS_EXECUTIVE_SYNTHESIS, ENABLE_SYNTHESIS_RETRY    the Chief of Staff writes from the complete answers (more input tokens); a COO-rejected memo is written once more (one Sonnet call and one gate call).
+      #     ENABLE_DETERMINISTIC_SYNTHESIS                             code appends, word for word, every constraint the narrative did not carry and removes a false "answer was cut off" claim (no model call, no cost).
       #     ENABLE_USER_AUTHORITY                                      the COO audits, the user decides (POST /api/boardroom/{id}/decision). A subscriber now WAITS for a decision instead of receiving the report at once.
       #     ENABLE_CONFLICT_DETECTION, ENABLE_STRATEGIC_LAYER, ENABLE_SCENARIO_MODELING, ENABLE_CONSCIOUS_LAYER     Haiku or Sonnet calls per session or message (cost).
       #     ENABLE_ORCHESTRATION_COST_TRACKING                         the per-run ledger and an audit row per plan, AND the pre-launch budget check: a session estimated over BOARDROOM_MAX_COST is refused with HTTP 402.
@@ -154,6 +155,8 @@ services:
         value: "true"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "true"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_DETERMINISTIC_SYNTHESIS
+        value: "true"  # CODE guarantees the memo's constraints: every legal, licensing, notification, compliance or qualification sentence the specialists stated that the narrative did not carry is appended word for word under a mandatory-constraints heading; a false "answer was cut off" claim is removed from the memo and the Safety Review. No model call (SYSTEM_MANUAL 8.17)
       - key: ENABLE_USER_AUTHORITY
         value: "true"  # the COO AUDITS a boardroom report instead of blocking it: its findings are shown to the user as notes, the report waits as a recommendation and the user accepts, rejects or asks to refine (POST /api/boardroom/{id}/decision); the specialists acknowledge the Chief of Staff. A missing verdict, a code check, no report and a timeout still stop it. Memory, code and RAG approvals are unchanged (SYSTEM_MANUAL 8.18)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
@@ -320,6 +323,7 @@ services:
       #   CORE ("true"): the boardroom and its governance layer, switched on together because they are designed to run together.
       #     ENABLE_NOVELTY_PROTOCOL, ENABLE_BOARDROOM_MEMORY_READ     what the specialists are told and may read (no model call of their own).
       #     ENABLE_COS_EXECUTIVE_SYNTHESIS, ENABLE_SYNTHESIS_RETRY    the Chief of Staff writes from the complete answers (more input tokens); a COO-rejected memo is written once more (one Sonnet call and one gate call).
+      #     ENABLE_DETERMINISTIC_SYNTHESIS                             code appends, word for word, every constraint the narrative did not carry and removes a false "answer was cut off" claim (no model call, no cost).
       #     ENABLE_USER_AUTHORITY                                      the COO audits, the user decides (POST /api/boardroom/{id}/decision). A subscriber now WAITS for a decision instead of receiving the report at once.
       #     ENABLE_CONFLICT_DETECTION, ENABLE_STRATEGIC_LAYER, ENABLE_SCENARIO_MODELING, ENABLE_CONSCIOUS_LAYER     Haiku or Sonnet calls per session or message (cost).
       #     ENABLE_ORCHESTRATION_COST_TRACKING                         the per-run ledger and an audit row per plan, AND the pre-launch budget check: a session estimated over BOARDROOM_MAX_COST is refused with HTTP 402.
@@ -342,6 +346,8 @@ services:
         value: "true"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "true"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_DETERMINISTIC_SYNTHESIS
+        value: "true"  # CODE guarantees the memo's constraints: every legal, licensing, notification, compliance or qualification sentence the specialists stated that the narrative did not carry is appended word for word under a mandatory-constraints heading; a false "answer was cut off" claim is removed from the memo and the Safety Review. No model call (SYSTEM_MANUAL 8.17)
       - key: ENABLE_USER_AUTHORITY
         value: "true"  # the COO AUDITS a boardroom report instead of blocking it: its findings are shown to the user as notes, the report waits as a recommendation and the user accepts, rejects or asks to refine (POST /api/boardroom/{id}/decision); the specialists acknowledge the Chief of Staff. A missing verdict, a code check, no report and a timeout still stop it. Memory, code and RAG approvals are unchanged (SYSTEM_MANUAL 8.18)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed

@@ -21,12 +21,14 @@ import os
 import re
 from typing import Any
 
+from app.orchestration import cos_deterministic
+
 ENABLE_ENV = "ENABLE_COS_EXECUTIVE_SYNTHESIS"
 FULL_ANSWER_CHARS = 24000  # one finding: parallel_executor.MAX_OUTPUT_TOKENS_CEILING (6,000 tokens) x 4 characters, the most a sub-task may keep
 FULL_TOTAL_CHARS = 120000  # five findings of FULL_ANSWER_CHARS (about 30,000 input tokens in one Sonnet call)
 OLD_IDENTITY = "You are the synthesizer for an aquaculture company's AI executive team."  # the first sentence of the synthesizer's own role text (synthesizer._SYSTEM)
 COS_IDENTITY = "You are the Chief of Staff of an aquaculture company's AI executive team, and this report is your own."  # with the flag on it replaces the line above
-MAX_CONSTRAINTS = 12
+MAX_CONSTRAINTS = cos_deterministic.MAX_ENFORCED  # the ledger and the enforcement are the same list
 MAX_CONSTRAINT_CHARS = 300
 
 
@@ -52,31 +54,12 @@ state where the findings settle a conflict or a dependency and say plainly where
 
 """
 
-_CONSTRAINT = re.compile(r"(?i)\b(?:legal(?:ly)?|licen[cs]\w*|permit\w*|notifiab\w*|notif(?:y|ication)\w*|regulat\w*|statut\w*|complian\w*|mandatory|prohibit\w*|obligation\w*)")
-_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
-_MARKUP = re.compile(r"[*_#`>|]+")
 
 
 def constraint_lines(items: Any) -> list[str]:
-    """One line per sentence, in the findings, that states a legal, licensing, notification or compliance duty: "- CAO: <sentence>". Deterministic text matching: it finds the sentence, it does not judge it. At most
-    MAX_CONSTRAINTS, each at most MAX_CONSTRAINT_CHARS, each sentence once. Pure; never raises."""
-    out: list[str] = []
-    seen: set[str] = set()
-    try:
-        for item in items if isinstance(items, list) else []:
-            agent = str(item.get("agent") or "").upper()
-            for piece in _SENTENCE.split(str(item.get("answer") or "")):
-                text = " ".join(_MARKUP.sub(" ", piece).split())
-                key = text.lower()
-                if len(text) < 25 or key in seen or not _CONSTRAINT.search(text):
-                    continue
-                seen.add(key)
-                out.append(f"- {agent}: {text[:MAX_CONSTRAINT_CHARS]}")
-                if len(out) >= MAX_CONSTRAINTS:
-                    return out
-    except Exception:
-        return out
-    return out
+    """One line per constraint in the findings, "- CAO: <sentence>" (at most MAX_CONSTRAINTS, each at most MAX_CONSTRAINT_CHARS): the prompt's ledger. The SAME sentences, in the same order, that the Code Law
+    (cos_deterministic) enforces: legal, licensing, notification and compliance duties, and qualification duties ("need a qualified veterinarian"), each specialist served in turn. Pure; never raises."""
+    return [f"- {agent}: {text[:MAX_CONSTRAINT_CHARS]}" for agent, text in cos_deterministic.candidates(items)[:MAX_CONSTRAINTS]]
 
 
 def constraint_block(items: Any) -> str:
