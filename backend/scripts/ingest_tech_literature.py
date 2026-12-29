@@ -69,12 +69,12 @@ DEFAULT_DOMAIN = "llm_orchestration"  # the generic LLM bucket, for a paper no r
 
 # What --domain searches arXiv for (the hardcoded sources are always included, then filtered by domain like everything else).
 DOMAIN_ARXIV_QUERIES = {
-    "multi_agent_systems": 'abs:"multi-agent" OR abs:"agent coordination" OR abs:"LLM agents"',
-    "cyber_defense": 'abs:"cyber defense" OR abs:"prompt injection" OR abs:"LLM security" OR abs:"adversarial attack"',
-    "rag": 'abs:"retrieval-augmented" OR abs:"RAG" OR abs:"dense retrieval"',
-    "llm_orchestration": 'abs:"LLM orchestration" OR abs:"tool use" OR abs:"agent workflow"',
+    "multi_agent_systems": 'abs:"multi-agent" OR abs:"agent coordination" OR abs:"LLM agents" OR abs:"agentic" OR abs:"agent communication"',
+    "cyber_defense": 'abs:"cyber defense" OR abs:"prompt injection" OR abs:"LLM security" OR abs:"adversarial attack" OR abs:"IoT security" OR abs:"intrusion detection"',
+    "rag": 'abs:"retrieval-augmented" OR abs:"retrieval augmented generation" OR abs:"dense retrieval" OR abs:"reranking" OR abs:"hybrid search"',
+    "llm_orchestration": 'abs:"LLM orchestration" OR abs:"agent orchestration" OR abs:"tool use" OR abs:"agent workflow" OR abs:"multi-agent orchestration"',
     "ai_safety": 'abs:"AI safety" OR abs:"alignment" OR abs:"red teaming"',
-    "aquaculture_tech": 'abs:"aquaculture" OR abs:"fish farming" OR abs:"precision aquaculture"',
+    "aquaculture_tech": 'abs:"aquaculture" OR abs:"fish farming" OR abs:"precision aquaculture" OR abs:"smart agriculture" OR abs:"precision agriculture"',
 }
 
 # (label, regex) per domain, matched on the lower-cased title + abstract/description. The labels become the vector's relevance_tags.

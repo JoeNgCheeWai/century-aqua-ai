@@ -15,6 +15,10 @@ Run standalone (from backend/):
 Or import run_fetch_domain(MICROBIOLOGY, ...) from an orchestrator (scheduled_10day_fetch.py does this,
 with a shared time budget across all three domains).
 
+
+DOMAIN KEY (Sprint 2): the ``domain`` tag is now a key of app/orchestration/domain_registry.py (fish_health), not the private label it carried before (fish_microbiology), so a paper this script
+ingests is counted, attributed and visible next to the web fetcher's pages. A test pins that every manual fetcher's domain is a registered key.
+
 Rate limit: shared with the other two fetchers via _fetch_common.RATE_LIMITER (3 NCBI requests/second with no
 NCBI_API_KEY; set one in backend/.env to raise this to 10/second).
 """
@@ -32,7 +36,7 @@ MICROBIOLOGY = DomainSpec(
     name="microbiology",
     agent_access_list=("cso",),
     content_type="scientific_paper",
-    domain="fish_microbiology",
+    domain="fish_health",
     keywords=(
         "fish microbiology",
         "aquatic microbiome",

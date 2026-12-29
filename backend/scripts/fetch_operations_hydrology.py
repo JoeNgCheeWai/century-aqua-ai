@@ -21,6 +21,10 @@ academic literature that cites SFA standards) rather than through a separate scr
 the one trusted API all three fetchers share and to respect the "PubMed API / FAO / academic journals" source
 list without adding a second, unvetted web-scraping path.
 
+
+DOMAIN KEY (Sprint 2): the ``domain`` tag is now a key of app/orchestration/domain_registry.py (aquaculture_technology), not the private label it carried before (aquaculture_operations), so a paper this script
+ingests is counted, attributed and visible next to the web fetcher's pages. A test pins that every manual fetcher's domain is a registered key.
+
 Rate limit: shared with the other two fetchers via _fetch_common.RATE_LIMITER (3 NCBI requests/second with no
 NCBI_API_KEY; set one in backend/.env to raise this to 10/second).
 """
@@ -38,7 +42,7 @@ OPERATIONS_HYDROLOGY = DomainSpec(
     name="operations_hydrology",
     agent_access_list=("coo",),
     content_type="technical_paper",
-    domain="aquaculture_operations",
+    domain="aquaculture_technology",
     keywords=(
         "aquaculture wastewater treatment",
         "recirculating aquaculture system hydrology",

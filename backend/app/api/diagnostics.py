@@ -13,9 +13,12 @@ only, nothing is written (not even an audit row), and nothing is changed or dele
 WHAT IT ANSWERS, in sections that fail independently (a section that cannot be read says so and the others are still returned; 503 only when neither Postgres nor Pinecone can be read):
     vectors     chunks per Pinecone namespace and in all (the namespace is where the library lives: ``knowledge_base``, the default one, ``tech_literature``, ...).
     documents   IngestedSource: documents and chunks in all and per domain, the last ingestion, documents per day and the newest titles. It covers the pages the web fetcher ingested;
-                the PubMed papers of the manual scripts are not in this table (they are in the vector counts above).
+                the PubMed papers of the manual scripts are not in this table (they are in the vector counts above and in ``audited``).
     requests    FetchRequest rows of the window by status, and what the FAILED ones were (the kind of failure and the error TYPE, never the text).
     cycles      the fetch_cycle and fetch_sweep audit rows of the window, added up: pages ingested, duplicates, rejected, failed, dropped before ingesting.
+    audited     IngestionAudit (what the manual PubMed fetchers and the tech-literature run record): papers and chunks per domain, each domain labelled by its vocabulary: "registry"
+                (a key of domain_registry), "tech_literature" (the tech-literature run's own six domains) or "unknown" (a private label that nothing counts), so a paper filed under
+                a label the registry does not know shows up as unknown instead of vanishing.
 
 NEVER IN THE ANSWER: a database or Pinecone address, any key, a request's summary text, an audit row's details, a URL. Titles are public page titles, cut to TITLE_CHARS. Failures are
 reported as counts and as fixed labels; an error is named by its TYPE only (the text can carry a connection string).
@@ -37,6 +40,9 @@ from fastapi import APIRouter, Header, HTTPException, Query
 
 from app.api.security import require_ceo_key
 from app.governance import admin_store, db
+from app.models.ingestion_audit import TABLE_NAME as AUDIT_TABLE
+from app.models.tech_literature import DOMAINS as TECH_DOMAINS
+from app.orchestration import domain_registry
 from app.rag import vector_db
 
 logger = logging.getLogger(__name__)
@@ -190,6 +196,30 @@ def _read_documents(days: int) -> dict[str, Any]:
             "newest": [{"ingested_at": admin_store.iso_utc(r.get("createdAt")), "title": _clip(r.get("title"), TITLE_CHARS), "domain": r.get("domain")} for r in recent]}
 
 
+def vocabulary_of(domain: str) -> str:
+    """Which list a domain key belongs to: "registry" (domain_registry), "tech_literature" (app/models/tech_literature.DOMAINS) or "unknown". Pure."""
+    if domain in domain_registry.REGISTRY:
+        return "registry"
+    return "tech_literature" if domain in TECH_DOMAINS else "unknown"
+
+
+def summarise_audited(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """IngestionAudit rows grouped by domain -> papers, chunks, last fetch and the vocabulary of each key. Pure."""
+    by_domain = [{"domain": str(r.get("domain") or ""), "vocabulary": vocabulary_of(str(r.get("domain") or "")), "papers": _int(r.get("papers")), "chunks": _int(r.get("chunks")),
+                  "last_fetched": admin_store.iso_utc(r.get("last_fetched"))} for r in rows]
+    return {"available": True, "papers": sum(r["papers"] for r in by_domain), "chunks": sum(r["chunks"] for r in by_domain),
+            "unknown_domain_papers": sum(r["papers"] for r in by_domain if r["vocabulary"] == "unknown"), "by_domain": by_domain}
+
+
+def _read_audited() -> dict[str, Any]:
+    try:
+        rows = _select(f'SELECT "domain" AS domain, COUNT(*) AS papers, COALESCE(SUM("chunkCount"), 0) AS chunks, MAX("fetchDate") AS last_fetched FROM "{AUDIT_TABLE}" GROUP BY 1 ORDER BY 2 DESC')
+    except Exception as exc:
+        logger.error("diagnostics: the ingestion audit could not be read (%s)", type(exc).__name__)
+        return _unavailable(exc)
+    return summarise_audited(rows)
+
+
 def _read_requests(days: int) -> dict[str, Any]:
     try:
         by_status = _select(f'SELECT "status"::text AS status, COUNT(*) AS n, MAX("processedAt") AS last_processed FROM "FetchRequest" WHERE {WINDOW} GROUP BY 1', (days,))
@@ -226,16 +256,16 @@ async def fetcher_stats(days: int = Query(default=DEFAULT_DAYS, ge=1, le=MAX_DAY
     async def sql_section(read, *args):
         return await db.run(read, *args) if postgres else dict(NOT_CONFIGURED)
 
-    vectors, documents, requests, cycles = await asyncio.gather(
+    vectors, documents, requests, cycles, audited = await asyncio.gather(
         asyncio.wait_for(asyncio.to_thread(_read_vectors), timeout=PINECONE_TIMEOUT_SECONDS),
-        sql_section(_read_documents, days), sql_section(_read_requests, days), sql_section(_read_cycles, days),
+        sql_section(_read_documents, days), sql_section(_read_requests, days), sql_section(_read_cycles, days), sql_section(_read_audited),
         return_exceptions=True,
     )
-    sections = {"vectors": vectors, "documents": documents, "requests": requests, "cycles": cycles}
+    sections = {"vectors": vectors, "documents": documents, "requests": requests, "cycles": cycles, "audited": audited}
     for name, value in list(sections.items()):  # a section that timed out or crashed becomes a plain "unavailable", never an error text
         if isinstance(value, BaseException):
             sections[name] = _unavailable(value)
     if not any(section.get("available") for section in sections.values()):
         raise HTTPException(status_code=503, detail="Fetcher diagnostics unavailable: neither the governance database nor the vector database could be read.")
     return {"read_only": True, "window_days": days, **sections,
-            "note": "Counts only. The PubMed papers of the manual fetch scripts are in the vector counts but not in the document table, which covers the web fetcher's pages."}
+            "note": "Counts only. The manual PubMed fetchers and the tech-literature run are in the vector counts and in `audited`, not in the document table, which covers the web fetcher's pages."}
