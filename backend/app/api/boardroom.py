@@ -61,7 +61,7 @@ from pydantic import BaseModel, Field
 from app.api import cos_gateway
 from app.api.security import require_actor, require_boardroom_key, require_ceo_key
 from app.governance import db
-from app.orchestration import synthesizer
+from app.orchestration import cos_synthesis, synthesizer
 from app.orchestration import orchestration_ledger as cost_ledger
 from app.orchestration.auto_approval_rules import AutoApprovalRules
 from app.orchestration.auto_approval_rules import enabled as auto_approval_enabled
@@ -386,6 +386,8 @@ async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, di
         job.token_count = token_count(job.query, parallel, "", None)
         await _fail(job, FAILED_GENERIC, details={"reason": "no_report", "elapsed_seconds": _elapsed(began)})
         return None
+    if cos_synthesis.enabled():
+        print("boardroom flow: specialists gathered, executive synthesis done (chars=%d); the COO gate reviews it next" % len(report), flush=True)
     run_id = (plan.get("synthesis") or {}).get("orchestration_run_id") if isinstance(plan.get("synthesis"), dict) else None
     try:
         gate = await coo_quality_gate(job.query, parallel, report)
