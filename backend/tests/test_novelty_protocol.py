@@ -478,9 +478,9 @@ class TheStaticRuleIsInEveryRolePromptTests(unittest.TestCase):
 
 
 class TheSwitchIsDeclaredOffEverywhereTests(unittest.TestCase):
-    def test_render_yaml_declares_it_false_on_production_and_staging(self):
-        text = (REPO_DIR / "render.yaml").read_text(encoding="utf-8")
-        self.assertEqual(len(__import__("re").findall(r'- key: ENABLE_NOVELTY_PROTOCOL\s*\r?\n\s*value: "false"', text)), 2)
+    def test_render_yaml_declares_it_true_on_production_and_staging_since_the_owner_decided_the_core_flags_run_by_default(self):
+        text = (REPO_DIR / "render.yaml").read_text(encoding="utf-8")  # was "false" until 2026-12-29: a dashboard-only change was reset by every deploy (SYSTEM_MANUAL 8.19). The CODE default is still off (test above).
+        self.assertEqual(len(__import__("re").findall(r'- key: ENABLE_NOVELTY_PROTOCOL\s*\r?\n\s*value: "true"', text)), 2)
 
     def test_the_env_example_declares_it_false(self):
         text = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")

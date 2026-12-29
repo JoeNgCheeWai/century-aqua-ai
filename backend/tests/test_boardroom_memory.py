@@ -761,9 +761,9 @@ class ThePremiseAsFoundTests(unittest.TestCase):
         for name, env in self.services.items():
             self.assertEqual(env["ORCHESTRATION_OPTIMIZER_SCHEDULE"], "true", name)
 
-    def test_the_new_flag_is_declared_off_on_both_services_and_in_the_env_example(self):
+    def test_the_flag_is_declared_on_on_both_services_since_the_owner_decided_the_core_flags_run_by_default_and_off_in_the_env_example(self):
         for name, env in self.services.items():
-            self.assertEqual(env["ENABLE_BOARDROOM_MEMORY_READ"], "false", name)
+            self.assertEqual(env["ENABLE_BOARDROOM_MEMORY_READ"], "true", name)  # was "false" until 2026-12-29: a dashboard-only change was reset by every deploy (SYSTEM_MANUAL 8.19). The CODE default is still off.
         text = (BACKEND_DIR / ".env.example").read_text(encoding="utf-8")
         self.assertEqual(text.count("\nENABLE_BOARDROOM_MEMORY_READ=false"), 1)
 

@@ -91,6 +91,7 @@ QUEUED, RUNNING, PENDING_APPROVAL, APPROVED, DELIVERED, FAILED = "queued", "runn
 ACTIVE = (QUEUED, RUNNING)
 USER_REJECTED, REFINEMENT_REQUESTED = "rejected_by_user", "refinement_requested"  # the user's decisions on a recommendation (ENABLE_USER_AUTHORITY)
 DECISION_ACTION = "boardroom_user_decision"
+MISSING_USER_ID = {"error": "missing_user_id", "message": "Send the job owner's user_id in the X-User-Id HTTP header, not in the request body."}  # the 400 body of /decision when the header is absent: a developer's first instinct is the body, which is ignored
 RECOMMENDATION_PENDING_NOTE = "This is a recommendation, not a decision. Read it with the COO audit notes, then accept, reject or ask for refinement."
 RELEASED = (APPROVED, DELIVERED)  # the two states in which the report is the owner's to read
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -666,11 +667,13 @@ async def decide_boardroom(job_id: str, request: DecisionRequest, x_internal_boa
     """
     THE USER'S DECISION on a recommendation (ENABLE_USER_AUTHORITY; 404 with the switch off, so nothing is exposed that is not live). The owner (the Boardroom key plus X-User-Id) says ``accept`` (the
     recommendation is released as the final report), ``reject`` (closed; no report is released) or ``refine`` (recorded as a request: nothing is rerun here). Only a job in pending_approval can be decided,
-    once (409 otherwise), and only by the user it was made for (another user's job looks like one that does not exist). Audited: ids, the decision and the audit status, never the report or the comment.
+    once (409 otherwise), and only by the user it was made for (another user's job looks like one that does not exist). Audited: ids, the decision and the audit status, never the report or the comment. A missing X-User-Id is a 400 whose body says to send it in the header, not the body (MISSING_USER_ID); a wrong or unknown owner is still a 404.
     """
     if not authority.enabled():
         raise HTTPException(status_code=404, detail="Not found.")
-    require_boardroom_key(x_internal_boardroom_key)
+    require_boardroom_key(x_internal_boardroom_key)  # the key first: a caller without it learns nothing, not even what header to send
+    if not x_user_id:
+        raise HTTPException(status_code=400, detail=dict(MISSING_USER_ID))  # only an ABSENT header: a malformed one still gets require_actor's answer below, and a WRONG owner is still a 404
     owner = require_actor(x_user_id, "X-User-Id", required=True)
     job = _job_or_404(job_id)
     if job.user_id != owner:
