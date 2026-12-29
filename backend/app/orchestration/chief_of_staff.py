@@ -44,6 +44,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -795,6 +796,67 @@ async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> di
         return None
 
 
+NATIVE_ENV = "ENABLE_COS_NATIVE_SYNTHESIS"
+
+
+def native_synthesis_enabled() -> bool:
+    """True only when ENABLE_COS_NATIVE_SYNTHESIS is on/true/1/yes (default OFF, read on every call). With it on the Chief of Staff DRIVES the synthesis steps itself (``_native_synthesis``) instead of handing the
+    whole job to ``synthesizer.synthesize`` and receiving a finished memo. The memo is the same either way (a test pins it); what moves is where control sits and what the logs show."""
+    return os.getenv(NATIVE_ENV, "").strip().lower() in ("on", "true", "1", "yes")
+
+
+def _cognitive(what: str, **numbers: Any) -> None:
+    """Print ONE line of the Chief of Staff's native synthesis (logger.info never reaches Render): ``authority: cos cognitive synthesis <what> k=v ...``, labels and counts only. A no-op unless native synthesis is
+    on. Never raises."""
+    try:
+        if native_synthesis_enabled():
+            print("authority: cos cognitive synthesis %s%s" % (what, "".join(" %s=%s" % (key, value) for key, value in numbers.items())), flush=True)
+    except Exception:
+        pass
+
+
+async def _native_synthesis(context: SharedContext, query: str, user_id: str, conflicts: Any, scenarios: Any) -> dict[str, Any]:
+    """
+    THE CHIEF OF STAFF SYNTHESIZES (ENABLE_COS_NATIVE_SYNTHESIS). It owns the sequence; ``synthesizer`` supplies only the steps:
+      1. GATHER   the specialists' complete findings from the whiteboard it made (a context that is not this user's is refused here, before anything is read);
+      2. WRITE    the narrative: ONE Sonnet call (the only step a model takes);
+      3. ENFORCE  the Code Law under ITS authority: the attribution checks on the narrative, then (ENABLE_DETERMINISTIC_SYNTHESIS) false cut-off claims removed and every stated constraint the narrative
+                  did not carry appended word for word. Logged here as the Chief of Staff's own act;
+      4. FINISH   the plan's ``synthesis`` dict, remembered for the ONE retry the COO gate may ask for.
+    The same steps ``synthesizer.synthesize`` runs for every other caller, in the same order, so the memo is the same. RAISES only what ``synthesize`` raises (a context that is not this user's, a
+    non-context): the caller turns any exception into the same quiet None.
+    """
+    if not isinstance(context, SharedContext):
+        raise TypeError("context must be a SharedContext")
+    if user_id is not None and not context.belongs_to(user_id, context.orchestration_run_id):
+        raise synthesizer.ScopeError("the shared context does not belong to this user")
+    run_id = context.orchestration_run_id
+    question, items, gaps = synthesizer.gather(await context.get_all_findings(), query)
+    _cognitive("initiated", findings=len(items), gaps=len(gaps), answer_chars=sum(len(i["answer"]) for i in items), run=run_id[:8])
+    if not items:
+        _cognitive("nothing to integrate", reason="no_findings")
+        return synthesizer.fallback("no_findings", items, gaps, run_id, 0, conflicts, scenarios)
+    synthesizer._log_findings(items)
+    if cos_synthesis.enabled():
+        print("cos executive synthesis: on findings=%d chars_total=%d shown_each_up_to=%d constraints_in_ledger=%d" % (len(items), sum(len(i["answer"]) for i in items), synthesizer.per_finding_chars(len(items)), len(cos_synthesis.constraint_lines(items))), flush=True)
+    if len(items) < synthesizer.MIN_FINDINGS_TO_SYNTHESIZE:
+        _cognitive("one voice, nothing to combine", model_calls=0)
+        return synthesizer.fallback("single_finding", items, gaps, run_id, 0, conflicts, scenarios)
+    _cognitive("writing the narrative", model="sonnet")
+    written = await synthesizer.write_narrative(question, items, gaps, conflicts)
+    if written is None:
+        _cognitive("the narrative failed", fallback="labelled join")
+        return synthesizer.fallback("fallback_join", items, gaps, run_id, 1, conflicts, scenarios)
+    raw, stop = written
+    _cognitive("narrative written, enforcing the code law", narrative_chars=len(raw), deterministic=cos_deterministic.enabled())
+    checked = synthesizer.check_narrative(raw, items, conflicts, query=question)
+    text = synthesizer.apply_code_law(checked, items, gaps, conflicts, scenarios)
+    _cognitive("code law applied", report_chars=len(text), constraints_ledgered=len(cos_deterministic.constraint_sentences(items)) if cos_deterministic.enabled() else 0)
+    result = synthesizer.finish(text, stop, question, items, gaps, run_id, conflicts, scenarios)
+    _cognitive("done", status=result.get("status"), report_chars=len(str(result.get("text") or "")), next="coo audits, the user decides")
+    return result
+
+
 async def _synthesize_as_chief_of_staff(context: SharedContext, query: str, user_id: str, parallel: dict[str, Any], conflicts: Any, scenarios: Any) -> dict[str, Any] | None:
     """
     STEP 7 of the flow, the Chief of Staff's own act: it has the specialists' answers (step 6), the conflict check and the what-if, and it writes the one report from them. The writing itself is
@@ -806,7 +868,10 @@ async def _synthesize_as_chief_of_staff(context: SharedContext, query: str, user
     cos_synthesis.flow_line(6, "specialists gathered", agents=",".join(str(r.get("assigned_agent")) for r in done), completed="%d/%d" % (len(done), len(results)),
                             answer_chars=sum(len(str(r.get("output") or "")) for r in done), kept_whole=sum(1 for r in done if not r.get("truncated")))
     try:
-        synthesis = await synthesize(context, query, user_id=user_id, conflict_report=conflicts, scenario_report=scenarios)
+        if native_synthesis_enabled():  # the Chief of Staff drives the steps itself and enforces the Code Law under its own authority
+            synthesis = await _native_synthesis(context, query, user_id, conflicts, scenarios)
+        else:  # exactly what this step always did: one call, a finished memo back
+            synthesis = await synthesize(context, query, user_id=user_id, conflict_report=conflicts, scenario_report=scenarios)
     except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
         logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
         cos_synthesis.flow_line(7, "synthesis failed", error=type(exc).__name__, fallback="labelled join")
