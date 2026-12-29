@@ -145,6 +145,8 @@ services:
         value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "false"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_DETERMINISTIC_SYNTHESIS
+        value: "false"  # CODE guarantees the memo's constraints: every legal, licensing, notification, compliance or qualification sentence the specialists stated that the narrative did not carry is appended word for word under a mandatory-constraints heading; a false "answer was cut off" claim is removed from the memo and the Safety Review. No model call (SYSTEM_MANUAL 8.17)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.
@@ -322,6 +324,8 @@ services:
         value: "false"  # when the COO gate rejects a boardroom memo, write it ONCE more with the gate's violations as things not to repeat, and let the same gate judge it again (one extra synthesis and gate call; SYSTEM_MANUAL 8.13)
       - key: ENABLE_COS_EXECUTIVE_SYNTHESIS
         value: "false"  # the Chief of Staff synthesizes from the specialists' COMPLETE answers (kept up to 24,000 characters each, not clipped at 6,000) with an executive framing and a ledger of legal, licensing and notification duties; the COO gate and the conflict detector read the same text. More input tokens in one synthesis call and one gate call (SYSTEM_MANUAL 8.15)
+      - key: ENABLE_DETERMINISTIC_SYNTHESIS
+        value: "false"  # CODE guarantees the memo's constraints: every legal, licensing, notification, compliance or qualification sentence the specialists stated that the narrative did not carry is appended word for word under a mandatory-constraints heading; a false "answer was cut off" claim is removed from the memo and the Safety Review. No model call (SYSTEM_MANUAL 8.17)
       # GATE AUTO-APPROVAL RULES (SYSTEM_MANUAL 8.8). UNLIKE the layers above, this one CAN change the COO quality gate's outcome: with it on, code may release a boardroom report the COO model rejected when every violation the COO listed
       # is a minor one (a logical inference, an over-generalisation). A major or unplaceable violation, a code check, a gate error and a rejection with no violation still fail. Every decision is an auto_approval_decision audit row.
       # It is a Doctrine Law 5 decision: leave it "false" until the owner has decided, then turn it on in STAGING first.

@@ -61,7 +61,7 @@ from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
-from app.orchestration import cos_synthesis, synthesizer
+from app.orchestration import cos_deterministic, cos_synthesis, synthesizer
 from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
@@ -746,6 +746,29 @@ def _immune_section(immune: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _drop_false_cut_off_flags(immune: dict[str, Any], parallel: dict[str, Any]) -> dict[str, Any]:
+    """
+    The Safety Review is written by CODE from the immune check's flags, and a flag's reason can be the Haiku check's own words ("answer is truncated mid-sentence"). When a reason says an answer was cut off but
+    that specialist's finding is NOT flagged cut off (not INCOMPLETE: it neither reported the length limit nor was clipped mid-sentence), the claim is false and the COO gate rejects it. With
+    ENABLE_DETERMINISTIC_SYNTHESIS on that flag is dropped from the REPORT (the audit row already written for it is untouched). Returns ``immune`` unchanged with the switch off. Never raises.
+    """
+    try:
+        if not cos_deterministic.enabled() or not isinstance(immune, dict):
+            return immune
+        incomplete = {str(r.get("assigned_agent") or "").lower() for r in parallel.get("results", []) if isinstance(r, dict) and (r.get("truncated") and not r.get("clipped") or synthesizer.reports_its_own_cut(r.get("output")))}
+        kept, dropped = [], 0
+        for flag in immune.get("flags") or []:
+            if cos_deterministic.reason_claims_cut_off(flag.get("reason")) and str(flag.get("agent") or "").lower() not in incomplete:
+                dropped += 1
+                continue
+            kept.append(flag)
+        if dropped:
+            cos_deterministic.say("safety review: dropped false cut-off flags", dropped=dropped, kept=len(kept))
+        return {**immune, "flags": kept}
+    except Exception:
+        return immune
+
+
 async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> dict[str, Any] | None:
     """
     IMMUNE SYSTEM, guardrails 2 and 3, after the specialists answered. (2) Each completed answer is validated against its role (validate_agent_output, one Haiku call each, in parallel): a failure
@@ -825,6 +848,8 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
         synthesis = None
         if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
             synthesis = await _synthesize_as_chief_of_staff(context, query, user_id, parallel, report, scenarios)
+        if synthesis is not None and immune is not None:
+            immune = _drop_false_cut_off_flags(immune, parallel)  # ENABLE_DETERMINISTIC_SYNTHESIS: a Safety Review line that calls a COMPLETE answer cut off is the immune check's error, not a finding
         if synthesis is not None and immune is not None and (immune["flags"] or immune["tripped"]):  # code-written, after the model: the model cannot soften it
             section = _immune_section(immune)
             synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + section}
