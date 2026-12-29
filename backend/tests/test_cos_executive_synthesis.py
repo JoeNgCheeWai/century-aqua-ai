@@ -182,7 +182,7 @@ class TheFramingAndTheRulesTests(unittest.TestCase):
         self.assertTrue(prompt.startswith("ROLE DEFINITION:"))
         for rule in ("R1.", "R2.", "R3.", "R4.", "R5."):
             self.assertLess(prompt.index(rule), prompt.index("EXECUTIVE SYNTHESIS"), rule)
-        self.assertLess(prompt.index("EXECUTIVE SYNTHESIS"), prompt.index("You are the synthesizer for an aquaculture company"))
+        self.assertLess(prompt.index("EXECUTIVE SYNTHESIS"), prompt.index(cs.COS_IDENTITY))  # the identity line the flag swaps in (the old "You are the synthesizer" sentence is replaced: see test_cos_step7_synthesis)
         self.assertEqual(prompt.count("EXECUTIVE SYNTHESIS"), 1)
 
     def test_every_faithfulness_rule_is_still_in_the_prompt(self):

@@ -61,7 +61,7 @@ from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
-from app.orchestration import synthesizer
+from app.orchestration import cos_synthesis, synthesizer
 from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
@@ -772,6 +772,26 @@ async def _immune_review(parallel: dict[str, Any], query: str, meter: Any) -> di
         return None
 
 
+async def _synthesize_as_chief_of_staff(context: SharedContext, query: str, user_id: str, parallel: dict[str, Any], conflicts: Any, scenarios: Any) -> dict[str, Any] | None:
+    """
+    STEP 7 of the flow, the Chief of Staff's own act: it has the specialists' answers (step 6), the conflict check and the what-if, and it writes the one report from them. The writing itself is
+    synthesizer.synthesize (the same text, the same checks, the same code-written sections); what this adds is that the act is OURS: logged as steps 6 and 7 (ENABLE_COS_EXECUTIVE_SYNTHESIS, counts only), and
+    a failure is the same quiet None it always was (the executor's labelled join stays in the plan). Steps 8 (the COO gate) and 9 (delivery) belong to the caller, which reads ``final_response``.
+    """
+    results = [r for r in parallel.get("results", []) if isinstance(r, dict)]
+    done = [r for r in results if r.get("status") == "completed"]
+    cos_synthesis.flow_line(6, "specialists gathered", agents=",".join(str(r.get("assigned_agent")) for r in done), completed="%d/%d" % (len(done), len(results)),
+                            answer_chars=sum(len(str(r.get("output") or "")) for r in done), kept_whole=sum(1 for r in done if not r.get("truncated")))
+    try:
+        synthesis = await synthesize(context, query, user_id=user_id, conflict_report=conflicts, scenario_report=scenarios)
+    except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
+        logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
+        cos_synthesis.flow_line(7, "synthesis failed", error=type(exc).__name__, fallback="labelled join")
+        return None
+    cos_synthesis.flow_line(7, "synthesis done", status=synthesis.get("status"), model_calls=synthesis.get("llm_calls"), report_chars=len(str(synthesis.get("text") or "")), next="coo gate, then delivery")
+    return synthesis
+
+
 async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, query: str, user_id: str, tone: Any = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """
     Phase 3, on ONE event loop: a fresh SharedContext for this user and this run, the parallel execution on it, then the cross-agent CONFLICT CHECK on the answers it returned (only when
@@ -804,10 +824,7 @@ async def _execute_and_synthesize(sub_tasks: list[dict[str, Any]], tier: str, qu
             parallel["scenario_report"] = scenarios.as_dict()
         synthesis = None
         if parallel["status"] != "invalid" and tier in SYNTHESIS_TIERS and len(sub_tasks) > 1:
-            try:
-                synthesis = await synthesize(context, query, user_id=user_id, conflict_report=report, scenario_report=scenarios)
-            except Exception as exc:  # the executor's labelled join stays in the plan; only the type is kept
-                logger.error("chief_of_staff: the synthesis failed (%s)", type(exc).__name__)
+            synthesis = await _synthesize_as_chief_of_staff(context, query, user_id, parallel, report, scenarios)
         if synthesis is not None and immune is not None and (immune["flags"] or immune["tripped"]):  # code-written, after the model: the model cannot soften it
             section = _immune_section(immune)
             synthesis = {**synthesis, "text": synthesis["text"] + "\n\n" + section}
@@ -1026,6 +1043,7 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     if found.high_risk:
         notes.append("Destructive wording detected: a person must approve this before anything runs.")
     decomposition = _decomposition_summary(sub_tasks, reason, decompose_calls)
+    cos_synthesis.flow_line(5, "planned", query_type=found.query_type, tier=tier, sub_tasks=len(sub_tasks), agents=",".join(agents), refused=bool(refused), memory_gate=memory_gate.get("decision"), will_synthesize=tier in SYNTHESIS_TIERS and len(sub_tasks) > 1)  # steps 1-5 are done by here (immune screen, decompose, classify, route, memory gate)
     conscious = conscious_layer.collect(conscious_handle)  # the tone, normally ready long before this point (routing took longer); a run that is not ready gives {status: "timed_out"} and no tone
     parallel, synthesis = None, None
     who = user_id.strip() if isinstance(user_id, str) and user_id.strip() else DEFAULT_USER_ID

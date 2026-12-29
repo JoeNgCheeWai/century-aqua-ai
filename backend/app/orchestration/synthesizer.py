@@ -836,7 +836,10 @@ def system_prompt() -> str:
         return _SYSTEM
     marker = "You are the synthesizer for an aquaculture company"
     at = _SYSTEM.find(marker)
-    return _SYSTEM if at < 0 else _SYSTEM[:at] + cos_synthesis.EXECUTIVE_PERSONA + _SYSTEM[at:]
+    if at < 0:
+        return _SYSTEM
+    framed = _SYSTEM[:at] + cos_synthesis.EXECUTIVE_PERSONA + _SYSTEM[at:]
+    return framed.replace(cos_synthesis.OLD_IDENTITY, cos_synthesis.COS_IDENTITY, 1)  # one identity, not "the Chief of Staff" and then "the synthesizer" a paragraph later
 
 
 def _ask_model(prompt: str, client: Any) -> tuple[str, str | None]:

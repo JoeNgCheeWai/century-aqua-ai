@@ -24,6 +24,8 @@ from typing import Any
 ENABLE_ENV = "ENABLE_COS_EXECUTIVE_SYNTHESIS"
 FULL_ANSWER_CHARS = 24000  # one finding: parallel_executor.MAX_OUTPUT_TOKENS_CEILING (6,000 tokens) x 4 characters, the most a sub-task may keep
 FULL_TOTAL_CHARS = 120000  # five findings of FULL_ANSWER_CHARS (about 30,000 input tokens in one Sonnet call)
+OLD_IDENTITY = "You are the synthesizer for an aquaculture company's AI executive team."  # the first sentence of the synthesizer's own role text (synthesizer._SYSTEM)
+COS_IDENTITY = "You are the Chief of Staff of an aquaculture company's AI executive team, and this report is your own."  # with the flag on it replaces the line above
 MAX_CONSTRAINTS = 12
 MAX_CONSTRAINT_CHARS = 300
 
@@ -86,3 +88,12 @@ def constraint_block(items: Any) -> str:
         return ""
     return ("\n\nCONSTRAINT LEDGER (sentences from the findings that state a legal, licensing, notification or compliance duty, found by code in the COMPLETE answers; the memo must carry each one with its meaning intact "
             "and its specialist named, and must not soften it):\n<<<LEDGER\n" + "\n".join(line.replace("<<<", "< < <").replace(">>>", "> > >") for line in lines) + "\nLEDGER>>>")
+
+
+def flow_line(step: int, what: str, **numbers: Any) -> None:
+    """Print ONE line of the Chief of Staff's flow (logger.info never reaches Render): ``cos flow: step=7 synthesize ...`` with labels and counts only, never text. A no-op with the flag off. Never raises."""
+    try:
+        if enabled():
+            print("cos flow: step=%d %s%s" % (step, what, "".join(" %s=%s" % (key, value) for key, value in numbers.items())), flush=True)
+    except Exception:
+        pass
