@@ -62,6 +62,9 @@ class FakeDb:
             if "GROUP BY 1 ORDER BY 2" in sql:
                 return [{"domain": "aqua_economics", "documents": 16, "chunks": 20}, {"domain": "untagged", "documents": 2, "chunks": 2}]
             return [{"createdAt": DAY, "title": "Fish prices hit record " + "x" * 300, "domain": "aqua_economics"}]
+        if 'FROM "IngestionAudit"' in sql:
+            return [{"domain": "fish_health", "papers": 40, "chunks": 41, "last_fetched": DAY}, {"domain": "rag", "papers": 12, "chunks": 12, "last_fetched": DAY},
+                    {"domain": "fish_microbiology", "papers": 91, "chunks": 91, "last_fetched": DAY}]
         if 'FROM "FetchRequest"' in sql and "COUNT(*)" in sql:
             return [{"status": "DONE", "n": 8, "last_processed": DAY}, {"status": "FAILED", "n": 2, "last_processed": DAY}]
         if 'FROM "FetchRequest"' in sql:
@@ -212,6 +215,11 @@ class WhatItReportsTests(Base):
         self.assertEqual(cycles["totals"], {"ingested": 7, "duplicates": 5, "rejected": 1, "failed": 2, "off_source": 4, "low_reliability": 1})
         self.assertEqual(cycles["last_run"], "2026-12-15T14:07:47Z")
 
+    def test_the_audited_section_labels_each_domain_by_its_vocabulary_and_counts_the_unknown_ones(self):
+        audited = self.body["audited"]
+        self.assertEqual((audited["papers"], audited["chunks"], audited["unknown_domain_papers"]), (143, 144, 91))
+        self.assertEqual([(r["domain"], r["vocabulary"]) for r in audited["by_domain"]], [("fish_health", "registry"), ("rag", "tech_literature"), ("fish_microbiology", "unknown")])
+
     def test_it_says_it_is_read_only_and_how_wide_the_window_is(self):
         self.assertTrue(self.body["read_only"])
         self.assertEqual(self.body["window_days"], dg.DEFAULT_DAYS)
@@ -227,7 +235,7 @@ class NothingSensitiveIsReturnedTests(Base):
             self.assertNotIn(secret, text, secret)
 
     def test_a_failing_database_and_a_failing_pinecone_never_leak_their_error_text(self):
-        self.fake.fail = {"IngestedSource", "FetchRequest", "AdminAuditLog"}
+        self.fake.fail = {"IngestedSource", "FetchRequest", "AdminAuditLog", "IngestionAudit"}
         self.index.fail = True
         response = self.get()
         self.assertEqual(response.status_code, 503)
@@ -254,7 +262,7 @@ class SectionsFailIndependentlyTests(Base):
             response = self.get()
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["vectors"]["available"])
-        for name in ("documents", "requests", "cycles"):
+        for name in ("documents", "requests", "cycles", "audited"):
             self.assertFalse(response.json()[name]["available"], name)
         self.assertEqual(self.fake.statements, [])
 

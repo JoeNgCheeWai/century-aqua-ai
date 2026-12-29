@@ -22,6 +22,12 @@ climate impact, ESG, ASEAN trade and geopolitics in aquaculture), which does ret
 literature that cites and analyses those reports, keeping all three fetchers on the one trusted, rate-limited
 API rather than adding bespoke scrapers for each institution (a separate, larger change if ever needed).
 
+
+DOMAIN KEY (Sprint 2): the ``domain`` tag is now a key of app/orchestration/domain_registry.py (climate_change), not the private label it carried before (sustainability_climate), so a paper this script
+ingests is counted, attributed and visible next to the web fetcher's pages. A test pins that every manual fetcher's domain is a registered key and that no two share one.
+THE MAPPING IS LOSSY: this spec holds one domain for four keywords. climate_change fits two of them (climate impact, environmental sustainability); ESG and ASEAN trade geopolitics would fit
+aqua_economics and geopolitics, but one DomainSpec carries one tag and the COO prioritizer and sustainable_fetcher key their time plans by it, so splitting it is a larger change.
+
 Rate limit: shared with the other two fetchers via _fetch_common.RATE_LIMITER (3 NCBI requests/second with no
 NCBI_API_KEY; set one in backend/.env to raise this to 10/second).
 """
@@ -39,7 +45,7 @@ SUSTAINABILITY_CLIMATE = DomainSpec(
     name="sustainability_climate",
     agent_access_list=("cos", "cao"),
     content_type="policy_paper",
-    domain="sustainability_climate",
+    domain="climate_change",
     keywords=(
         "aquaculture environmental sustainability",
         "climate change impact aquaculture",
