@@ -10,6 +10,8 @@ sections. WHAT IS NOT PROVEN: that the real model obeys the rules. Only a live b
 """
 
 import asyncio
+import contextlib
+import io
 import re
 import sys
 import unittest
@@ -1176,6 +1178,138 @@ class TheLooserConfidenceShapesAreCheckedTests(unittest.TestCase):
         self.assertIn("confidence not stated", result["text"])
         self.assertNotIn("95%", result["text"])
         self.assertEqual(len(logs), 1)
+
+
+class ThePromptNoLongerAsksForLinksOfItsOwnTests(unittest.TestCase):
+    """Live run 3369ddd4: the memo invented a consensus ("CAO, CMO and COO each point to ...") and a confidence split ("more confident on structure than on figures"). Two lines of the prompt asked for both."""
+
+    def test_the_weave_and_name_the_connections_instruction_is_gone_and_links_need_a_finding(self):
+        self.assertNotIn("Weave the findings together", syn._SYSTEM)
+        self.assertNotIn("show how a biological fact changes a market or cost conclusion", syn._SYSTEM)
+        self.assertIn("ONLY where a finding itself states one", syn._SYSTEM)
+        self.assertIn("a link you work out yourself is an invention", syn._SYSTEM)
+        self.assertIn("never by specialist", syn._SYSTEM)  # the layout rule itself is unchanged
+
+    def test_the_structure_versus_dollar_amounts_example_is_gone_and_a_split_needs_the_findings_words(self):
+        self.assertNotIn("the structure of a plan and another for its dollar amounts", syn._SYSTEM)
+        self.assertIn("more or less confident about one part than another unless its finding says so", syn._SYSTEM)
+        self.assertIn("Keep stated confidence whole", syn._SYSTEM)
+
+
+class TheFinalReminderSitsAfterTheDataTests(unittest.TestCase):
+    def test_the_last_thing_the_model_reads_is_the_reminder_after_every_finding_and_the_gap_list(self):
+        body = prompt_body([CAO, CTO, COO])
+        self.assertTrue(body.endswith(syn.FINAL_REMINDER))
+        self.assertGreater(body.index(syn.FINAL_REMINDER), body.rindex("FINDING>>>"))
+        self.assertGreater(body.index(syn.FINAL_REMINDER), body.index("Specialists that did not contribute"))
+
+    def test_the_reminder_covers_consensus_quotation_silence_labels_and_links(self):
+        for needle in ("faithful reporter", "only if each one states that same point", "quotation marks", "not stated in the findings", "INCOMPLETE or CLIPPED", "Do not add a link"):
+            self.assertIn(needle, syn.FINAL_REMINDER, needle)
+
+    def test_a_conflict_block_comes_before_the_reminder_not_after_it(self):
+        _, fake = synthesize_with(board_with([CAO, COO]), fake=FakeSonnet(REPLY), conflict_report=conflict_between("cao", "coo"))
+        body = fake.calls[0]["messages"][0]["content"]
+        self.assertTrue(body.endswith(syn.FINAL_REMINDER))
+        self.assertLess(body.index("DETECTED CONFLICTS"), body.index(syn.FINAL_REMINDER))
+
+
+class AnInternalLabelNeverReachesTheMemoTests(unittest.TestCase):
+    """The COO gate never sees the FINDING headers, so "all five findings are marked INCOMPLETE" read to it as an invention."""
+
+    def test_a_sentence_that_names_the_label_is_removed_and_its_neighbours_stay(self):
+        out, logs = check("The CAO proposes a staged entry. All five findings are marked INCOMPLETE. The CTO adds a standby generator.")
+        self.assertEqual(out, "The CAO proposes a staged entry. The CTO adds a standby generator.")
+        self.assertEqual(logs, ["synthesizer: removed 1 sentence(s) that cite an internal finding label (INCOMPLETE or CLIPPED)"])  # check() collects EVERY warning: the removal logs one, a count and no text
+
+    def test_clipped_goes_too_and_a_line_with_nothing_left_goes_with_it(self):
+        out, _ = check("Bottom line: stage it.\n\nThe CAO finding is CLIPPED.\n\nNext step: decide.")
+        self.assertNotIn("CLIPPED", out)
+        self.assertIn("Bottom line: stage it.", out)
+        self.assertIn("Next step: decide.", out)
+        self.assertNotIn("The CAO finding", out)
+
+    def test_ordinary_lower_case_words_a_table_row_and_a_heading_are_not_touched(self):
+        for text in ("The COO notes incomplete data on the cold chain.", "| Power | INCOMPLETE | not stated | High |", "## Why INCOMPLETE matters"):
+            self.assertEqual(check(text)[0], text, text)
+
+    def test_the_removal_is_a_warning_with_a_count_and_never_the_text(self):
+        with self.assertLogs(LOGGER, level="WARNING") as logs:
+            syn.validate_and_correct_attributions("All five findings are marked INCOMPLETE. Go.", RAW)
+        self.assertEqual(logs.output[0].split(":", 2)[2].strip(), "synthesizer: removed 1 sentence(s) that cite an internal finding label (INCOMPLETE or CLIPPED)")
+class AQuotationNoFindingContainsIsRemovedTests(unittest.TestCase):
+    """Marks round words claim they are the specialist's own. A quotation that is in no finding is an invention, and the gate reads it as one."""
+
+    FINDINGS = {"cao": "Mekong sites carry high disease pressure. A staged, gated entry is the safer route for the Delta.", "cto": "Backup power: a standby generator is the guide figure."}
+
+    def run_check(self, text, sources=()):
+        with mock.patch.object(syn.logger, "warning") as warn:
+            out = syn.validate_and_correct_attributions(text, self.FINDINGS, sources=list(sources))
+        return out, [call.args[0] % call.args[1:] for call in warn.call_args_list]
+
+    def test_words_in_a_finding_pass_whatever_the_case_punctuation_or_markdown(self):
+        for text in ('The CAO calls it "a staged, gated entry is the safer route".', 'The CAO says "A STAGED GATED ENTRY" is safer.', 'The CAO says "**staged, gated entry** is the safer route".'):
+            self.assertEqual(self.run_check(text), (text, []), text)
+
+    def test_words_in_no_finding_remove_that_sentence_only(self):
+        out, logs = self.run_check('The CAO notes high disease pressure. The CTO says "a partner processor would cut the cost in half". The CTO also names a standby generator.')
+        self.assertEqual(out, "The CAO notes high disease pressure. The CTO also names a standby generator.")
+        self.assertEqual(logs, ["synthesizer: removed 1 sentence(s) that quote wording no finding contains"])
+
+    def test_an_ellipsis_or_a_bracketed_edit_splits_a_quotation_and_each_part_is_judged(self):
+        ok = 'The CAO says "staged, gated entry ... the safer route for the Delta".'
+        self.assertEqual(self.run_check(ok), (ok, []))
+        bad = 'The CAO says "staged, gated entry ... and a lighter start with a partner processor".'
+        self.assertEqual(self.run_check(bad)[0], "")
+
+    def test_short_quotations_and_scare_quotes_are_not_judged(self):
+        for text in ('The CAO uses the term "gated entry" here.', 'The word "novel" is the CAO\'s.', 'It is a "lighter start".'):
+            self.assertEqual(self.run_check(text), (text, []), text)
+
+    def test_the_question_a_header_or_the_conflict_list_the_model_was_shown_count_as_a_source(self):
+        text = 'The question asks to "assess the five year outlook for marine tilapia in Vietnam".'
+        self.assertEqual(self.run_check(text, sources=["Assess the five-year outlook for marine tilapia in Vietnam"])[0], text)
+        self.assertEqual(self.run_check(text)[0], "")
+
+    def test_a_table_row_a_heading_and_a_line_with_an_odd_number_of_marks_are_left_alone(self):
+        for text in ('| Power | "a partner processor would cut cost in half" | x | y |', '## The "partner processor would cut cost in half" question', 'He said "a partner processor would cut cost in half" and a 5" pipe'):
+            self.assertEqual(self.run_check(text), (text, []), text)
+
+    def test_a_full_stop_inside_a_quotation_does_not_split_the_sentence(self):
+        out, _ = self.run_check('The CAO says "safer route. Entry should be staged and gated in the Delta" so wait. The CTO names a generator.')
+        self.assertEqual(out, "The CTO names a generator.")
+
+    def test_it_runs_inside_a_whole_synthesis(self):
+        reply = REPLY.replace("Bottom line: proceed in stages.", 'Bottom line: proceed in stages. The CTO says "a partner processor halves the cost of the cold chain". All findings are marked INCOMPLETE.')
+        result, _ = synthesize_with(board_with([CAO, CTO, COO]), fake=FakeSonnet(reply))
+        self.assertIn("Bottom line: proceed in stages.", result["text"])
+        self.assertNotIn("partner processor", result["text"])
+        self.assertNotIn("INCOMPLETE", result["text"])
+        self.assertIn("## Confidence & Evidence", result["text"])  # the report keeps its sections
+
+
+class TheSynthesizerPrintsWhatItWasHandedTests(unittest.TestCase):
+    def lines_for(self, findings, truncated=()):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            synthesize_with(board_with(findings, truncated), fake=FakeSonnet(REPLY))
+        return [line for line in out.getvalue().splitlines() if line.startswith("synthesizer finding:")]
+
+    def test_one_line_per_finding_with_sizes_and_flags_and_never_text(self):
+        long_coo = ("coo", "ops", "Operational structure. " + "The ratio is a guide figure. " * 400)
+        lines = self.lines_for([CAO, long_coo], truncated=("cao",))
+        self.assertEqual(len(lines), 2)
+        cao = next(line for line in lines if "agent=cao" in line)
+        coo = next(line for line in lines if "agent=coo" in line)
+        self.assertIn("incomplete=True clipped=False", cao)
+        self.assertIn("shown=%d" % syn.MAX_FINDING_CHARS, coo)
+        self.assertIn("incomplete=False clipped=True", coo)
+        for line in lines:
+            self.assertNotIn("Mekong", line)
+            self.assertNotIn("ratio", line)
+
+    def test_nothing_is_printed_when_there_is_nothing_to_synthesize(self):
+        self.assertEqual(self.lines_for([]), [])
 
 
 if __name__ == "__main__":

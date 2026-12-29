@@ -31,7 +31,8 @@ try:
 except ImportError:  # pragma: no cover
     yaml = None
 
-STAGING_BRANCH = "feat/memory-controller"
+DEAD_BRANCH = "feat/memory-controller"  # staging used to follow it; it is not on origin (git ls-remote --heads origin feat/memory-controller prints nothing)
+STAGING_BRANCH = "main"
 DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE",)  # the ONLY variable allowed to differ between production and staging
 SECRETISH = re.compile(r"(_KEY|_SECRET|_TOKEN|_PIN|_PAT|DATABASE_URL)$")  # suffixes, so CAO_MAX_TOKENS (a number cap) is not mistaken for a secret
 
@@ -60,13 +61,17 @@ class RenderYamlTests(unittest.TestCase):
         web_names = sorted(s["name"] for s in self.doc["services"] if s["type"] == "web")
         self.assertEqual(web_names, ["caip-backend", "caip-backend-staging"])
 
-    def test_staging_follows_the_memory_controller_branch(self):
+    def test_staging_follows_main_because_the_memory_controller_branch_no_longer_exists(self):
         self.assertEqual(self.staging["branch"], STAGING_BRANCH)
 
-    def test_production_is_locked_to_main_and_never_to_the_feature_branch(self):
+    def test_neither_web_service_names_the_dead_branch_as_its_branch(self):
+        for service in (self.main, self.staging):
+            self.assertNotEqual(service["branch"], DEAD_BRANCH)
+            self.assertNotIn(f"branch: {DEAD_BRANCH}", self.text)
+
+    def test_production_is_locked_to_main_by_name(self):
         self.assertEqual(self.main["branch"], "main")
-        self.assertNotEqual(self.main["branch"], self.staging["branch"])
-        self.assertNotIn(STAGING_BRANCH, repr(self.main))
+        self.assertNotIn(DEAD_BRANCH, repr(self.main))
 
     def test_production_keeps_its_own_auto_deploy_setting_and_staging_deploys_on_every_commit(self):
         self.assertIs(self.main["autoDeploy"], True)  # unchanged: production still redeploys on a push, now only to main
@@ -180,7 +185,7 @@ class RenderYamlTests(unittest.TestCase):
 
     def test_the_design_doc_documents_the_staging_service(self):
         doc = (REPO_DIR / "backend" / "docs" / "memory_controller_design.md").read_text(encoding="utf-8")
-        for needle in ("caip-backend-staging", "### K.", STAGING_BRANCH):
+        for needle in ("caip-backend-staging", "### K.", DEAD_BRANCH):  # the design doc is the record of why staging was made, so it still names that branch
             self.assertIn(needle, doc, needle)
 
 
