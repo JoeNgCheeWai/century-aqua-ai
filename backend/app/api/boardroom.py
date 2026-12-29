@@ -399,6 +399,7 @@ async def _run_and_gate(job: Job, began: float) -> tuple[dict[str, Any], str, di
                 report, gate = await _retry_bounded(job, parallel, report, gate, run_id, began)
     finally:
         synthesizer.forget(run_id)  # the remembered findings are for this one retry only
+    cos_synthesis.flow_line(8, "coo gate", status=gate.get("status"), decided_by=gate.get("decided_by"), violations=len(gate.get("violations") or []), retried=bool(gate.get("retry")))
     return parallel, report, gate
 
 
@@ -477,10 +478,12 @@ async def _session(job: Job) -> None:
             return
         if needs_ceo_approval(job.tier):  # an INTERNAL caller (or any tier we do not recognise as a subscriber): the gate passed, now OUR CEO
             job.status, job.finished_at = PENDING_APPROVAL, _now()
+            cos_synthesis.flow_line(9, "held for the CEO", tier=job.tier)
             await _finish(job, {"reason": "awaiting_ceo_approval", "elapsed_seconds": _elapsed(began), **_auto_flag(gate)})
             await _decision(job, AWAITING_ACTION)
         else:  # a SUBSCRIBER is their own CEO: the COO gate passed, so the report is theirs now
             job.status, job.final_report, job.finished_at = DELIVERED, report, _now()
+            cos_synthesis.flow_line(9, "delivered", tier=job.tier, report_chars=len(report))
             await _finish(job, {"reason": "delivered", "elapsed_seconds": _elapsed(began), **_auto_flag(gate)})
             await _decision(job, DELIVERED_ACTION)
     except asyncio.CancelledError:
