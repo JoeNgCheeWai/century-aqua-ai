@@ -53,6 +53,7 @@ from app.api.documents import router as documents_router
 from app.api.donations import router as donations_router
 from app.api.dr_aqua import router as dr_aqua_router
 from app.api.fetch_orchestration import router as fetch_orchestration_router
+from app.api.diagnostics import router as diagnostics_router
 from app.api.founder_console import router as founder_console_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
@@ -121,6 +122,8 @@ app.include_router(memory_router)
 # The fetcher orchestration (POST /api/fetch-orchestration/run starts a daily cycle, GET /api/fetch-orchestration/coverage reads the per-domain document counts): the same
 # INTERNAL_ADMIN_KEY; 503 until it is set. Fetching itself also needs KNOWLEDGE_INGEST=on and TAVILY_API_KEY.
 app.include_router(fetch_orchestration_router)
+# The CEO's fetcher diagnostic (GET /api/diagnostics/fetcher-stats): a read-only summary of the knowledge base and the fetcher's failures, gated by INTERNAL_CEO_KEY (X-Internal-CEO-Key); 503 until it is set. It does not open any admin endpoint.
+app.include_router(diagnostics_router)
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)
