@@ -44,7 +44,7 @@ from app.governance import audit as audit_module
 from app.governance import internal_rag_approval
 from app.governance.scoring import extract_sources, score_response
 from app.memory import controller as memory_controller
-from app.orchestration import authority, boardroom_memory, internal_knowledge, novelty_protocol, tone_adjuster
+from app.orchestration import authority, boardroom_memory, internal_knowledge, jit_context, novelty_protocol, tone_adjuster
 from app.orchestration.llm_executor import specialist_thinking_kwargs
 from app.prompts.cso_prompt import CSO_SYSTEM_PROMPT, ENGINEERING_REDIRECT, SECTIONS
 from app.prompts.exec_tools_prompt import CSO_MEMORY_PROMPT, CSO_MEMORY_READ_ONLY_PROMPT
@@ -394,6 +394,7 @@ async def get_cso_result(
 
     sources: list = []
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
+    jit_chunks: list[dict] = []  # the papers a JIT fetch added (below); listed in the answer's sources like a library document, kept apart from kb_chunks
     notes = 0
     novelty = None  # the novelty protocol's record, set below only when it was applied
     outcome = exec_tools.ExecOutcome(AGENT_ID, user_tier=user_tier, user_id=who)  # B-054: the user (and the tier) ride on the outcome, as for the other executives, so every memory call is scoped to them
@@ -410,6 +411,14 @@ async def get_cso_result(
         system, sources = await _build_system_prompt(query, use_rag)
         if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cso" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
             system, kb_chunks = await with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))  # the END USER's tier and the plan's query type size the search (Doctrine 4.4); {} with no tier: the old call
+            # JIT LITERATURE (orchestration/jit_context.py; ships OFF: ENABLE_JIT_FETCH): when the confidence of BOTH library searches together is under 0.6 and the END USER is Pro or above, the
+            # literature is searched and the papers go in AFTER the cached prefix, marked [JIT-FETCHED LITERATURE]; a lower tier gets a note and NO fetch. An internal call (audit False: a cross-check) or one with no tier gets nothing. Never raises.
+            system, jit = await jit_context.with_jit(system, AGENT_ID, query, chunks=kb_chunks, sources=sources, user_tier=user_tier, user_id=who, internal=not record)
+            jit_chunks = jit["jit_chunks"]
+            withheld = jit_context.withheld_tools(jit)
+            if withheld:  # read-only and ephemeral: a turn that carries fetched papers may not SAVE a memory (the model's own save_memory is the one route from a paper into storage); search stays
+                memory_specs = [spec for spec in memory_specs if spec["name"] not in withheld]
+                memory_disabled = memory_disabled | withheld  # the handler refuses it too if the model calls it anyway
         if use_memory:
             # BOARDROOM MEMORY READ (ships OFF: ENABLE_BOARDROOM_MEMORY_READ): a boardroom sub-task carries no user_tier, so the read gate judged the CSO by its OWN minimum tier. With the switch on and the executor's
             # Tier 4 tier in scope, the gate judges the END USER's tier instead. ONLY the memory read gets it: user_tier itself (RAG sizing, the internal tools) is untouched. A cross-check (audit False) gets none.
@@ -459,7 +468,7 @@ async def get_cso_result(
 
         text += "\n\n---\n" + format_sources_note(sources)
 
-    cited = merge_knowledge_sources(extract_sources(raw, _source_labels(sources)), kb_chunks, raw)  # + the knowledge_base documents that were in the prompt
+    cited = merge_knowledge_sources(extract_sources(raw, _source_labels(sources)), [*kb_chunks, *jit_chunks], raw)  # + the knowledge_base documents (and any JIT-fetched papers) that were in the prompt
     await memory_controller.record_citations(outcome, raw, AGENT_ID)  # counts the memory tags this answer cites (never raises, never blocks)
 
     audit_id = None

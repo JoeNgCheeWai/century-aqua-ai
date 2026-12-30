@@ -567,7 +567,7 @@ def plan_execution_meta(role: str, execution_plan: Any, outcome: ExecOutcome, *,
 
 async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, system: str, messages: list[dict],
                     extra_tools: list[dict] | None = None, extra_handler: Any = None, log_suffix: str = "", user_tier: str | None = None, user_id: str = "",
-                    rag_sources: list[str] | None = None, execution_plan: dict | None = None) -> tuple[Any, ExecOutcome]:
+                    rag_sources: list[str] | None = None, execution_plan: dict | None = None, withhold_tools: set[str] | None = None) -> tuple[Any, ExecOutcome]:
     """
     ONE answer with the role's read-only tools on offer. ``extra_tools``/``extra_handler`` let the CMO keep its generate_image tool in the same
     loop: the handler gets a tool_use block and returns a tool_result or None. Bounded by MAX_TOOL_ROUNDS, then one last call with tools off.
@@ -575,6 +575,7 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
     SPECS[role], as before. ``user_id`` and ``rag_sources`` are kept on the outcome for the prediction tool.
     ``execution_plan`` (optional, from the endpoint when the orchestration layer is on): the tools it switches off (plan_disabled_tools) are REMOVED from the list the model is offered AND
     refused if the model calls one anyway (a prompt is not a gate). Only tool availability is enforced. With no plan nothing changes: same tools, same loop, byte for byte.
+    ``withhold_tools`` (optional): tool names the CALLER holds back for this one answer (the JIT fetch withholds save_memory on a turn that carries fetched papers), removed from the list and refused if called, exactly like a plan's.
     """
     outcome = ExecOutcome(role, user_tier=user_tier, user_id=user_id or "", rag_sources=list(rag_sources or []))
     if role not in SPECS:  # not one of the three roles: no tools at all, a plain call (same as a cross-check review)
@@ -582,7 +583,7 @@ async def tool_loop(client: Any, role: str, *, model: str, max_tokens: int, syst
 
     predictive = prediction_tools.offered(role, user_tier)  # [] unless this role and tier may log predictions
     modelling = scenario_modeler.tool_offered(role, user_tier)  # [] unless ENABLE_SCENARIO_MODELING is on and this role and tier may run a what-if model
-    disabled = plan_disabled_tools(role, execution_plan)  # empty with no plan
+    disabled = plan_disabled_tools(role, execution_plan) | set(withhold_tools or ())  # empty with no plan and no withheld tool
     internal = internal_rag_tools.offered(role, user_tier)  # [] unless the caller is on the internal tier (4), the module is on and this role owns a tool: with no tier, the list is exactly as before
     if internal and isinstance(execution_plan, dict) and execution_plan.get("status") == "ready":  # an orchestrated run may SEARCH the knowledge base, but never decide a proposal as a side effect
         disabled = disabled | {spec["name"] for spec in internal if spec["name"] != internal_rag_tools.TOOL_QUERY}
