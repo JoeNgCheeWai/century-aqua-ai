@@ -1,0 +1,204 @@
+{
+  "read_only": true,
+  "window_days": 30,
+  "vectors": {
+    "available": true,
+    "total_chunks": 542,
+    "dimension": 1536,
+    "namespaces": [
+      {
+        "namespace": "knowledge_base",
+        "chunks": 342
+      },
+      {
+        "namespace": "__default__",
+        "chunks": 156
+      },
+      {
+        "namespace": "tech_literature",
+        "chunks": 36
+      },
+      {
+        "namespace": "executive_memory",
+        "chunks": 7
+      },
+      {
+        "namespace": "century_internal_rag",
+        "chunks": 1
+      }
+    ]
+  },
+  "documents": {
+    "available": true,
+    "documents": 58,
+    "chunks": 61,
+    "unfinished_rows": 0,
+    "last_ingested": "2026-12-15T10:32:48.974000Z",
+    "window_days": 30,
+    "by_domain": [
+      {
+        "domain": "aquaculture_technology",
+        "documents": 10,
+        "chunks": 10
+      },
+      {
+        "domain": "geopolitics",
+        "documents": 10,
+        "chunks": 11
+      },
+      {
+        "domain": "climate_change",
+        "documents": 10,
+        "chunks": 10
+      },
+      {
+        "domain": "fish_health",
+        "documents": 10,
+        "chunks": 10
+      },
+      {
+        "domain": "aqua_economics",
+        "documents": 9,
+        "chunks": 11
+      },
+      {
+        "domain": "aquaculture_general",
+        "documents": 9,
+        "chunks": 9
+      }
+    ],
+    "by_day": [
+      {
+        "day": "2026-12-15",
+        "documents": 29
+      },
+      {
+        "day": "2026-12-06",
+        "documents": 29
+      }
+    ],
+    "newest": [
+      {
+        "ingested_at": "2026-12-15T10:32:48.974000Z",
+        "title": "IFFO reports major increases in fishmeal and fish oil production | The Fish Site",
+        "domain": "aqua_economics"
+      },
+      {
+        "ingested_at": "2026-12-15T10:32:42.798000Z",
+        "title": "Fishmeal prices to top out at $1,500 per tonne | The Fish Site",
+        "domain": "aqua_economics"
+      },
+      {
+        "ingested_at": "2026-12-15T10:32:37.158000Z",
+        "title": "Shrimp feeds of the future | The Fish Site",
+        "domain": "aqua_economics"
+      },
+      {
+        "ingested_at": "2026-12-15T10:32:31.587000Z",
+        "title": "Typology Of Compounded Aquafeed In Western Europe And Asia, Part 2 | The Fish Site",
+        "domain": "aqua_economics"
+      },
+      {
+        "ingested_at": "2026-12-15T10:32:26.037000Z",
+        "title": "Preliminary note on the impact of rising feed ingredient ...",
+        "domain": "aqua_economics"
+      }
+    ]
+  },
+  "requests": {
+    "available": true,
+    "window_days": 30,
+    "by_status": {
+      "FAILED": 3,
+      "PENDING": 9,
+      "DONE": 12
+    },
+    "failure_rate": 0.2,
+    "last_processed": "2026-12-30T05:29:38.201000Z",
+    "failed_analysed": 3,
+    "failures": {
+      "by_kind": {
+        "search_failed": 3
+      },
+      "rejection_reasons": {},
+      "error_types": {}
+    }
+  },
+  "cycles": {
+    "available": true,
+    "rows_read": 5,
+    "row_limit": 200,
+    "by_action": {
+      "fetch_cycle": 4,
+      "fetch_sweep": 1
+    },
+    "last_run": "2026-12-30T05:29:40.653000Z",
+    "totals": {
+      "ingested": 58,
+      "duplicates": 1,
+      "rejected": 0,
+      "failed": 0,
+      "off_source": 0,
+      "low_reliability": 1
+    },
+    "window_days": 30
+  },
+  "audited": {
+    "available": true,
+    "papers": 313,
+    "chunks": 325,
+    "unknown_domain_papers": 52,
+    "by_domain": [
+      {
+        "domain": "scholar_academic",
+        "vocabulary": "registry",
+        "papers": 107,
+        "chunks": 112,
+        "last_fetched": "2026-12-29T15:50:16Z"
+      },
+      {
+        "domain": "climate_change",
+        "vocabulary": "registry",
+        "papers": 50,
+        "chunks": 52,
+        "last_fetched": "2026-12-11T08:58:35Z"
+      },
+      {
+        "domain": "aquaculture_technology",
+        "vocabulary": "registry",
+        "papers": 50,
+        "chunks": 51,
+        "last_fetched": "2026-12-11T08:57:49Z"
+      },
+      {
+        "domain": "fish_health",
+        "vocabulary": "registry",
+        "papers": 50,
+        "chunks": 52,
+        "last_fetched": "2026-12-11T08:56:59Z"
+      },
+      {
+        "domain": "fish_microbiology",
+        "vocabulary": "unknown",
+        "papers": 37,
+        "chunks": 39,
+        "last_fetched": "2026-12-11T12:10:14Z"
+      },
+      {
+        "domain": "aquaculture_operations",
+        "vocabulary": "unknown",
+        "papers": 15,
+        "chunks": 15,
+        "last_fetched": "2026-12-11T12:10:20Z"
+      },
+      {
+        "domain": "ai_safety",
+        "vocabulary": "tech_literature",
+        "papers": 4,
+        "chunks": 4,
+        "last_fetched": "2026-12-30T05:35:52.054000Z"
+      }
+    ]
+  },
+  "note": "Counts only. The manual PubMed fetchers and the tech-literature run are in the vector counts and in `audited`, not in the document table, which covers the web fetcher's pages."
+}

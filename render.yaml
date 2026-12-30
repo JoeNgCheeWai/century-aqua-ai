@@ -200,6 +200,13 @@ services:
         sync: false          # secret; random 64-char hex signing the Mission Control session cookie (frontend host)
       - key: GOVERNANCE_DATABASE_URL
         sync: false          # secret; the Neon URL. Enables the audit log, agent state and kill switch
+      # WEB FETCHING SWITCH (Fetcher Sprint 2 close-out, SYSTEM_MANUAL 8.22). KNOWLEDGE_INGEST lets anything that reads the web and spends embeddings run: the daily cycle
+      # (POST /api/fetch-orchestration/run, called by .github/workflows/daily-fetch.yml), the 48-hour strategic sweep (ENABLE_SCHEDULED_FETCH, default on) and the COO's fetch queue.
+      # Each of them checks it on every call and, when it is not on, skips and says so ("fetching is switched OFF"); it needs TAVILY_API_KEY as well, which is a dashboard secret and is
+      # not in this file. To pause web fetching without a deploy set it to "false" in the dashboard, then change this file too (a Blueprint sync resets a dashboard-only change).
+      # It does NOT gate caip-sustainable-fetcher (the PubMed cron job below), which never reads it.
+      - key: KNOWLEDGE_INGEST
+        value: "true"
       - key: PINECONE_API_KEY
         sync: false          # secret; AI_CAO knowledge base (RAG)
       - key: PINECONE_INDEX
@@ -384,6 +391,8 @@ services:
         sync: false
       - key: GOVERNANCE_DATABASE_URL
         sync: false
+      - key: KNOWLEDGE_INGEST
+        value: "false"  # deliberately off: the knowledge base namespace is not split per service and the index is a dashboard value (it may be production's), so staging does not fetch until the owner has checked
       - key: PINECONE_API_KEY
         sync: false
       - key: PINECONE_INDEX

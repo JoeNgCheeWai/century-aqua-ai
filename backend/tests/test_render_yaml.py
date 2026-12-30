@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 DEAD_BRANCH = "feat/memory-controller"  # staging used to follow it; it is not on origin (git ls-remote --heads origin feat/memory-controller prints nothing)
 STAGING_BRANCH = "main"
-DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE",)  # the ONLY variable allowed to differ between production and staging
+DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE", "KNOWLEDGE_INGEST")  # the ONLY variables allowed to differ between production and staging (staging does not fetch until the owner has checked which index it writes to)
 SECRETISH = re.compile(r"(_KEY|_SECRET|_TOKEN|_PIN|_PAT|DATABASE_URL)$")  # suffixes, so CAO_MAX_TOKENS (a number cap) is not mistaken for a secret
 
 
@@ -131,6 +131,11 @@ class RenderYamlTests(unittest.TestCase):
                 if SECRETISH.search(var["key"]):
                     self.assertIs(var.get("sync"), False, (service["name"], var["key"]))
                     self.assertNotIn("value", var, (service["name"], var["key"]))
+
+    def test_web_fetching_is_on_in_production_off_in_staging_and_not_on_the_cron_job(self):
+        self.assertEqual(self.env(self.main)["KNOWLEDGE_INGEST"], {"key": "KNOWLEDGE_INGEST", "value": "true"})  # a quoted string: Render env values are strings
+        self.assertEqual(self.env(self.staging)["KNOWLEDGE_INGEST"]["value"], "false")  # the knowledge base namespace is not split per service, so staging stays off
+        self.assertNotIn("KNOWLEDGE_INGEST", self.env(self.cron))  # the PubMed cron job never reads it
 
     def test_the_database_staging_uses_is_not_decided_in_this_file(self):
         self.assertEqual(self.env(self.staging)["GOVERNANCE_DATABASE_URL"], {"key": "GOVERNANCE_DATABASE_URL", "sync": False})
