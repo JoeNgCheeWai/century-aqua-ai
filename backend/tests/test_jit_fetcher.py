@@ -304,69 +304,201 @@ class BoundsAndErrorsTests(Base):
 
 
 
+class KeywordTests(unittest.TestCase):
+    """THE PHASE 1 BUG: PubMed ANDs every word of what it is sent, so a whole question (or four keywords with a place name in them) found nothing and the run came back with candidates 0 and no error."""
+
+    def test_the_failing_question_becomes_its_keywords(self):
+        self.assertEqual(jit.extract_keywords("streptococcosis vaccine tilapia Vietnam"), ["streptococcosis", "vaccine", "tilapia", "vietnam"])
+
+    def test_a_sentence_loses_its_filler_and_keeps_its_order(self):
+        self.assertEqual(jit.extract_keywords("what treats columnaris in tilapia, with the doses?"), ["treats", "columnaris", "tilapia"])
+        self.assertEqual(jit.extract_keywords("Tell me about the best sensors for dissolved oxygen in biofloc tanks"), ["sensors", "dissolved", "oxygen", "biofloc", "tanks"])
+
+    def test_it_is_capped_deduplicated_and_lower_case(self):
+        self.assertEqual(jit.extract_keywords("Tilapia tilapia TILAPIA one two three four five six"), ["tilapia", "one", "two", "three", "four"])
+        self.assertEqual(len(jit.extract_keywords("alpha bravo charlie delta echo foxtrot golf")), jit.MAX_TERMS)
+
+    def test_nothing_in_a_question_can_become_a_pubmed_operator_or_field_tag(self):
+        words = jit.extract_keywords('x[Title] OR (y) "z" AND NOT w* [MeSH Terms] 12345[uid] fish; DROP')
+        for word in words:
+            self.assertRegex(word, r"^[a-z0-9-]+$")
+        self.assertNotIn("or", words)
+        self.assertNotIn("and", words)
+
+    def test_a_question_of_only_filler_has_no_keywords(self):
+        self.assertEqual(jit.extract_keywords("what is the best way to do this?"), [])
+        self.assertEqual(jit.extract_keywords("???"), [])
+
+    def test_relaxation_drops_the_last_keyword_first_and_stops_at_two(self):
+        self.assertEqual(jit.relaxations(["a1", "b2", "c3", "d4", "e5"]), [["a1", "b2", "c3", "d4", "e5"], ["a1", "b2", "c3", "d4"], ["a1", "b2", "c3"], ["a1", "b2"]])
+        self.assertEqual(jit.relaxations(["a1", "b2", "c3"]), [["a1", "b2", "c3"], ["a1", "b2"]])
+        self.assertEqual(jit.relaxations(["a1", "b2"]), [["a1", "b2"]])
+        self.assertEqual(jit.relaxations(["a1"]), [["a1"]])
+        self.assertEqual(jit.relaxations([]), [])
+
+    def test_the_search_count_is_bounded(self):
+        self.assertLessEqual(len(jit.relaxations([f"k{i}" for i in range(50)])), jit.MAX_ATTEMPTS)
+
+    def test_every_registered_domain_has_an_aquaculture_scope(self):
+        from app.orchestration import domain_registry
+
+        for domain in domain_registry.DOMAINS:
+            self.assertRegex(jit.pubmed_scope(domain), r"aquaculture|fish", domain)
+        self.assertIn("aquatic", jit.pubmed_scope("fish_health"))
+
+class FakeNcbi:
+    """NCBI's esearch and efetch as stand-ins that obey PubMed's real rule: every word is ANDed, so a query matches only if EVERY term is in some paper. Records every query sent."""
+
+    def __init__(self, corpus=(), esearch_error=None, esearch_body=None, efetch_papers=None):
+        self.corpus = [set(words) for words in corpus]
+        self.esearch_error, self.esearch_body, self.efetch_papers = esearch_error, esearch_body, efetch_papers
+        self.queries = []
+
+    def http_get(self, url, params=None, **kw):
+        import json
+
+        if self.esearch_error:
+            raise self.esearch_error
+        if self.esearch_body is not None:
+            return self.esearch_body.encode()
+        term = params["term"]
+        self.queries.append(term)
+        required = [t.strip().lower() for t in term.split(" AND ") if not t.strip().startswith("(")]
+        ids = [str(n + 1) for n, doc in enumerate(self.corpus) if all(t in doc for t in required)]
+        return json.dumps({"esearchresult": {"count": str(len(ids)), "idlist": ids, "querytranslation": "translated: " + term}}).encode()
+
+    def efetch(self, pmids, query=""):
+        if self.efetch_papers is not None:
+            return list(self.efetch_papers)
+        return [FakePubmedPaper(i) for i in pmids]
+
+
 class FakePubmedPaper:
     def __init__(self, n):
         self.pmid, self.title, self.abstract, self.journal, self.year, self.doi = str(n), f"PubMed {n}", f"Abstract {n}", "J Fish Dis", 2025, ""
 
 
-class DefaultSearchTests(unittest.TestCase):
-    """The real default_search, with the two things it touches (the shared PubMed helpers and arXiv) replaced."""
+class SearchBase(unittest.TestCase):
+    """The REAL search_with_diagnostics, with only the two network calls (NCBI and arXiv) replaced."""
 
     def setUp(self):
         import _fetch_common as fc
 
         self.fc = fc
-        self.pubmed_calls = []
+        self.ncbi = FakeNcbi(corpus=[("streptococcosis", "vaccine", "tilapia"), ("streptococcosis", "vaccine", "tilapia", "feed"), ("streptococcosis", "tilapia")])
+        self.arxiv_calls = []
+        self.arxiv_papers = []
 
-        def esearch(query, retmax=60):
-            self.pubmed_calls.append(("esearch", query, retmax))
-            return [str(i) for i in range(1, retmax + 1)]
+        def fake_arxiv(query, max_results=50):
+            self.arxiv_calls.append(query)
+            return self.arxiv_papers
 
-        self.patches = [mock.patch.object(fc, "search_pubmed_ids", esearch),
-                        mock.patch.object(fc, "fetch_pubmed_abstracts", lambda ids, query="": [FakePubmedPaper(i) for i in ids])]
-        for patcher in self.patches:
+        for patcher in (mock.patch.object(fc, "http_get", self.ncbi.http_get), mock.patch.object(fc, "fetch_pubmed_abstracts", self.ncbi.efetch),
+                        mock.patch.object(fc.RATE_LIMITER, "wait", lambda: None), mock.patch.object(tli, "fetch_arxiv", fake_arxiv), mock.patch("builtins.print")):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_pubmed_only_for_a_fish_health_question(self):
-        with mock.patch.object(tli, "fetch_arxiv") as arxiv:
-            papers = jit.default_search(QUESTION, "fish_health")
-        arxiv.assert_not_called()
-        self.assertEqual(len(papers), jit.MAX_CANDIDATES)
-        self.assertEqual(papers[0]["source"], "PubMed")
-        self.assertTrue(papers[0]["url"].startswith("https://pubmed.ncbi.nlm.nih.gov/"))
 
-    def test_arxiv_is_added_for_aquaculture_technology_and_the_total_is_capped(self):
-        arxiv_papers = [{"title": f"arXiv {i}", "abstract": "a", "url": f"https://arxiv.org/abs/{i}", "source": "arXiv"} for i in range(9)]
-        with mock.patch.object(tli, "fetch_arxiv", return_value=arxiv_papers) as arxiv:
-            papers = jit.default_search(QUESTION, "aquaculture_technology")
-        arxiv.assert_called_once_with(QUESTION, jit.ARXIV_LIMIT)
-        self.assertLessEqual(len(papers), jit.MAX_CANDIDATES)
-        self.assertEqual({p["source"] for p in papers}, {"PubMed", "arXiv"})
-        self.assertEqual(self.pubmed_calls[0][2], jit.PUBMED_LIMIT_WITH_ARXIV)
+class QueryTests(SearchBase):
+    def test_the_question_that_found_nothing_now_finds_papers_by_relaxing_the_query(self):
+        papers, sources = jit.search_with_diagnostics("streptococcosis vaccine tilapia Vietnam", "fish_health")
+        self.assertGreater(len(papers), 0)  # "vietnam" is in no paper: the strict four-keyword query finds nothing, the three-keyword one does
+        attempts = sources["pubmed"]["attempts"]
+        self.assertEqual([a["hits"] for a in attempts], [0, 2])
+        self.assertIn("vietnam", attempts[0]["query"])
+        self.assertNotIn("vietnam", attempts[1]["query"])
+        self.assertEqual(sources["keywords"], ["streptococcosis", "vaccine", "tilapia", "vietnam"])
 
-    def test_duplicates_are_dropped(self):
-        same = [{"title": "T", "abstract": "a", "url": "https://arxiv.org/abs/1", "source": "arXiv"}] * 3
-        with mock.patch.object(tli, "fetch_arxiv", return_value=same):
-            papers = jit.default_search(QUESTION, "aquaculture_technology")
-        self.assertEqual(len([p for p in papers if p["source"] == "arXiv"]), 1)
+    def test_the_query_sent_is_keywords_joined_by_and_inside_an_aquaculture_scope(self):
+        jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
+        self.assertEqual(self.ncbi.queries[0], "streptococcosis AND vaccine AND " + jit.pubmed_scope("fish_health"))
 
-    def test_a_dead_pubmed_with_no_arxiv_is_a_source_error_carrying_only_the_type(self):
-        def broken(query, retmax=60):
-            raise self.fc.FetchError("HTTP 500 with a url?api_key=secret")
+    def test_the_whole_question_is_never_sent_as_it_is(self):
+        jit.search_with_diagnostics("what treats columnaris in tilapia, with the doses?", "fish_health")
+        for query in self.ncbi.queries:
+            for bad in ("what", "?", ","):
+                self.assertNotIn(bad, query)
 
-        with mock.patch.object(self.fc, "search_pubmed_ids", broken):
+    def test_a_first_query_that_succeeds_makes_one_search_only(self):
+        jit.search_with_diagnostics("streptococcosis vaccine tilapia", "fish_health")
+        self.assertEqual(len(self.ncbi.queries), 1)
+
+    def test_every_attempt_is_bounded(self):
+        self.ncbi.corpus = []
+        _, sources = jit.search_with_diagnostics("alpha bravo charlie delta echo foxtrot", "fish_health")
+        self.assertEqual(len(self.ncbi.queries), jit.MAX_ATTEMPTS)
+        self.assertEqual(sources["pubmed"]["attempts"][-1]["hits"], 0)
+
+    def test_records_with_no_abstract_are_skipped_and_the_next_query_is_tried(self):
+        self.ncbi.efetch_papers = []  # PubMed had ids, but every record lacked an abstract or a year (the shared parser drops those)
+        papers, sources = jit.search_with_diagnostics("streptococcosis vaccine tilapia", "fish_health")
+        self.assertEqual(papers, [])
+        self.assertEqual(sources["pubmed"]["attempts"][0]["usable"], 0)
+        self.assertGreater(len(self.ncbi.queries), 1)
+
+    def test_a_question_with_no_keyword_sends_nothing(self):
+        papers, sources = jit.search_with_diagnostics("what is the best way to do this?", "fish_health")
+        self.assertEqual((papers, sources["keywords"], self.ncbi.queries), ([], [], []))
+
+    def test_default_search_returns_just_the_candidates(self):
+        self.assertEqual([p["source"] for p in jit.default_search("streptococcosis vaccine tilapia", "fish_health")][:1], ["PubMed"])
+
+
+
+class FailureTests(SearchBase):
+    def test_an_error_inside_an_http_200_is_a_failure_not_zero_hits(self):
+        self.ncbi.esearch_body = '{"error": "API rate limit exceeded", "api-key": "x", "count": "4"}'
+        with self.assertRaises(jit.SourceError) as caught:
+            jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
+        self.assertEqual(str(caught.exception), "NcbiError")
+        self.assertEqual(caught.exception.sources["pubmed"]["error"], "NcbiError")
+
+    def test_a_query_error_reported_by_pubmed_is_a_failure(self):
+        self.ncbi.esearch_body = '{"esearchresult": {"ERROR": "Invalid query syntax", "count": "0", "idlist": []}}'
+        with self.assertRaises(jit.SourceError) as caught:
+            jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
+        self.assertEqual(str(caught.exception), "NcbiQueryError")
+
+    def test_a_network_failure_carries_only_the_exception_type_and_logs_the_traceback(self):
+        self.ncbi.esearch_error = self.fc.FetchError("HTTP 503 url=https://x?api_key=SECRET")
+        with self.assertLogs("app.orchestration.jit_fetcher", level="WARNING") as logs:
             with self.assertRaises(jit.SourceError) as caught:
-                jit.default_search(QUESTION, "fish_health")
+                jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
         self.assertEqual(str(caught.exception), "FetchError")
+        self.assertNotIn("SECRET", str(caught.exception))
+        self.assertTrue(any(record.exc_info for record in logs.records))  # the full traceback is in the log
+
+    def test_unreadable_json_is_a_failure_with_its_type(self):
+        self.ncbi.esearch_body = "<html>Service unavailable</html>"
+        with self.assertRaises(jit.SourceError) as caught:
+            jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
+        self.assertEqual(str(caught.exception), "JSONDecodeError")
+
+
+class ArxivTests(SearchBase):
+    def test_pubmed_only_for_a_fish_health_question(self):
+        jit.search_with_diagnostics("streptococcosis vaccine tilapia", "fish_health")
+        self.assertEqual(self.arxiv_calls, [])
+
+    def test_arxiv_is_added_for_aquaculture_technology_in_its_field_syntax(self):
+        self.arxiv_papers = [{"title": "A", "abstract": "a", "url": "https://arxiv.org/abs/1", "source": "arXiv"}]
+        papers, sources = jit.search_with_diagnostics("streptococcosis vaccine tilapia", "aquaculture_technology")
+        self.assertEqual(self.arxiv_calls, ["abs:streptococcosis AND abs:vaccine AND abs:tilapia"])
+        self.assertEqual({p["source"] for p in papers}, {"PubMed", "arXiv"})
+        self.assertEqual(sources["arxiv"], {"query": self.arxiv_calls[0], "found": 1})
 
     def test_a_dead_pubmed_is_survived_when_arxiv_answers(self):
-        def broken(query, retmax=60):
-            raise self.fc.FetchError("down")
+        self.ncbi.esearch_error = self.fc.FetchError("down")
+        self.arxiv_papers = [{"title": "A", "abstract": "a", "url": "https://arxiv.org/abs/1", "source": "arXiv"}]
+        papers, _ = jit.search_with_diagnostics("streptococcosis vaccine tilapia", "aquaculture_technology")
+        self.assertEqual([p["source"] for p in papers], ["arXiv"])
 
-        arxiv_papers = [{"title": "A", "abstract": "a", "url": "https://arxiv.org/abs/1", "source": "arXiv"}]
-        with mock.patch.object(self.fc, "search_pubmed_ids", broken), mock.patch.object(tli, "fetch_arxiv", return_value=arxiv_papers):
-            self.assertEqual([p["source"] for p in jit.default_search(QUESTION, "aquaculture_technology")], ["arXiv"])
+    def test_the_total_is_capped_and_duplicates_are_dropped(self):
+        self.arxiv_papers = [{"title": f"X{i}", "abstract": "a", "url": "https://arxiv.org/abs/1", "source": "arXiv"} for i in range(5)]
+        papers, _ = jit.search_with_diagnostics("streptococcosis vaccine tilapia", "aquaculture_technology")
+        self.assertEqual(len([p for p in papers if p["source"] == "arXiv"]), 1)
+        self.assertLessEqual(len(papers), jit.MAX_CANDIDATES)
+
 
 
 
@@ -399,6 +531,97 @@ class DefaultScoreAndSummaryTests(unittest.TestCase):
     def test_the_summary_falls_back_to_the_abstract_and_never_raises(self):
         with mock.patch.object(tli, "haiku_complete", side_effect=RuntimeError("down")), mock.patch.object(tli, "_configured", return_value=True):
             self.assertEqual(jit.default_summary({"title": "T", "abstract": "The abstract."}), "The abstract.")
+
+class VisibleErrorTests(Base):
+    """THE SILENT FAILURE: an empty answer used to look like nothing had happened. Now a failure says what failed and an empty answer says why it is empty."""
+
+    def test_an_unreachable_pubmed_returns_the_error_with_the_exception_type(self):
+        self.stubs.fail_search = jit.SourceError("FetchError")
+        result = self.fetch()
+        self.assertEqual(result["error"], "PubMed query failed: FetchError")
+        self.assertEqual((result["papers"], result["candidates"], result["cost_usd"], result["cached"]), ([], 0, 0.0, False))
+
+    def test_an_unexpected_exception_in_the_search_is_named_by_type_only(self):
+        self.stubs.fail_search = RuntimeError("secret http://x?api_key=abc")
+        result = self.fetch()
+        self.assertEqual(result["error"], "PubMed query failed: RuntimeError")
+        self.assertNotIn("secret", repr(result))
+
+    def test_what_was_tried_travels_with_the_error(self):
+        error = jit.SourceError("FetchError")
+        error.sources = {"keywords": ["a1", "b2"], "pubmed": {"attempts": [{"query": "a1 AND b2", "hits": 0}], "error": "FetchError"}}
+        self.stubs.fail_search = error
+        self.assertEqual(self.fetch()["sources"]["pubmed"]["error"], "FetchError")
+
+    def test_no_candidates_is_a_note_not_an_error_and_says_why(self):
+        self.stubs.papers = []
+        result = self.fetch()
+        self.assertNotIn("error", result)
+        self.assertIn("note", result)
+        self.assertIn("no papers", result["note"])
+        self.assertEqual((result["candidates"], result["cost_usd"]), (0, 0.0))
+
+    def test_an_empty_answer_is_not_cached_so_the_next_call_looks_again(self):
+        self.stubs.papers = []
+        self.fetch()
+        self.stubs.papers = [paper(i) for i in range(1, 4)]
+        self.assertFalse(self.fetch()["cached"])
+        self.assertEqual(len(self.stubs.scored), 3)
+
+    def test_a_question_with_no_keywords_says_so_in_the_note(self):
+        with mock.patch.object(jit, "extract_keywords", return_value=[]), mock.patch("builtins.print"):
+            result = run(jit.fetch_papers("what is the best way to do this?", "fish_health", 3, score=self.stubs.score, summarise=self.stubs.summarise))
+        self.assertEqual(result["note"], "the question has no searchable keyword")
+
+    def test_the_run_prints_its_trail_to_stdout_with_the_query_and_never_the_response_body(self):
+        import contextlib
+        import io
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            run(jit.fetch_papers("streptococcosis vaccine tilapia", "fish_health", 3, search=lambda q, d: [paper(1)], score=self.stubs.score, summarise=self.stubs.summarise))
+        printed = buffer.getvalue()
+        self.assertIn("jit_fetcher: fetching for domain fish_health", printed)
+        self.assertIn("1 candidate(s) to score", printed)
+        self.assertIn(jit.query_hash("streptococcosis vaccine tilapia"), printed)
+
+
+class SuccessIsDiagnosableTests(SearchBase):
+    """A SUCCESSFUL run through the real search keeps what was tried, so it can be diagnosed afterwards without a script."""
+
+    def test_a_good_run_returns_candidates_the_queries_tried_and_prints_a_done_line(self):
+        lines = []
+        stubs = Stubs()
+        with mock.patch("builtins.print", lambda *a, **k: lines.append(" ".join(str(x) for x in a))), mock.patch.object(tli, "is_configured", return_value=True):
+            jit.clear_cache()
+            self.addCleanup(jit.clear_cache)
+            result = run(jit.fetch_papers("streptococcosis vaccine tilapia Vietnam", "fish_health", 3, score=stubs.score, summarise=stubs.summarise))
+        self.assertGreater(result["candidates"], 0)
+        self.assertEqual(len(result["papers"]), 2)  # the fake corpus holds two papers that match the relaxed query
+        self.assertNotIn("error", result)
+        self.assertEqual([a["hits"] for a in result["sources"]["pubmed"]["attempts"]], [0, 2])
+        self.assertTrue(any(line.startswith("jit_fetcher: done: 2 kept") for line in lines))
+
+
+class VisibleSearchTrailTests(SearchBase):
+    def test_the_pubmed_query_and_its_outcome_are_printed(self):
+        lines = []
+        with mock.patch("builtins.print", lambda *a, **k: lines.append(" ".join(str(x) for x in a))):
+            jit.search_with_diagnostics("streptococcosis vaccine tilapia Vietnam", "fish_health")
+        printed = "\n".join(lines)
+        self.assertIn("PubMed query 1: streptococcosis AND vaccine AND tilapia AND vietnam AND (", printed)
+        self.assertIn("PubMed query 1: 0 hits", printed)
+        self.assertIn("PubMed query 2: 2 hits, 2 ids fetched, 2 usable", printed)
+
+    def test_a_failure_is_printed_with_its_type(self):
+        self.ncbi.esearch_error = self.fc.FetchError("HTTP 503")
+        buffer = []
+        with mock.patch("builtins.print", lambda *a, **k: buffer.append(" ".join(str(x) for x in a))):
+            with self.assertRaises(jit.SourceError):
+                jit.search_with_diagnostics("streptococcosis vaccine", "fish_health")
+        self.assertTrue(any("the PubMed search failed (FetchError: HTTP 503)" in line for line in buffer))
+
+
 
 
 class SwitchTests(unittest.TestCase):
