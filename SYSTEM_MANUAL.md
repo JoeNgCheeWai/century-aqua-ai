@@ -1272,7 +1272,7 @@ Truthy values for flags: exactly `on`, `true`, `1`, `yes` (case and spaces ignor
 | `PROPOSAL_AUTOMATOR_ENABLED` | Background COO routing of proposals. Exactly `true` | off | not set | YES | `orchestration/proposal_automator.py` |
 | `PROPOSAL_AUTOMATOR_POLL_INTERVAL`, `PROPOSAL_AUTOMATOR_MAX_ATTEMPTS` | Poll seconds, attempts per proposal | 10, 2 | not set | n/a | `orchestration/proposal_automator.py` |
 | `ENABLE_SCHEDULED_FETCH` | 48-hour strategic fetch sweep. `false`, `off`, `0`, `no` turn it off; a typo is OFF | ON | not set | YES | `orchestration/fetch_scheduler.py` |
-| `KNOWLEDGE_INGEST` | Lets any fetching run. Needs `TAVILY_API_KEY` too | off | not set | YES | `agents/knowledge_queue.py` |
+| `KNOWLEDGE_INGEST` | Lets any web fetching run (daily cycle, 48-hour sweep, COO queue). Needs `TAVILY_API_KEY` too. Not read by the PubMed cron job | off | `"true"` on `caip-backend`, `"false"` on staging (the knowledge base namespace is not split per service; turn it on only after checking staging's Pinecone index) | YES | `agents/knowledge_queue.py` |
 | `ORCHESTRATION_OPTIMIZER` | `off`, `shadow`, `on`. Tightens limits for Enterprise and Consultation | `on` | not set | YES (`off`) | `orchestration/optimization_engine.py` |
 | `ORCHESTRATION_OPTIMIZER_SCHEDULE` | Starts the 24-hour learning job | off | `"true"` | YES | `orchestration/optimization_engine.py` |
 | `ORCHESTRATION_MEMORY` | `off`, `shadow`, `on`. A typo means off | `on` | not set | YES (`off`) | `orchestration/memory_controller.py` |
