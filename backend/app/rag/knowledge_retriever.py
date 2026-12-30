@@ -257,6 +257,27 @@ def knowledge_args_for(user_tier: Any, execution_plan: Any = None, query_type: A
         return {}
 
 
+CONFIDENCE_TOP_N = 3  # how many of the best similarity scores the confidence is the mean of
+
+
+def confidence_score(chunks: Any, sources: Any = None, top_n: int = CONFIDENCE_TOP_N) -> float:
+    """
+    How well the library answered a question, 0.0 to 1.0: the MEAN of the ``top_n`` best similarity scores among everything retrieved for the prompt, the knowledge_base ``chunks``
+    (dicts with a ``score``) and, when the caller has them, the ``sources`` of the other library search (objects or dicts with a ``score``). Nothing retrieved is 0.0. A score that is
+    missing, not a number or not finite is ignored, one outside 0..1 is clamped. Pure; NEVER RAISES. These are cosine scores of text-embedding-3-small, which run LOW (a good match is 0.5 to 0.7).
+    """
+    try:
+        scores: list[float] = []
+        for item in [*(chunks if isinstance(chunks, (list, tuple)) else []), *(sources if isinstance(sources, (list, tuple)) else [])]:
+            value = _number(_read(item, "score", None))
+            if value is not None:
+                scores.append(min(1.0, max(0.0, value)))
+        best = sorted(scores, reverse=True)[: max(1, int(top_n))]
+        return round(sum(best) / len(best), 6) if best else 0.0  # 6 places: absorbs float noise (0.6 + 0.6 + 0.6) without moving a score across a threshold that is quoted to 2
+    except Exception:
+        return 0.0
+
+
 def format_knowledge_block(chunks: list[dict], max_chars: int = MAX_EXCERPT_CHARS) -> str:
     """The text appended to a system prompt for these chunks, or "" when there are none. Excerpts are labelled [Kn] and fenced as reference data."""
     blocks: list[str] = []

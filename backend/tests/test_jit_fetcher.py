@@ -637,7 +637,8 @@ class SwitchTests(unittest.TestCase):
 
         imports = re.compile(r"^\s*(from app\.orchestration import [^\n]*\bjit_fetcher\b|from app\.orchestration\.jit_fetcher import|import app\.orchestration\.jit_fetcher)", re.MULTILINE)
         importers = sorted(p.name for p in (BACKEND_DIR / "app").rglob("*.py") if p.name != "jit_fetcher.py" and imports.search(p.read_text(encoding="utf-8")))
-        self.assertEqual(importers, ["exec_tools.py"])  # Phase 1: a real import in the tool only; not the retriever, not any agent loop
+        # Phase 2: the tool (exec_tools) and the integration layer (jit_context) are the only importers. An agent reaches the fetcher ONLY through jit_context, never directly.
+        self.assertEqual(importers, ["exec_tools.py", "jit_context.py"])
 
 
 if __name__ == "__main__":
