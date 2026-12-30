@@ -207,6 +207,17 @@ services:
       # It does NOT gate caip-sustainable-fetcher (the PubMed cron job below), which never reads it.
       - key: KNOWLEDGE_INGEST
         value: "true"
+      # JIT LITERATURE FETCH, Phase 1 (SYSTEM_MANUAL 8.23): OFF. No agent is offered the tool yet. JIT_FETCH_RELEVANCE_THRESHOLD is a record only: the threshold is the constant 0.7 in code.
+      - key: ENABLE_JIT_FETCH
+        value: "false"
+      - key: JIT_FETCH_MAX_PAPERS
+        value: "3"
+      - key: JIT_FETCH_RELEVANCE_THRESHOLD
+        value: "0.7"
+      - key: JIT_FETCH_DAILY_BUDGET_USD
+        value: "2.0"
+      - key: JIT_CACHE_TTL_HOURS
+        value: "24"
       - key: PINECONE_API_KEY
         sync: false          # secret; AI_CAO knowledge base (RAG)
       - key: PINECONE_INDEX
@@ -393,6 +404,17 @@ services:
         sync: false
       - key: KNOWLEDGE_INGEST
         value: "false"  # deliberately off: the knowledge base namespace is not split per service and the index is a dashboard value (it may be production's), so staging does not fetch until the owner has checked
+      # JIT LITERATURE FETCH, Phase 1 (SYSTEM_MANUAL 8.23): OFF. No agent is offered the tool yet. JIT_FETCH_RELEVANCE_THRESHOLD is a record only: the threshold is the constant 0.7 in code.
+      - key: ENABLE_JIT_FETCH
+        value: "false"
+      - key: JIT_FETCH_MAX_PAPERS
+        value: "3"
+      - key: JIT_FETCH_RELEVANCE_THRESHOLD
+        value: "0.7"
+      - key: JIT_FETCH_DAILY_BUDGET_USD
+        value: "2.0"
+      - key: JIT_CACHE_TTL_HOURS
+        value: "24"
       - key: PINECONE_API_KEY
         sync: false
       - key: PINECONE_INDEX

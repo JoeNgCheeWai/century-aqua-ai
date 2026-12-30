@@ -280,3 +280,109 @@ def reset_cost_governor() -> CostGovernor:
         _governor = CostGovernor()
         return _governor
 
+
+
+# ---------------------------------------------------------------------------------------------------- the JIT literature fetch's own daily budget
+JIT_BUDGET_ENV = "JIT_FETCH_DAILY_BUDGET_USD"
+DEFAULT_JIT_DAILY_USD = 2.0
+
+
+class JitFetchBudget:
+    """
+    The DAILY BUDGET of the just-in-time literature fetch (app/orchestration/jit_fetcher.py, the tool exec_tools.fetch_literature_on_demand). It is deliberately NOT a model of CostGovernor: it never
+    touches the security screen's totals, report or limits, and a busy fetch day cannot use them up (nor they it).
+
+        reserve(estimate)   -> (True, "ok") and HOLDS the estimate, or (False, "daily") when spent + held + estimate would pass the limit. The check and the hold are ONE step under a lock, so two
+                               calls at once cannot both fit into the last dollar.
+        settle(estimate, actual)   release the hold and record what the run really cost (a failed run settles with 0.0).
+        spend_today() / report()   what has been spent, held and what is left. The day is the UTC day; a new day starts again from zero.
+
+    The limit is JIT_FETCH_DAILY_BUDGET_USD (default 2.0 dollars; a value that is not an amount of dollars, 0 or more, is the default, with a warning). It is read on every call, so a change takes
+    effect at once. A limit of 0 refuses every run. HONEST LIMITS: the same as the governor's: ESTIMATES (a flat figure per Haiku call), IN MEMORY and PER PROCESS (a restart zeroes it; with N workers the
+    real ceiling is about N times the limit).
+    """
+
+    def __init__(self, *, clock: Callable[[], datetime] | None = None) -> None:
+        self._lock = threading.RLock()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._day = ""
+        self._spent = 0.0
+        self._held = 0.0
+        self._runs = 0
+        self._refused = 0
+        self._roll()
+
+    def _roll(self) -> None:
+        day = self._clock().strftime("%Y-%m-%d")
+        if day != self._day:  # holds are in-flight runs: they carry over a midnight and settle into the new day
+            self._day, self._spent, self._runs, self._refused = day, 0.0, 0, 0
+
+    @staticmethod
+    def limit() -> float:
+        return _env_amount(JIT_BUDGET_ENV, DEFAULT_JIT_DAILY_USD)
+
+    def reserve(self, estimated_cost: float) -> tuple[bool, str]:
+        """(True, "ok") with the estimate held, or (False, "daily") when it does not fit. A cost that is not an amount is refused. NEVER RAISES."""
+        try:
+            if not _amount(estimated_cost):
+                return False, "bad_estimate"
+            limit = self.limit()
+            with self._lock:
+                self._roll()
+                if self._spent + self._held + float(estimated_cost) > limit + 1e-12:
+                    self._refused += 1
+                    return False, "daily"
+                self._held += float(estimated_cost)
+                return True, "ok"
+        except Exception as exc:  # only the TYPE; a broken budget must not let a run through
+            logger.error("cost_governance: the JIT budget check failed (%s); the run is refused", type(exc).__name__)
+            return False, "check_failed"
+
+    def settle(self, estimated_cost: float, actual_cost: float) -> bool:
+        """Release a hold made by reserve() and record the actual cost. False (the hold is still released) when the actual cost is not an amount. NEVER RAISES."""
+        try:
+            with self._lock:
+                self._roll()
+                if _amount(estimated_cost):
+                    self._held = max(0.0, self._held - float(estimated_cost))
+                if not _amount(actual_cost):
+                    return False
+                self._spent += float(actual_cost)
+                self._runs += 1
+                return True
+        except Exception:
+            return False
+
+    def spend_today(self) -> float:
+        with self._lock:
+            self._roll()
+            return _money(self._spent)
+
+    def report(self) -> dict[str, Any]:
+        """{day, spend_today, held, daily_limit, remaining_today, runs_today, refused_today}."""
+        limit = self.limit()
+        with self._lock:
+            self._roll()
+            return {"day": self._day, "spend_today": _money(self._spent), "held": _money(self._held), "daily_limit": limit,
+                    "remaining_today": _money(max(0.0, limit - self._spent - self._held)), "runs_today": self._runs, "refused_today": self._refused}
+
+
+_jit_budget: JitFetchBudget | None = None
+
+
+def get_jit_budget() -> JitFetchBudget:
+    """The process-wide JIT fetch budget (created on first use)."""
+    global _jit_budget
+    with _singleton_lock:
+        if _jit_budget is None:
+            _jit_budget = JitFetchBudget()
+        return _jit_budget
+
+
+def reset_jit_budget() -> JitFetchBudget:
+    """A fresh, empty JIT budget replaces the current one: a test, or an operator starting over."""
+    global _jit_budget
+    with _singleton_lock:
+        _jit_budget = JitFetchBudget()
+        return _jit_budget
+
