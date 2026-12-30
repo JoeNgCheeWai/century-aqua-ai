@@ -415,6 +415,10 @@ async def get_cso_result(
             # literature is searched and the papers go in AFTER the cached prefix, marked [JIT-FETCHED LITERATURE]; a lower tier gets a note and NO fetch. An internal call (audit False: a cross-check) or one with no tier gets nothing. Never raises.
             system, jit = await jit_context.with_jit(system, AGENT_ID, query, chunks=kb_chunks, sources=sources, user_tier=user_tier, user_id=who, internal=not record)
             jit_chunks = jit["jit_chunks"]
+            withheld = jit_context.withheld_tools(jit)
+            if withheld:  # read-only and ephemeral: a turn that carries fetched papers may not SAVE a memory (the model's own save_memory is the one route from a paper into storage); search stays
+                memory_specs = [spec for spec in memory_specs if spec["name"] not in withheld]
+                memory_disabled = memory_disabled | withheld  # the handler refuses it too if the model calls it anyway
         if use_memory:
             # BOARDROOM MEMORY READ (ships OFF: ENABLE_BOARDROOM_MEMORY_READ): a boardroom sub-task carries no user_tier, so the read gate judged the CSO by its OWN minimum tier. With the switch on and the executor's
             # Tier 4 tier in scope, the gate judges the END USER's tier instead. ONLY the memory read gets it: user_tier itself (RAG sizing, the internal tools) is untouched. A cross-check (audit False) gets none.

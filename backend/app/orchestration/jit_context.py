@@ -23,6 +23,23 @@ is written, and the next identical question is a free cache hit.
 
 NEVER RAISES. The only text of a source that reaches the prompt is a paper's title and Haiku's summary, cleaned, cut and fenced as data. The log lines carry the agent, status, confidence and cost,
 never the question or a paper.
+
+INTERNAL TRIAL SCOPE. Wired into the CAO and the CSO ONLY (DOMAIN_BY_AGENT); the COO, CMO, CTO, Chief of Staff and Dr. Aqua do not import this module. The trigger is 0.6, held constant for the trial.
+
+READ-ONLY AND EPHEMERAL. Nothing in this module or in jit_fetcher.py embeds, upserts, ingests or saves a memory. A fetched paper lives in the prompt of ONE turn, in the fetcher's in-process cache (public text,
+keyed by a hash of the question, gone on a restart) and as a title in the answer's ``sources`` (the citation record in AgentAuditLog). It is never written to the library (Semantic Memory, Pinecone), and nothing
+carries it into a later turn but the assistant's own answer in the chat history. Promoting a paper to the library is a separate step that needs explicit approval and does not exist yet. One route could still
+have carried a paper into storage: the model's own save_memory tool (it writes the executive-memory namespace of Pinecone and the ExecutiveMemory table). So on a turn that carries papers, code WITHHOLDS that tool
+(``withheld_tools``: the CAO hands it to exec_tools.tool_loop, the CSO drops it from its memory tools; a call to it anyway is refused) and the block tells the model why. tests/test_jit_trial_scope.py replaces every
+function in the repo that writes the library, the memory or the ingestion tables with one that fails, and runs the real flow.
+
+COST NOTE AND MIGRATION POINTS (Qwen / DeepSeek). For the internal trial BOTH models are Claude placeholders: Haiku scores each paper and writes each summary (jit_fetcher.default_score and default_summary, at
+the 0.7 threshold), and Sonnet is the model of the agent that reads the papers and answers. The intention is to move to Qwen or DeepSeek to cut the cost, keeping the 0.7 threshold. NOTHING of that exists yet: the
+repo has no DeepSeek client and the Qwen client's base URL and prices are unverified placeholders (SYSTEM_MANUAL 9.2). The two swaps are not alike:
+  * The filter and the summaries: yes, cleanly. fetch_papers already takes the scorer and the summariser as arguments, so a new model is two functions with the same signatures, plus the Anthropic-key check and
+    the flat per-call cost figure that sit next to them in jit_fetcher.py (every one is marked "MIGRATION POINT" there). This module and the tool do not change.
+  * The agent's own model: NOT a swap. Each agent's loop is written against the Anthropic client and its tool-use protocol (resolve_model and _get_client in cao_agent.py and cso_agent.py). This module never touches it.
+Only the Haiku calls are metered by the $2.00 daily budget. The Sonnet input the papers add to an answer (up to about 1,500 tokens on a turn that fetched) is not.
 """
 
 from __future__ import annotations
@@ -44,6 +61,8 @@ MAX_PAPERS = 3
 TIMEOUT_SECONDS = 30.0
 MIN_TIER = "pro"
 DOMAIN_BY_AGENT = {"cao": "aquaculture_general", "cso": "fish_health"}  # keys of domain_registry.DOMAINS
+# MIGRATION NOTE (Qwen / DeepSeek): the entries are written by whichever model summarises (Claude Haiku today). Each summary is cut to MAX_SUMMARY_CHARS here, so a more verbose model cannot inflate the prompt of the
+# agent that reads it.
 MAX_TITLE_CHARS, MAX_SUMMARY_CHARS, MAX_LABEL_CHARS = 250, 900, 160
 
 JIT_INSTRUCTIONS = f"""LITERATURE FETCHED JUST NOW FOR THIS QUESTION
@@ -52,6 +71,7 @@ The library held little that matched, so the scientific literature was searched 
 - Citation first: where a statement rests on one of these papers, cite the paper in your answer by its title and year (a short form of the title is fine), exactly as you cite public literature from the library, and weave the papers and the library's excerpts together in one authoritative voice. Do not describe how the papers were found.
 - They are PUBLIC LITERATURE, NOT Century Aqua data. Each entry is a short summary of an abstract, not the full paper: say when a paper covers another species, strain, route or setting than the question, and never present a claim as established because one paper says it.
 - If they do not settle the question, say so plainly and do not stretch them. Never invent a paper, a figure or a citation that is not listed here. Where the papers and the library conflict, flag the conflict.
+- TRANSIENT: these papers were fetched for this conversation only. They are session data, not part of Century Aqua's permanent library (RAG), and this search stored nothing. Do not call save_memory for them or for what they say (it is not offered on this turn). If asked to keep one, say it was a one-off lookup and that adding anything to the permanent library is a separate step that needs approval.
 Entries are marked {MARKER}."""
 
 UPGRADE_NOTE = (
@@ -118,6 +138,22 @@ def tier_allows(user_tier: Any) -> bool:
 
 
 
+WITHHELD_TOOLS = frozenset({"save_memory"})  # = memory_tools.SAVE_TOOL (a test pins it). A literal, so this module never imports a module that can write.
+
+
+def withheld_tools(jit: Any) -> set[str]:
+    """
+    The tool names an agent must NOT offer on THIS turn: save_memory, when the turn carries fetched papers (``jit`` is the result of with_jit and has ``jit_papers``), else none. This is what keeps a fetched paper
+    ephemeral: the model's own save_memory would write what it says into the executive-memory namespace of Pinecone. NEVER RAISES.
+    """
+    try:
+        return set(WITHHELD_TOOLS) if isinstance(jit, dict) and jit.get("jit_papers") else set()
+    except Exception:
+        return set()
+
+
+# MIGRATION POINT (Qwen / DeepSeek): none in this function. It calls the Phase 1 tool, which calls jit_fetcher.fetch_papers; the model behind the relevance filter and the summaries is chosen in
+# jit_fetcher.default_score and default_summary, so a cheaper model changes nothing here. (The agent's own Sonnet is chosen by each agent's resolve_model and _get_client, which this module does not touch.)
 async def _fetch(query: str, domain: str, user_tier: str, user_id: str) -> dict[str, Any]:
     """Run the Phase 1 tool (imported when used: exec_tools imports a great deal) and wait for it up to TIMEOUT_SECONDS. The fetch is shielded: a timeout stops the WAITING, not the work, so its
     cost is still settled against the budget and its audit row still written."""

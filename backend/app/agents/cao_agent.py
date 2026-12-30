@@ -209,12 +209,14 @@ async def get_cao_result(
     system, sources = await _build_system_prompt(query, use_rag, retrieval_args) if retrieval_args else await _build_system_prompt(query, use_rag)
     kb_chunks: list[dict] = []  # the knowledge_base chunks put in the prompt; their document names are merged into ``sources`` below
     jit_chunks: list[dict] = []  # the papers a JIT fetch added (below); listed in the answer's sources like a library document, kept apart from kb_chunks
+    withheld: set[str] = set()  # tools NOT offered on this turn because it carries fetched papers (read-only and ephemeral: no save_memory)
     if use_rag:  # the knowledge_base namespace, filtered to chunks that list "cao" in agent_access_list; the prompt is returned unchanged when there is none (never raises)
         system, kb_chunks = await with_knowledge(system, AGENT_ID, query, **knowledge_args_for(user_tier, execution_plan))  # the END USER's tier and the plan's query type size the search (Doctrine 4.4); {} with no tier: the old call
         # JIT LITERATURE (orchestration/jit_context.py; ships OFF: ENABLE_JIT_FETCH): when the library's confidence is under 0.6 and the END USER is Pro or above, the literature is searched and the papers
         # go in AFTER the cached prefix, marked [JIT-FETCHED LITERATURE]; a lower tier gets a note and NO fetch. A call without its tools (a cross-check) or without a tier gets nothing. Never raises.
         system, jit = await jit_context.with_jit(system, AGENT_ID, query, chunks=kb_chunks, sources=sources, user_tier=user_tier, user_id=user_id, internal=not tools)
         jit_chunks = jit["jit_chunks"]
+        withheld = jit_context.withheld_tools(jit)
     if memory:  # the learning loop: the CAO's own past approved strategies that bear on this question (never raises)
         memory_controller.set_user_tier(user_tier)  # the read gate judges the END USER's tier; with none given it falls back to the agent's min_tier
         system, _ = await memory_controller.with_memory(system, AGENT_ID, query)  # through the memory controller (shadow by default)
@@ -240,7 +242,7 @@ async def get_cao_result(
     outcome = exec_tools.ExecOutcome(AGENT_ID)
     if tools:  # the CAO's read-only tools (exec_tools). A cross-check review gets none, exactly as before.
         response, outcome = await exec_tools.tool_loop(_get_client(), AGENT_ID, model=model_id, max_tokens=CAO_MAX_TOKENS, system=system, messages=messages,
-                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources), execution_plan=execution_plan)
+                                                       user_tier=user_tier, user_id=user_id, rag_sources=_source_labels(sources), execution_plan=execution_plan, withhold_tools=withheld)
     else:
         response = await specialist_debug.logged_create(
             "cao",

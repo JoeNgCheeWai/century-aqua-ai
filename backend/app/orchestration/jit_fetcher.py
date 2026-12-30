@@ -53,6 +53,8 @@ DEFAULT_MAX_PAPERS, HARD_MAX_PAPERS, MAX_CANDIDATES = 3, 5, 10
 PUBMED_LIMIT_WITH_ARXIV, ARXIV_LIMIT = 6, 4  # aquaculture_technology reads both; every other domain reads PubMed only
 ARXIV_DOMAINS = (domain_registry.DOMAIN_TECHNOLOGY,)
 MAX_QUERY_CHARS, MAX_SUMMARY_CHARS, MAX_TITLE_CHARS = 300, 1500, 300
+# MIGRATION POINT (Qwen / DeepSeek): this flat figure is ONE CLAUDE HAIKU call (cost_governance's estimate). A cheaper model has its own price: change it together with the model, or the budget check and the
+# cost in every result stop being true.
 CALL_COST_USD = HAIKU_COST_PER_CHECK_USD  # one Haiku call, a flat assumption (not a price list)
 RELEVANCE_TOKENS, SUMMARY_TOKENS = tli.RELEVANCE_MAX_TOKENS, tli.SUMMARY_MAX_TOKENS
 DEFAULT_CACHE_TTL_HOURS, MAX_CACHE_ENTRIES = 24.0, 100
@@ -310,6 +312,13 @@ def default_search(query: str, domain: str) -> list[dict[str, Any]]:
 
 
 # ------------------------------------------------------------------------------------------------ Haiku: the score and the summary
+# ---- MIGRATION POINTS FOR A CHEAPER MODEL (Qwen or DeepSeek) --------------------------------------------------------------------------------------------------------------
+# For the internal trial the relevance filter and the summaries are CLAUDE HAIKU calls: a PLACEHOLDER. fetch_papers() already takes the scorer and the summariser as arguments (``score=``, ``summarise=``), so a
+# new model is two functions with the same signatures as default_score and default_summary below, and nothing else in this pipeline changes. Keep RELEVANCE_THRESHOLD at 0.7, but first check the SCALE of the new
+# model's scores (one that gives 0.9 to everything would let everything in). Also Anthropic-specific: the ``tli.is_configured()`` check in fetch_papers (an ANTHROPIC_API_KEY) and CALL_COST_USD above.
+# NOTHING of this exists yet: the repo has no DeepSeek client, and the Qwen client's base URL and prices are unverified placeholders (SYSTEM_MANUAL 9.2).
+# The agent's own model (Sonnet) is NOT part of this file and is not a swap like this one: the agents' loops are written against the Anthropic client.
+# This pipeline is READ-ONLY: it never embeds, upserts or ingests (the fetched papers are returned to the caller and nothing else).
 _RELEVANCE_SYSTEM = (
     "Rate how relevant this paper is for answering the QUESTION, within the stated domain, on a scale of 0.0-1.0. A paper that only shares a keyword scores low. "
     'Return ONLY a JSON object: {"score": 0.X, "reasoning": "brief"}\n'
@@ -323,6 +332,7 @@ def default_score(paper: dict[str, Any], query: str, domain: str) -> float | Non
     if not text:
         return None
     content = f"Domain: {domain}\nQuestion:\n<<<QUESTION\n{tli.clean_for_markers(query)}\nQUESTION>>>\n\nPaper:\n<<<PAPER\n{text}\nPAPER>>>"
+    # MIGRATION POINT 1 (scorer): the model call, Claude Haiku today. A Qwen or DeepSeek scorer replaces this one call and the reply parsing, and returns a 0.0 to 1.0 float or None.
     try:
         parsed = tli.parse_relevance_reply(tli.haiku_complete(_RELEVANCE_SYSTEM, content, RELEVANCE_TOKENS))
     except Exception as exc:
@@ -333,6 +343,7 @@ def default_score(paper: dict[str, Any], query: str, domain: str) -> float | Non
 
 def default_summary(paper: dict[str, Any]) -> str:
     """A short Haiku summary (its own fallback is the truncated abstract). Never raises. Blocking: run in a thread."""
+    # MIGRATION POINT 2 (summariser): Claude Haiku today (its own fallback is the truncated abstract). A cheaper model replaces this one call.
     return tli.generate_summary(paper)
 
 
@@ -382,6 +393,7 @@ async def fetch_papers(query: Any, domain: Any, max_papers: Any = DEFAULT_MAX_PA
     hit = _cache_get(key, clock)
     if hit is not None:
         return hit
+    # MIGRATION POINT 3 (the precheck): this asks "is an ANTHROPIC_API_KEY set?". With another scorer it should ask that scorer's own question.
     if score is None and not tli.is_configured():
         return _result(domain, error="the relevance model is not configured")
     rate, write = score or default_score, summarise or default_summary
