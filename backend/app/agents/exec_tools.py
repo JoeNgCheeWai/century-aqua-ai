@@ -29,9 +29,9 @@ from typing import Any
 from app.agents import execution_plan as plan_rules
 from app.agents import specialist_debug  # the [CAO/COO/CMO DEBUG] diagnostic lines: logging only, see that module
 from app.agents import coo_emergency_tools, coo_tools, cto_tools, doc_review_tools, internal_rag_tools, knowledge_queue, llm_cache, memory_tools, prediction_tools
-from app.governance import admin_store, db, farm_records, operations_log
+from app.governance import admin_store, cost_governance, db, farm_records, operations_log
 from app.memory import controller as memory_controller
-from app.orchestration import scenario_modeler
+from app.orchestration import jit_fetcher, scenario_modeler
 from app.orchestration.llm_executor import specialist_thinking_kwargs  # the measured per-model ``thinking`` setting (see the SPECIALISTS note there)
 
 logger = logging.getLogger(__name__)
@@ -388,6 +388,81 @@ async def handle_block(role: str, block: Any, outcome: ExecOutcome) -> dict[str,
             action = "save" if name == memory_tools.SAVE_TOOL else "search"
             return _result(block, memory_tools._failure(action, "internal", "Unexpected error while running the memory tool.", exc)[0], True)
         return _result(block, "ERROR: the read could not be completed", True)
+
+
+# ------------------------------------------------------------------------------------------------ JIT literature fetch (Phase 1: the tool exists, no agent is offered it)
+JIT_TOOL_NAME = "fetch_literature_on_demand"
+JIT_MIN_TIER = 2  # internal_rag_tools.TIER_NUMBERS: free 1, pro 2, enterprise and consultation 3, internal 4
+JIT_DISABLED, JIT_TIER_REFUSED, JIT_BUDGET_REFUSED = "JIT fetch is currently disabled", "JIT fetch requires Pro tier or higher", "JIT fetch daily budget is used up"
+JIT_AUDIT_ACTOR, JIT_AUDIT_ACTION, JIT_AUDIT_TARGET, JIT_AUDIT_TIMEOUT_SECONDS = "ai_jit_fetch", "jit_fetch", "JitFetch", 3.0
+# NOT in SPECS and NOT dispatched by handle_block: no model is offered this tool in Phase 1 (Phase 2 decides when). Kept here so that wiring it is one line.
+JIT_TOOL_SPEC = _spec(JIT_TOOL_NAME,
+                      "Fetch up to 3 recent, relevant papers on demand for a question the library could not answer well. Slower and paid: use only when the knowledge base came back thin. "
+                      "Returns short summaries with their sources; say where a claim comes from.",
+                      {"query": {"type": "string", "description": "The question, in plain words."}, "domain": {"type": "string", "description": "A knowledge domain, e.g. fish_health or aquaculture_technology."},
+                       "max_papers": {"type": "integer", "description": "1 to 3 (default 3)."}}, ["query", "domain"])
+
+
+def _jit_audit_sync(details: dict[str, Any]) -> int:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO "AdminAuditLog" ("actorId","action","targetType","targetId","details") VALUES (%s,%s,%s,%s,CAST(%s AS jsonb)) RETURNING id',
+                    (JIT_AUDIT_ACTOR, JIT_AUDIT_ACTION, JIT_AUDIT_TARGET, str(details.get("query_hash", ""))[:60], db.json_param(details)))
+        return int(cur.fetchone()[0])
+
+
+async def _jit_audit(details: dict[str, Any]) -> int | None:
+    """One AdminAuditLog row: the query's HASH (never its text), the domain, the tier, papers, tokens and cost. Best effort: NEVER RAISES, never waits long, and a run is not undone by it."""
+    print(f"JIT fetch: {details}", flush=True)
+    if not db.is_configured():
+        return None
+    try:
+        return await asyncio.wait_for(db.run(_jit_audit_sync, details), timeout=JIT_AUDIT_TIMEOUT_SECONDS)
+    except Exception as exc:
+        logger.error("exec_tools: could not write the JIT fetch audit row (%s)", type(exc).__name__)
+        return None
+
+
+async def fetch_literature_on_demand(query: str, domain: str, max_papers: int = 3, *, user_tier: str | None = None, user_id: str = "") -> dict[str, Any]:
+    """
+    Fetch relevant papers just in time (app/orchestration/jit_fetcher.py), behind four gates, in this order, each answered with {"error": ...} and nothing spent:
+      1. ENABLE_JIT_FETCH (default off, read on every call).
+      2. The CALLER's tier, passed by code and never by the model: free, an unknown tier or none is refused (fails closed); Pro and above may.
+      3. The daily budget (cost_governance.JitFetchBudget, JIT_FETCH_DAILY_BUDGET_USD, default 2.0): the WORST-CASE cost of the run is held first, so a run that could pass the limit never starts.
+         A cached question costs nothing and skips the budget.
+      4. The pipeline itself (its relevance threshold is the constant 0.7).
+    Every run (and every budget refusal) is written to the audit trail with the question's hash, tokens, papers and cost. NEVER RAISES.
+    """
+    try:
+        if not jit_fetcher.enabled():
+            return {"error": JIT_DISABLED}
+        if internal_rag_tools.tier_number(user_tier) < JIT_MIN_TIER:
+            return {"error": JIT_TIER_REFUSED}
+        wanted = jit_fetcher.effective_max_papers(max_papers)
+        facts = {"query_hash": jit_fetcher.query_hash(query), "domain": domain if isinstance(domain, str) else "", "tier": str(user_tier).strip().lower()[:20], "user_id": str(user_id or "")[:60],
+                 "max_papers": wanted}
+        budget = cost_governance.get_jit_budget()
+        estimate = 0.0 if jit_fetcher.is_cached(query, domain, wanted) else jit_fetcher.estimate_cost_usd(wanted)
+        ok, why = budget.reserve(estimate)
+        if not ok:
+            await _jit_audit({**facts, "outcome": "refused_budget", "reason": why, "estimated_cost_usd": estimate, "cost_usd": 0.0, "tokens_estimate": 0, "papers_fetched": 0,
+                              "budget": budget.report()})
+            return {"error": JIT_BUDGET_REFUSED}
+        actual = 0.0
+        result: dict[str, Any] = {}
+        try:
+            result = await jit_fetcher.fetch_papers(query, domain, wanted)
+            actual = float(result.get("cost_usd") or 0.0)
+        finally:
+            budget.settle(estimate, actual)  # always: the hold is released even if the run failed
+        await _jit_audit({**facts, "outcome": "error" if result.get("error") else "fetched", "error": str(result.get("error") or "")[:120], "estimated_cost_usd": estimate, "cost_usd": actual,
+                          "tokens_estimate": int(result.get("tokens_estimate") or 0), "papers_fetched": len(result.get("papers") or []), "candidates": int(result.get("candidates") or 0),
+                          "cached": bool(result.get("cached"))})
+        return result
+    except Exception as exc:  # a tool must never take the answer down
+        logger.error("exec_tools: %s failed (%s)", JIT_TOOL_NAME, type(exc).__name__)
+        return {"error": f"JIT fetch failed unexpectedly ({type(exc).__name__})"}
+
 
 
 # ------------------------------------------------------------------------------------------------ the orchestration plan: tools it switched off
