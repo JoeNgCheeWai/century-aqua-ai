@@ -29,9 +29,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -155,7 +157,53 @@ def clear_cache() -> None:
 
 # ------------------------------------------------------------------------------------------------ the sources
 class SourceError(Exception):
-    """No literature source could be read. Carries no text from the source."""
+    """PubMed could not be read. The text is ONLY the exception type (a url, key or body goes to the log, never here); ``sources`` is what was tried."""
+
+    sources: dict[str, Any] = {}
+
+
+# WHY THE QUESTION IS NOT SENT AS IT IS (the Phase 1 bug). PubMed ANDs every word, so "streptococcosis vaccine tilapia Vietnam" matched nothing and "candidates: 0" came back with no error.
+# The question is reduced to its keywords, searched strictest first and relaxed one keyword at a time, and scoped to aquaculture (without a scope "streptococcosis AND vaccine" is 13,000
+# human-medicine papers). Keywords are letters, digits and hyphens only, so nothing in a question can add a PubMed field tag or operator.
+STOPWORDS = frozenset(
+    "a an the and or not but nor so if then than also very just only any all some such each both either what which who whom whose how why when where while is are was were be been being am do does did "
+    "doing done can could should would will shall may might must have has had having for of in on at to from with without within by about into onto over under between among as that this these "
+    "those it its their there here they them we our us you your i me my he she his her tell show give need want know find get best good better recent latest new current study studies paper papers "
+    "research literature evidence please dose doses dosage dosing way ways thing things etc via per vs versus".split())
+MAX_TERMS, MIN_TERMS, MAX_ATTEMPTS = 5, 2, 4  # keywords kept; fewest an attempt may use; PubMed searches one question may make (5, 4, 3, then 2 keywords)
+PUBMED_DEFAULT_SCOPE = "(aquaculture OR fish OR fisheries OR shrimp OR shellfish)"
+PUBMED_DOMAIN_SCOPE = {domain_registry.DOMAIN_FISH_HEALTH: "(fish OR aquaculture OR shrimp OR shellfish OR aquatic)",
+                       domain_registry.DOMAIN_TECHNOLOGY: "(aquaculture OR fish OR shrimp OR shellfish)"}
+_WORD = re.compile(r"[a-z0-9][a-z0-9-]*[a-z0-9]|[a-z0-9]")
+
+
+def pubmed_scope(domain: str) -> str:
+    """The PubMed clause that keeps a search inside aquaculture. Every registered domain has one (most use the default)."""
+    return PUBMED_DOMAIN_SCOPE.get(domain, PUBMED_DEFAULT_SCOPE)
+
+
+def extract_keywords(question: str) -> list[str]:
+    """The question's searchable words in order: lower case, no stop words, no repeats, at most MAX_TERMS."""
+    found: list[str] = []
+    for word in _WORD.findall(question.lower()):
+        if len(word) >= 2 and word not in STOPWORDS and word not in found:
+            found.append(word)
+    return found[:MAX_TERMS]
+
+
+def relaxations(keywords: list[str]) -> list[list[str]]:
+    """The keyword sets to try, strictest first: all of them, then dropping the LAST keyword one at a time down to MIN_TERMS (at most MAX_ATTEMPTS sets)."""
+    if len(keywords) <= MIN_TERMS:
+        return [keywords] if keywords else []
+    return [keywords[:n] for n in range(len(keywords), MIN_TERMS - 1, -1)][:MAX_ATTEMPTS]
+
+
+def _say(message: str, *args: Any) -> None:
+    """One line to the log AND to stdout. Nothing under app/ configures logging, so a logger.info alone is dropped; the print is what a local run and Render show. These lines carry the PubMed query
+    (its keywords: it is what was sent to a public service, and it is what a person debugging needs) and counts, never an answer, a key or a response body. The AUDIT ROW still holds only the question's hash."""
+    text = message % args
+    logger.info("jit_fetcher: %s", text)
+    print(f"jit_fetcher: {text}", flush=True)
 
 
 def _pubmed_paper(paper: Any) -> dict[str, Any]:
@@ -163,31 +211,88 @@ def _pubmed_paper(paper: Any) -> dict[str, Any]:
             "journal": paper.journal, "pmid": paper.pmid, "doi": paper.doi}
 
 
-def _search_pubmed(query: str, limit: int) -> list[dict[str, Any]]:
-    """The existing PubMed search and abstract fetch (scripts/_fetch_common: shared NCBI rate limit, HTTPS only). Raises SourceError. Blocking: run in a thread."""
-    try:
-        if str(SCRIPTS_DIR) not in sys.path:
-            sys.path.insert(0, str(SCRIPTS_DIR))
-        import _fetch_common as fc
+def _fc() -> Any:
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    import _fetch_common as fc
 
-        ids = fc.search_pubmed_ids(query, retmax=limit)
-        return [_pubmed_paper(p) for p in fc.fetch_pubmed_abstracts(ids, query)][:limit]
-    except Exception as exc:  # FetchError, an import problem, bad XML: only the TYPE goes on
+    return fc
+
+
+def _esearch(fc: Any, term: str, retmax: int) -> tuple[list[str], int, str]:
+    """One PubMed esearch with the shared helpers' rate limit and headers: (ids, total hits, how PubMed read the query). Raises SourceError for a problem NCBI reports INSIDE an HTTP 200
+    (the shared search_pubmed_ids reads that as zero hits, which is how a failure looked like an empty answer); a network error is fc.FetchError, caught by the caller."""
+    fc.RATE_LIMITER.wait()
+    raw = fc.http_get(f"{fc.EUTILS_URL}/esearch.fcgi", fc._ncbi_params({"db": "pubmed", "term": term, "retmax": str(retmax), "sort": "relevance"}))
+    body = raw.decode("utf-8", errors="replace")
+    logger.debug("jit_fetcher: esearch answered %d bytes: %s", len(raw), body[:300])
+    data = json.loads(body)
+    if not isinstance(data, dict) or "error" in data:
+        logger.warning("jit_fetcher: NCBI answered with an error inside a normal reply: %s", body[:300])
+        raise SourceError("NcbiError")
+    result = data.get("esearchresult") or {}
+    if result.get("ERROR"):
+        logger.warning("jit_fetcher: PubMed rejected the query: %s", str(result.get("ERROR"))[:200])
+        raise SourceError("NcbiQueryError")
+    return [str(i) for i in result.get("idlist") or []], int(result.get("count") or 0), str(result.get("querytranslation") or "")[:300]
+
+
+def _search_pubmed(keywords: list[str], domain: str, limit: int, sources: dict[str, Any]) -> list[dict[str, Any]]:
+    """The existing PubMed helpers (scripts/_fetch_common), strictest query first, relaxing until a query gives papers WITH an abstract. Every attempt is recorded in ``sources["pubmed"]``
+    and logged (HTTP status of a failure, hits, ids, usable). Raises SourceError carrying only the exception TYPE; the traceback is in the log. Blocking: run in a thread."""
+    attempts: list[dict[str, Any]] = []
+    sources["pubmed"] = {"attempts": attempts}
+    try:
+        fc = _fc()
+        for number, terms in enumerate(relaxations(keywords), start=1):
+            term = f"{' AND '.join(terms)} AND {pubmed_scope(domain)}"
+            entry: dict[str, Any] = {"query": term}
+            attempts.append(entry)
+            _say("PubMed query %d: %s", number, term)
+            ids, hits, translation = _esearch(fc, term, min(2 * limit, 20))  # more ids than wanted: a record with no abstract is dropped below
+            entry.update(hits=hits, ids=len(ids))
+            if not ids:
+                _say("PubMed query %d: 0 hits (PubMed read it as: %s)", number, translation[:160])
+                continue
+            usable = [_pubmed_paper(p) for p in fc.fetch_pubmed_abstracts(ids, term)]
+            entry["usable"] = len(usable)
+            _say("PubMed query %d: %d hits, %d ids fetched, %d usable (the others have no abstract or year)", number, hits, len(ids), len(usable))
+            if usable:
+                return usable[:limit]
+        return []
+    except SourceError as exc:
+        sources["pubmed"]["error"] = str(exc)
+        raise
+    except Exception as exc:  # FetchError (carries the HTTP status), bad JSON, bad XML, an import problem: the full traceback to the log, only the TYPE to the caller
+        logger.warning("jit_fetcher: the PubMed search failed (%s: %s)", type(exc).__name__, str(exc)[:80], exc_info=True)
+        print(f"jit_fetcher: the PubMed search failed ({type(exc).__name__}: {str(exc)[:80]})", flush=True)
+        sources["pubmed"]["error"] = type(exc).__name__
         raise SourceError(type(exc).__name__) from exc
 
 
-def default_search(query: str, domain: str) -> list[dict[str, Any]]:
-    """Candidates for a question: PubMed for every domain, arXiv as well for aquaculture_technology. At most MAX_CANDIDATES, no duplicates. Raises SourceError only when nothing could be read."""
+def search_with_diagnostics(query: str, domain: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """(candidates, what was tried). PubMed for every domain, arXiv as well for aquaculture_technology. At most MAX_CANDIDATES, no duplicates. Raises SourceError only when PubMed failed and nothing
+    else answered; its ``sources`` then says what was tried. Blocking: run in a thread."""
+    keywords = extract_keywords(query)
+    sources: dict[str, Any] = {"keywords": keywords}
+    if not keywords:
+        _say("no searchable keyword in the question: nothing was sent to PubMed")
+        return [], sources
     use_arxiv = domain in ARXIV_DOMAINS
     papers: list[dict[str, Any]] = []
     failure: SourceError | None = None
     try:
-        papers.extend(_search_pubmed(query, PUBMED_LIMIT_WITH_ARXIV if use_arxiv else MAX_CANDIDATES))
+        papers.extend(_search_pubmed(keywords, domain, PUBMED_LIMIT_WITH_ARXIV if use_arxiv else MAX_CANDIDATES, sources))
     except SourceError as exc:
         failure = exc
     if use_arxiv:
-        papers.extend(tli.fetch_arxiv(query, ARXIV_LIMIT))  # never raises: [] on any failure
+        arxiv_query = " AND ".join(f"abs:{k}" for k in keywords[:3])  # arXiv field syntax: a whole question as one phrase matches nothing
+        found = tli.fetch_arxiv(arxiv_query, ARXIV_LIMIT)  # never raises: [] on any failure (its reason is in its own log line)
+        _say("arXiv query %s: %d papers", arxiv_query, len(found))
+        sources["arxiv"] = {"query": arxiv_query, "found": len(found)}
+        papers.extend(found)
     if failure is not None and not papers:
+        failure.sources = sources
         raise failure
     seen: set[str] = set()
     unique = []
@@ -196,7 +301,12 @@ def default_search(query: str, domain: str) -> list[dict[str, Any]]:
         if key and key not in seen:
             seen.add(key)
             unique.append(paper)
-    return unique[:MAX_CANDIDATES]
+    return unique[:MAX_CANDIDATES], sources
+
+
+def default_search(query: str, domain: str) -> list[dict[str, Any]]:
+    """The candidates only (see search_with_diagnostics). Raises SourceError only when nothing could be read."""
+    return search_with_diagnostics(query, domain)[0]
 
 
 # ------------------------------------------------------------------------------------------------ Haiku: the score and the summary
@@ -229,12 +339,23 @@ def default_summary(paper: dict[str, Any]) -> str:
 
 # ------------------------------------------------------------------------------------------------ the pipeline
 def _result(domain: str, *, papers: list[dict[str, Any]] | None = None, cost: float = 0.0, tokens: int = 0, candidates: int = 0, rejected: int = 0, unscored: int = 0,
-            error: str | None = None) -> dict[str, Any]:
+            error: str | None = None, note: str | None = None, sources: dict[str, Any] | None = None) -> dict[str, Any]:
     out: dict[str, Any] = {"papers": papers or [], "cost_usd": round(cost, 8), "cached": False, "tokens_estimate": tokens, "candidates": candidates, "rejected": rejected,
                            "unscored": unscored, "domain": domain}
     if error:
-        out["error"] = error
+        out["error"] = error  # something FAILED
+    if note:
+        out["note"] = note  # nothing failed, but the answer is empty and this says why (an empty answer must never look like a silent one)
+    if sources:
+        out["sources"] = sources  # what was searched: the keywords, each PubMed query with its hits, the arXiv query
     return out
+
+
+def _find(search: Callable[[str, str], list[dict[str, Any]]] | None, question: str, domain: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """(candidates, what was tried). The real search reports what it tried; an injected one (a test's) reports nothing."""
+    if search is None:
+        return search_with_diagnostics(question, domain)
+    return search(question, domain), {}
 
 
 def _keep(paper: dict[str, Any], score: float, summary: str) -> dict[str, Any]:
@@ -263,15 +384,24 @@ async def fetch_papers(query: Any, domain: Any, max_papers: Any = DEFAULT_MAX_PA
         return hit
     if score is None and not tli.is_configured():
         return _result(domain, error="the relevance model is not configured")
-    find, rate, write = search or default_search, score or default_score, summarise or default_summary
+    rate, write = score or default_score, summarise or default_summary
+    _say("fetching for domain %s, question hash %s, up to %d paper(s)", domain, query_hash(question), wanted)
     try:
-        candidates = await asyncio.to_thread(find, question, domain)
+        candidates, sources = await asyncio.to_thread(_find, search, question, domain)
     except SourceError as exc:
-        return _result(domain, error=f"the literature sources could not be read ({exc})")
+        _say("PubMed query failed: %s", exc)
+        return _result(domain, error=f"PubMed query failed: {exc}", sources=getattr(exc, "sources", None))
     except Exception as exc:
-        logger.error("jit_fetcher: the search failed (%s)", type(exc).__name__)
-        return _result(domain, error=f"the literature sources could not be read ({type(exc).__name__})")
+        logger.error("jit_fetcher: the search failed (%s)", type(exc).__name__, exc_info=True)
+        _say("PubMed query failed: %s", type(exc).__name__)
+        return _result(domain, error=f"PubMed query failed: {type(exc).__name__}")
     candidates = [c for c in (candidates or []) if isinstance(c, dict)][:MAX_CANDIDATES]
+    if not candidates:
+        # NOT an error and NOT cached: the sources answered, they just had nothing (or nothing with an abstract). Said out loud so an empty answer is never a silent one.
+        reason = "the question has no searchable keyword" if not sources.get("keywords", ["x"]) else f"PubMed returned no papers with an abstract for this question (tried {len((sources.get('pubmed') or {}).get('attempts') or [])} search(es))"
+        _say("no candidates: %s", reason)
+        return _result(domain, note=reason, sources=sources)
+    _say("%d candidate(s) to score", len(candidates))
     kept: list[dict[str, Any]] = []
     calls = {"score": 0, "summary": 0}
     rejected = unscored = 0
@@ -294,7 +424,8 @@ async def fetch_papers(query: Any, domain: Any, max_papers: Any = DEFAULT_MAX_PA
         return _result(domain, papers=kept, cost=(calls["score"] + calls["summary"]) * CALL_COST_USD, tokens=calls["score"] * RELEVANCE_TOKENS + calls["summary"] * SUMMARY_TOKENS,
                        candidates=len(candidates), rejected=rejected, unscored=unscored, error=f"the run stopped early ({type(exc).__name__})")
     result = _result(domain, papers=kept, cost=(calls["score"] + calls["summary"]) * CALL_COST_USD, tokens=calls["score"] * RELEVANCE_TOKENS + calls["summary"] * SUMMARY_TOKENS,
-                     candidates=len(candidates), rejected=rejected, unscored=unscored)
+                     candidates=len(candidates), rejected=rejected, unscored=unscored, sources=sources)  # sources on success too: a run is diagnosable afterwards without a script
+    _say("done: %d kept, %d rejected, %d unscored of %d candidate(s), cost $%.5f", len(kept), rejected, unscored, len(candidates), result["cost_usd"])
     if candidates and unscored == len(candidates):
         result["error"] = "no paper could be scored (is ANTHROPIC_API_KEY set and reachable?)"  # not cached: the next call may work
         return result
