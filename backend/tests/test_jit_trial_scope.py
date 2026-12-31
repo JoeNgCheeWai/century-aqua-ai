@@ -7,7 +7,7 @@ PROVEN, with no network, no model and no database:
   * SCOPE: the CAO and the CSO are the ONLY agents whose source calls jit_context, and the only keys in DOMAIN_BY_AGENT. The COO and the CMO, run for real on a weak library result as an
     Enterprise user with the switch ON, fetch nothing and add no JIT text to what the model is sent. The CAO, in the same setup, does fetch (the control).
   * THE THRESHOLD is exactly 0.6.
-  * GATE 1, THE KILL SWITCH: the committed render.yaml sets ENABLE_JIT_FETCH to "false" on BOTH web services (and .env.example says false), and with nothing set the code is off.
+  * GATE 1, THE KILL SWITCH: the committed render.yaml sets ENABLE_JIT_FETCH to "true" on caip-backend (the internal trial) and "false" on staging (and .env.example says false), and with nothing set the code is off.
   * GATE 2, THE TIER: free, pro-minus and unknown tiers are refused by the tool; pro, enterprise, internal and consultation pass.
   * GATE 3, THE BUDGET: the default is 2.0 dollars a day, and a spent budget stops the pipeline.
   * GATE 4, THE AUDIT: the tool's real writer inserts into "AdminAuditLog" with the question's HASH and never its words (the SQL is read from the real function with a recording cursor).
@@ -159,13 +159,13 @@ class GateTests(unittest.TestCase):
     """The four gates, read from the committed files and the real code."""
 
     @unittest.skipIf(yaml is None, "PyYAML is not installed")
-    def test_gate_1_render_yaml_ships_the_switch_off_on_both_web_services(self):
+    def test_gate_1_render_yaml_ships_the_switch_on_in_production_and_off_in_staging(self):
         doc = yaml.safe_load((REPO_DIR / "render.yaml").read_text(encoding="utf-8"))
         web = [s for s in doc["services"] if s["type"] == "web"]
         self.assertEqual(len(web), 2)
         for service in web:
             env = {v["key"]: v.get("value") for v in service["envVars"]}
-            self.assertEqual(env["ENABLE_JIT_FETCH"], "false", service["name"])
+            self.assertEqual(env["ENABLE_JIT_FETCH"], "true" if service["name"] == "caip-backend" else "false", service["name"])
             self.assertEqual(env["JIT_FETCH_DAILY_BUDGET_USD"], "2.0", service["name"])
 
     def test_gate_1_env_example_ships_it_off_and_the_code_is_off_with_nothing_set(self):

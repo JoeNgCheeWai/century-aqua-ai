@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 DEAD_BRANCH = "feat/memory-controller"  # staging used to follow it; it is not on origin (git ls-remote --heads origin feat/memory-controller prints nothing)
 STAGING_BRANCH = "main"
-DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE", "KNOWLEDGE_INGEST")  # the ONLY variables allowed to differ between production and staging (staging does not fetch until the owner has checked which index it writes to)
+DELIBERATE_DIFFERENCES = ("PINECONE_NAMESPACE", "KNOWLEDGE_INGEST", "ENABLE_JIT_FETCH")  # the ONLY variables allowed to differ between production and staging (staging does not fetch until the owner has checked which index it writes to)
 SECRETISH = re.compile(r"(_KEY|_SECRET|_TOKEN|_PIN|_PAT|DATABASE_URL)$")  # suffixes, so CAO_MAX_TOKENS (a number cap) is not mistaken for a secret
 
 
