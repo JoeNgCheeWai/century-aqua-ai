@@ -207,9 +207,9 @@ services:
       # It does NOT gate caip-sustainable-fetcher (the PubMed cron job below), which never reads it.
       - key: KNOWLEDGE_INGEST
         value: "true"
-      # JIT LITERATURE FETCH, Phase 1 (SYSTEM_MANUAL 8.23): OFF. No agent is offered the tool yet. JIT_FETCH_RELEVANCE_THRESHOLD is a record only: the threshold is the constant 0.7 in code.
+      # JIT LITERATURE FETCH (SYSTEM_MANUAL 8.23, 8.24): ON in production for the internal trial (the CAO and CSO, Pro tier and above); staging below stays OFF. JIT_FETCH_RELEVANCE_THRESHOLD is a record only: the threshold is the constant 0.7 in code.
       - key: ENABLE_JIT_FETCH
-        value: "false"
+        value: "true"
       - key: JIT_FETCH_MAX_PAPERS
         value: "3"
       - key: JIT_FETCH_RELEVANCE_THRESHOLD
