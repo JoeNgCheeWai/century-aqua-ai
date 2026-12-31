@@ -55,8 +55,7 @@ from app.shared.constants import TIER_HIERARCHY, normalize_tier
 logger = logging.getLogger(__name__)
 
 MARKER = "[JIT-FETCHED LITERATURE]"
-# TEMPORARY TEST: Lowered to 0.8 to force JIT trigger verification. Revert to 0.6 after test.
-CONFIDENCE_THRESHOLD = 0.8  # a constant on purpose, like the relevance threshold: nothing reads a variable for it
+CONFIDENCE_THRESHOLD = 0.6  # a constant on purpose, like the relevance threshold: nothing reads a variable for it
 MIN_KEYWORDS = 2
 MAX_PAPERS = 3
 TIMEOUT_SECONDS = 30.0
