@@ -676,3 +676,25 @@ model Trajectory {
   @@index([runType, createdAt])
   @@map("trajectories")
 }
+
+// An end user's thumbs up / thumbs down on ONE answer (backend/app/api/feedback.py, POST /api/feedback; SYSTEM_MANUAL.md section 6.11). This is the user half of Law 7 (Learning): the CEO's
+// approvals already calibrate memories, this lets everyone else's opinion do the same.
+// runId is the answer's AgentAuditLog.id as text (the ``audit_id`` every executive response returns), in its canonical form ("7", never "07"). It is UNIQUE: one piece of feedback per answer,
+// whoever sends it, enforced by the database so two racing requests cannot both win. There is deliberately NO foreign key to AgentAuditLog (the audit log is cleaned and archived on its own
+// schedule, and feedback must never block that). userId is the answer's owner, taken from the audit row: only the person an answer was given to can rate it.
+// ``comment`` is redacted of secrets before it is stored and is still the user's own words: treat this table as sensitive, like trajectories.
+enum FeedbackRating {
+  UP
+  DOWN
+}
+
+model UserFeedback {
+  id        String         @id @default(uuid())
+  runId     String         @unique
+  rating    FeedbackRating
+  comment   String?
+  userId    String
+  createdAt DateTime       @default(now())
+
+  @@index([rating, createdAt])
+}
