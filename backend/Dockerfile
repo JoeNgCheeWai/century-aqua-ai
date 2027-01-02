@@ -9,6 +9,10 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# engine/ (the portable cognitive core) and domains/ (the domain plugins: prompts, tool definitions, JIT scope, RAG namespace) are imported and read by app/ at startup.
+# Without these two COPY lines the container fails on its first import of engine.plugin.
+COPY engine ./engine
+COPY domains ./domains
 # scripts/ is needed for two things in THIS image: the admin router (app/api/admin/ingestion.py) imports
 # scripts/sustainable_fetcher.py by path to trigger a run from the web service, and the Sustainable Fetcher
 # Render Cron Job (render.yaml, service caip-sustainable-fetcher) builds from this SAME Dockerfile and runs

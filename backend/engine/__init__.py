@@ -1,0 +1,1 @@
+"""The portable cognitive engine: domain-agnostic orchestration, memory, immune system, governance, retrieval, JIT and constitutional layers. A domain plugin (backend/domains/<name>/) supplies the content. See docs/porting_guide.md."""

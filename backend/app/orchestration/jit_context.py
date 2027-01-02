@@ -51,6 +51,7 @@ from typing import Any
 from app.orchestration import jit_fetcher
 from app.rag import knowledge_retriever as kr
 from app.shared.constants import TIER_HIERARCHY, normalize_tier
+from engine.plugin import domain_path, load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ MIN_KEYWORDS = 2
 MAX_PAPERS = 3
 TIMEOUT_SECONDS = 30.0
 MIN_TIER = "pro"
-DOMAIN_BY_AGENT = {"cao": "aquaculture_general", "cso": "fish_health"}  # keys of domain_registry.DOMAINS
+DOMAIN_BY_AGENT = dict(load_yaml(domain_path("aquaculture") / "config.yaml")["jit_agents"])  # agent -> knowledge domain (keys of domain_registry.DOMAINS), from the domain plugin's config.yaml
 # MIGRATION NOTE (Qwen / DeepSeek): the entries are written by whichever model summarises (Claude Haiku today). Each summary is cut to MAX_SUMMARY_CHARS here, so a more verbose model cannot inflate the prompt of the
 # agent that reads it.
 MAX_TITLE_CHARS, MAX_SUMMARY_CHARS, MAX_LABEL_CHARS = 250, 900, 160

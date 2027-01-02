@@ -1,0 +1,45 @@
+# Aquaculture domain plugin (DeepAqua / Century Aqua AI): the reference implementation.
+# Read by backend/engine/plugin.py. Values here mirror what the code enforced before the plugin existed; the tests pin them.
+name: aquaculture
+title: Century Aqua AI
+description: AI executive team and public assistant for aquaculture.
+
+# Subscription tiers, lowest first. The rank is the position in this list (free 0 ... internal 4). Order matters: every gate compares ranks.
+tiers: [free, pro, enterprise, consultation, internal]
+
+# Knowledge domains the literature fetch can search (keys of app/orchestration/domain_registry.REGISTRY).
+domains:
+  - {key: aquaculture_general, label: General aquaculture}
+  - {key: fish_health, label: Fish health and disease}
+  - {key: aquaculture_technology, label: Aquaculture technology}
+  - {key: scholar_academic, label: Academic literature}
+  - {key: geopolitics, label: Geopolitics and trade}
+  - {key: climate_change, label: Climate change}
+  - {key: aqua_economics, label: Aquaculture economics}
+
+# Dollars. daily_usd and monthly_usd cap the immune screen's models together; the per-model and JIT caps are their own.
+# Each can still be overridden by the environment variable named beside it (the environment wins, as before).
+budget:
+  daily_usd: 10.0          # DAILY_BUDGET_USD
+  monthly_usd: 200.0       # MONTHLY_BUDGET_USD
+  qwen_daily_usd: 3.0      # QWEN_DAILY_BUDGET_USD
+  claude_daily_usd: 5.0    # CLAUDE_DAILY_BUDGET_USD
+  jit_daily_usd: 2.0       # JIT_FETCH_DAILY_BUDGET_USD
+
+# Which agent may use the literature fetch, and for which knowledge domain. Only these two are wired in for the internal trial.
+jit_agents:
+  cao: aquaculture_general
+  cso: fish_health
+
+# The agent roster (ids and what each is for). The code registry (app/agents/registry.py) holds the keys and handlers.
+agents:
+  cao: {title: Chief Aquaculture Officer, min_tier: enterprise}
+  cso: {title: Chief Science Officer, min_tier: enterprise}
+  coo: {title: Chief Operating Officer, min_tier: pro}
+  cto: {title: Chief Technology Officer, min_tier: consultation}
+  cmo: {title: Chief Marketing Officer, min_tier: consultation}
+  cos: {title: Chief of Staff, min_tier: internal}
+  dr_aqua: {title: Dr. Aqua (public assistant), min_tier: free}
+
+# The application that implements this domain's full behaviour (backend/main.py serves it for DOMAIN=aquaculture; production starts the same app with uvicorn app.main:app).
+host_app: app.main:app

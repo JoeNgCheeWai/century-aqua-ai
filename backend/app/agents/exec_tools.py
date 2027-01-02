@@ -33,8 +33,12 @@ from app.governance import admin_store, cost_governance, db, farm_records, opera
 from app.memory import controller as memory_controller
 from app.orchestration import jit_fetcher, scenario_modeler
 from app.orchestration.llm_executor import specialist_thinking_kwargs  # the measured per-model ``thinking`` setting (see the SPECIALISTS note there)
+from engine.plugin import domain_path, load_tools
 
 logger = logging.getLogger(__name__)
+
+# The model-facing definitions of the plain read tools (name, description, parameters, which role gets which) are the domain plugin's data: domains/aquaculture/tools/tools.yaml.
+CATALOG = load_tools(domain_path("aquaculture") / "tools" / "tools.yaml")
 
 MAX_READS_PER_TURN = 6
 MAX_DIAGNOSTICS_PER_TURN = 1
@@ -123,55 +127,25 @@ def _spec(name: str, description: str, props: dict[str, Any], required: list[str
             "input_schema": {"type": "object", "properties": props, **({"required": required} if required else {})}}
 
 
-def _farm_spec(role: str) -> dict[str, Any]:
-    kinds = list(farm_records.kinds_for(role))
-    return _spec(
-        "read_farm_records",
-        f"Read recent farm records you are allowed to see ({', '.join(kinds)}). Read-only. An empty result means no records are loaded: "
-        "say so, never estimate. ALWAYS read before you propose something that depends on them.",
-        {"kind": {"type": "string", "enum": kinds}, "parameter": {"type": "string", "description": "e.g. dissolved_oxygen"},
-         "site": {"type": "string"}, "days": {"type": "integer", "description": "how far back, 1-365 (default 30)"}})
-
-
-def _audit_id_prop() -> dict[str, Any]:
-    return {"audit_id": {"type": "integer", "description": "The audit entry number. Leave out for the most recent relevant one."}}
+def _catalog(role: str) -> list[dict[str, Any]]:
+    """The role's plain read tools from the domain plugin's tools.yaml, in its order. The record kinds a role may read are code (farm_records.ROLE_KINDS): they fill the {kinds} and \"$kinds\" placeholders."""
+    return [CATALOG.spec(name, kinds=list(farm_records.kinds_for(role))) for name in CATALOG.tool_names(role)]
 
 
 SPECS: dict[str, list[dict[str, Any]]] = {
     "cao": [
-        _farm_spec("cao"),
-        _spec("read_knowledge_base", "Search Century Aqua's document library (trial data, patents, regulations, market reports). Read-only.",
-              {"query": {"type": "string"}}, ["query"]),
-        _spec("diagnose_recommendation",
-              "Find out WHY a recommendation or protocol was rejected, left pending or judged unusable, and what data was missing. Read-only. "
-              "Use it immediately when asked why; never offer to investigate.", _audit_id_prop()),
+        *_catalog("cao"),
         cto_tools.SPEC,  # the plan goes to the COO for approval: staged on the outcome and stored with the answer, never written anywhere here
     ],
     "coo": [
-        _farm_spec("coo"),
-        _spec("read_audit_log",
-              "Read recent decisions in the audit log: who proposed what, risk, the human or COO decision, the pull request. Metadata only, "
-              "never the text of a question or answer. Read-only.",
-              {"agent_id": {"type": "string", "enum": ["cao", "coo", "cto", "cmo"]}, "days": {"type": "integer"}, "limit": {"type": "integer"}}),
-        _spec("read_operations_summary", "Read the code-written Operations Summary (exact counts of tasks the COO reviewed and approved). Read-only.",
-              {"days": {"type": "integer"}}),
-        _spec("diagnose_operational_routing",
-              "Find out WHY a task did not reach COO review, or why a COO verdict failed. Read-only. "
-              "Use it immediately when asked why; never offer to investigate.", _audit_id_prop()),
+        *_catalog("coo"),
         knowledge_queue.TOOL_SPEC,  # writes the queue and the knowledge base: COO only, switched off by default, bounded
         *coo_tools.SPECS,  # SOLE APPROVER (COO only): review_executive_task, notify_ceo_of_critical_decision, get_all_audit_logs, generate_audit_report. Never in another role's list.
         coo_emergency_tools.SPEC,  # the governance gate of the Emergency Response Team: approve or reject the CTO's hotfix (COO only)
         doc_review_tools.SPEC,  # the governance gate of the Documentation Automator: approve or reject the CTO's documentation draft (COO only; NOT review_internal_document, never ingests)
     ],
     "cmo": [
-        _spec("read_brand_file",
-              "Read ONE brand document, past copy, site component or public asset record from the project repository (read-only). "
-              "ALWAYS read an existing file before you propose to change it, and read the brand rules before you propose copy. "
-              "Secret and private files cannot be read.",
-              {"file_path": {"type": "string", "description": "Path from the repository root, e.g. frontend/src/app/page.tsx"}}, ["file_path"]),
-        _spec("diagnose_asset_request",
-              "Find out WHY an asset request was rejected or dropped, and which brand rule or parser check failed. Read-only. "
-              "Use it immediately when asked why; never offer to investigate.", _audit_id_prop()),
+        *_catalog("cmo"),
         cto_tools.SPEC,  # the plan goes to the COO for approval: staged on the outcome and stored with the answer, never written anywhere here
     ],
 }
@@ -396,11 +370,7 @@ JIT_MIN_TIER = 2  # internal_rag_tools.TIER_NUMBERS: free 1, pro 2, enterprise a
 JIT_DISABLED, JIT_TIER_REFUSED, JIT_BUDGET_REFUSED = "JIT fetch is currently disabled", "JIT fetch requires Pro tier or higher", "JIT fetch daily budget is used up"
 JIT_AUDIT_ACTOR, JIT_AUDIT_ACTION, JIT_AUDIT_TARGET, JIT_AUDIT_TIMEOUT_SECONDS = "ai_jit_fetch", "jit_fetch", "JitFetch", 3.0
 # NOT in SPECS and NOT dispatched by handle_block: no model is offered this tool in Phase 1 (Phase 2 decides when). Kept here so that wiring it is one line.
-JIT_TOOL_SPEC = _spec(JIT_TOOL_NAME,
-                      "Fetch up to 3 recent, relevant papers on demand for a question the library could not answer well. Slower and paid: use only when the knowledge base came back thin. "
-                      "Returns short summaries with their sources; say where a claim comes from.",
-                      {"query": {"type": "string", "description": "The question, in plain words."}, "domain": {"type": "string", "description": "A knowledge domain, e.g. fish_health or aquaculture_technology."},
-                       "max_papers": {"type": "integer", "description": "1 to 3 (default 3)."}}, ["query", "domain"])
+JIT_TOOL_SPEC = CATALOG.spec(JIT_TOOL_NAME)  # its text is in the domain plugin's tools.yaml
 
 
 def _jit_audit_sync(details: dict[str, Any]) -> int:

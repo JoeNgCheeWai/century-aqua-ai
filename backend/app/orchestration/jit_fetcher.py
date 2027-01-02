@@ -43,6 +43,7 @@ from typing import Any, Callable
 from app.governance import tech_literature_ingest as tli
 from app.governance.cost_governance import HAIKU_COST_PER_CHECK_USD
 from app.orchestration import domain_registry
+from engine.plugin import domain_path, load_yaml
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,8 @@ _ON = ("on", "true", "1", "yes")
 RELEVANCE_THRESHOLD = 0.7  # a constant on purpose: no flag, no variable (see the module note)
 DEFAULT_MAX_PAPERS, HARD_MAX_PAPERS, MAX_CANDIDATES = 3, 5, 10
 PUBMED_LIMIT_WITH_ARXIV, ARXIV_LIMIT = 6, 4  # aquaculture_technology reads both; every other domain reads PubMed only
-ARXIV_DOMAINS = (domain_registry.DOMAIN_TECHNOLOGY,)
+_SOURCES = load_yaml(domain_path("aquaculture") / "jit" / "sources.yaml")  # the PubMed scope clauses and the arXiv domains are the domain plugin's data
+ARXIV_DOMAINS = tuple(_SOURCES["arxiv_domains"])
 MAX_QUERY_CHARS, MAX_SUMMARY_CHARS, MAX_TITLE_CHARS = 300, 1500, 300
 # MIGRATION POINT (Qwen / DeepSeek): this flat figure is ONE CLAUDE HAIKU call (cost_governance's estimate). A cheaper model has its own price: change it together with the model, or the budget check and the
 # cost in every result stop being true.
@@ -167,37 +169,14 @@ class SourceError(Exception):
 # WHY THE QUESTION IS NOT SENT AS IT IS (the Phase 1 bug). PubMed ANDs every word, so "streptococcosis vaccine tilapia Vietnam" matched nothing and "candidates: 0" came back with no error.
 # The question is reduced to its keywords, searched strictest first and relaxed one keyword at a time, and scoped to aquaculture (without a scope "streptococcosis AND vaccine" is 13,000
 # human-medicine papers). Keywords are letters, digits and hyphens only, so nothing in a question can add a PubMed field tag or operator.
-STOPWORDS = frozenset(
-    "a an the and or not but nor so if then than also very just only any all some such each both either what which who whom whose how why when where while is are was were be been being am do does did "
-    "doing done can could should would will shall may might must have has had having for of in on at to from with without within by about into onto over under between among as that this these "
-    "those it its their there here they them we our us you your i me my he she his her tell show give need want know find get best good better recent latest new current study studies paper papers "
-    "research literature evidence please dose doses dosage dosing way ways thing things etc via per vs versus".split())
-MAX_TERMS, MIN_TERMS, MAX_ATTEMPTS = 5, 2, 4  # keywords kept; fewest an attempt may use; PubMed searches one question may make (5, 4, 3, then 2 keywords)
-PUBMED_DEFAULT_SCOPE = "(aquaculture OR fish OR fisheries OR shrimp OR shellfish)"
-PUBMED_DOMAIN_SCOPE = {domain_registry.DOMAIN_FISH_HEALTH: "(fish OR aquaculture OR shrimp OR shellfish OR aquatic)",
-                       domain_registry.DOMAIN_TECHNOLOGY: "(aquaculture OR fish OR shrimp OR shellfish)"}
-_WORD = re.compile(r"[a-z0-9][a-z0-9-]*[a-z0-9]|[a-z0-9]")
+from engine.jit.jit_fetcher import MAX_ATTEMPTS, MAX_TERMS, MIN_TERMS, STOPWORDS, extract_keywords, relaxations  # noqa: E402,F401  (the generic keyword logic is the engine's)
+PUBMED_DEFAULT_SCOPE = _SOURCES["pubmed"]["default_scope"]
+PUBMED_DOMAIN_SCOPE = dict(_SOURCES["pubmed"]["domain_scope"])
 
 
 def pubmed_scope(domain: str) -> str:
     """The PubMed clause that keeps a search inside aquaculture. Every registered domain has one (most use the default)."""
     return PUBMED_DOMAIN_SCOPE.get(domain, PUBMED_DEFAULT_SCOPE)
-
-
-def extract_keywords(question: str) -> list[str]:
-    """The question's searchable words in order: lower case, no stop words, no repeats, at most MAX_TERMS."""
-    found: list[str] = []
-    for word in _WORD.findall(question.lower()):
-        if len(word) >= 2 and word not in STOPWORDS and word not in found:
-            found.append(word)
-    return found[:MAX_TERMS]
-
-
-def relaxations(keywords: list[str]) -> list[list[str]]:
-    """The keyword sets to try, strictest first: all of them, then dropping the LAST keyword one at a time down to MIN_TERMS (at most MAX_ATTEMPTS sets)."""
-    if len(keywords) <= MIN_TERMS:
-        return [keywords] if keywords else []
-    return [keywords[:n] for n in range(len(keywords), MIN_TERMS - 1, -1)][:MAX_ATTEMPTS]
 
 
 def _say(message: str, *args: Any) -> None:

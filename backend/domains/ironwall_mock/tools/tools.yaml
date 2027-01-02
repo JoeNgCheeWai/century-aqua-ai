@@ -1,0 +1,13 @@
+# Mock IronWall tools. Declarative: the engine reads this file; the handler is named, not imported by the engine.
+tools:
+  scan_asset_mock:
+    handler: scanner.build_handler
+    read_only: true
+    description: Mock asset scanner. Returns a fixed, fake report for an IP address. Read-only.
+    parameters:
+      target: {type: string, description: "The asset's IPv4 address, e.g. 192.168.1.100"}
+    required: [target]
+
+roles:
+  ciso_mock: [scan_asset_mock]
+  hunter_mock: []

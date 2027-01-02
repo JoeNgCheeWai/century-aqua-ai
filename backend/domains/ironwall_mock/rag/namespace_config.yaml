@@ -1,0 +1,3 @@
+namespace: cyber_knowledge_base_mock
+embedding_model: text-embedding-3-small
+access_field: agent_access_list
