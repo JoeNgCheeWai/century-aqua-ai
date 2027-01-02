@@ -20,6 +20,10 @@ COPY domains ./domains
 COPY scripts ./scripts
 
 RUN useradd --create-home appuser
+# The Trajectory Exporter (ENABLE_TRAJECTORY_EXPORT, default off) writes to /app/training_data by default. WORKDIR /app is owned by root, so without this the non-root user cannot create it and every
+# export fails (logged as PermissionError). The container's disk is EPHEMERAL on Render: anything written here is lost on a restart or deploy. For data worth keeping, set TRAJECTORY_EXPORT_PATH to a
+# persistent disk, or replace the sink (see engine/governance/trajectory_exporter.py).
+RUN mkdir -p /app/training_data && chown appuser:appuser /app/training_data
 USER appuser
 
 EXPOSE 8000

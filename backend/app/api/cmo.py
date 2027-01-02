@@ -38,6 +38,7 @@ from app.api.cao import CAOResponse, ExecutiveRequest
 from app.api.cto import ExecutionPlan, PlainSummary
 from app.api.security import require_actor, require_agent_active, require_cmo_key
 from app.governance import audit
+from app.orchestration import trajectory_run
 
 router = APIRouter()
 
@@ -101,7 +102,9 @@ async def cmo(
         # The caller's tier (the gateway's: a missing one is "pro", an unknown one "free", like the CAO and COO) goes to the agent so the memory controller judges the END USER's tier, not the CMO's
         # own minimum (a free user gets no episodic memory once the controller enforces). The CMO has no prediction or scenario tool, so for every tier below "internal" nothing else changes;
         # "internal" (Tier 4) still adds the Century Internal RAG tool.
-        result = await get_cmo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
+        with trajectory_run.collecting(trajectory_run.wanted(), capture_specialists=True) as run:  # TRAJECTORY EXPORT (default OFF): a collector copies this answer's thinking and usage; with the switch off there is none and this costs one environment read
+            result = await get_cmo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
+        trajectory_run.offer_single(AGENT_ID, run, query=prepared.message, history=history_dicts, tier=prepared.tier, user_id=user_id, result=result)  # returns at once; never raises
         return CMOResponse(
             response=result.reply,
             reply=result.reply,

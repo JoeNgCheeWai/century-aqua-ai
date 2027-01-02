@@ -42,6 +42,7 @@ from app.agents.model_tiers import ModelTier
 from app.api import cos_gateway
 from app.api.security import require_actor, require_agent_active, require_cso_key
 from app.governance.rate_limit import cso_limiter
+from app.orchestration import trajectory_run
 from app.orchestration.orchestrator_agent import TIER_HIERARCHY, normalize_tier
 
 logger = logging.getLogger(__name__)
@@ -131,9 +132,11 @@ async def cso(
         prepared = await cos_gateway.prepare("cso", asked, request.user_tier, history, user_id)
         # The caller's normalised tier goes to the agent so the memory controller judges the END USER's tier (the gate above already refuses free and pro, so here it is enterprise, consultation or
         # internal). Only "internal" (Tier 4) also adds the Century Internal RAG tools; for the other two nothing else changes.
-        result = await get_cso_result(
-            prepared.message, history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False, user_tier=normalize_tier(request.user_tier), **prepared.plan_kwargs,
-        )
+        with trajectory_run.collecting(trajectory_run.wanted(), capture_specialists=True) as run:  # TRAJECTORY EXPORT (default OFF): a collector copies this answer's thinking and usage; with the switch off there is none and this costs one environment read
+            result = await get_cso_result(
+                prepared.message, history, use_rag=True, audit=True, user_id=user_id, model_tier=request.model or "sonnet", tools=False, user_tier=normalize_tier(request.user_tier), **prepared.plan_kwargs,
+            )
+        trajectory_run.offer_single(AGENT_ID, run, query=prepared.message, history=history, tier=normalize_tier(request.user_tier), user_id=user_id, result=result)  # returns at once; never raises
         return CSOResponse(
             response=result.reply,
             reply=result.reply,

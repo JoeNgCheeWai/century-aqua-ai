@@ -37,3 +37,6 @@ backend/emergency_fixes/*
 # DeepAqua Studio: generated reports (runtime output; never committed)
 backend/app/studio/reports/
 backend/reports/
+
+# Trajectory Exporter output (ENABLE_TRAJECTORY_EXPORT): real conversations, redacted but still personal data. Runtime output; never committed.
+backend/training_data/
