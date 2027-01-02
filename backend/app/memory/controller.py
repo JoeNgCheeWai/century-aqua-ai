@@ -1243,3 +1243,102 @@ async def calibrate_for_audit(audit_id: int, outcome: str, actor: str | None = N
 
 
 
+
+
+# ------------------------------------------------------------------------------------------------ CALIBRATION FROM AN END USER'S FEEDBACK (POST /api/feedback, Law 7)
+# WHAT IT IS. The same counter as above (ExecutiveMemory.calibrationScore), moved by the PERSON AN ANSWER WAS GIVEN TO instead of by the CEO's approval: a thumbs up is +step, a thumbs down is
+# -step, clamped to the same min..max, through the same ``calibrate`` (so one ``memory_calibration`` AdminAuditLog row per memory moved, with the audit id). Nothing about the CEO path changes.
+# WHICH MEMORIES. A chat answer has no authorization request, so calibrate_for_audit cannot be used (it refuses unless the stored decision matches, and links by the request's words). Here the
+# link is the QUESTION the user asked (AgentAuditLog.query), by the same deterministic word rule (bears_on): the ACTIVE memories of the answering agent's role whose words the question covers.
+# That is word overlap, not meaning: it misses a memory that bore on the answer in other words, and it can touch one that only shares vocabulary. ``matched`` and ``moved`` say which.
+# WHOSE MEMORIES. The shared pool (ownerId NULL) and THIS USER'S OWN (ownerId = the user). Never another user's: one user's opinion cannot move a score inside someone else's private memory.
+# The pool is shared, so a user's feedback can move a shared score; the limits are the clamp, one feedback per answer, and the answer having to be the user's own.
+# THE COMMENT. If the user wrote one it is saved as a memory of THAT USER'S OWN (ownerId = the user, so only they, and the agent answering them, ever read it back): role = the answering agent,
+# sourceType user_interaction, sourceId feedback-<audit id>. It skips the write gate (it is not model-written) but not the kill switch. The comment is always kept in UserFeedback either way.
+# NOT DONE HERE: no retry. This runs once, after the 201; if the database is down then, the feedback row exists and the scores did not move. The result says why.
+FEEDBACK_ACTOR = "user_feedback"  # who is on the memory_calibration audit rows: the CEO's are ai_calibration, so the two can be told apart and counted apart
+FEEDBACK_OUTCOME = {"up": "approved", "down": "rejected"}  # a thumbs up counts as an approval, a thumbs down as a rejection
+FEEDBACK_SOURCE_TYPE = "user_interaction"
+FEEDBACK_QUESTION_CHARS = 300  # how much of the question goes into the comment's memory, so the note says what it was about
+
+
+def _feedback_rows_sync(audit_id: int, owner: str, candidates: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    with db.transaction() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT "agentId","userId","query" FROM "AgentAuditLog" WHERE "id" = %s', (audit_id,))
+        found = db.fetch_all(cur)
+        if not found:
+            return None, []
+        cur.execute('SELECT "vectorId","title","insight" FROM "ExecutiveMemory" WHERE "role" = %s AND "status" = %s AND ("ownerId" IS NULL OR "ownerId" = %s) ORDER BY "createdAt" DESC,"vectorId" LIMIT %s',
+                    (str(found[0]["agentId"]).upper(), SERVED_STATUS, owner, candidates))
+        return found[0], db.fetch_all(cur)
+
+
+def _feedback_nothing(reason: str, rating: str | None = None) -> dict[str, Any]:
+    return {"ok": False, "rating": rating, "reason": reason, "matched": [], "moved": [], "comment_memory": None}
+
+
+async def _save_feedback_comment(role: str, rating: str, comment: str | None, question: str, audit_id: int, owner: str) -> str:
+    """Keep the user's comment as a memory of their own. Returns one word: saved | duplicate | no_comment | too_short | role_not_supported | switched_off | rejected | failed. NEVER RAISES."""
+    if not isinstance(comment, str) or not comment.strip():
+        return "no_comment"
+    if role not in memory_tools.MEMORY_ROLES:
+        return "role_not_supported"  # an answer from an agent that has no memory role (the Chief of Staff, Dr. Aqua): the comment stays in UserFeedback only
+    insight = memory_tools._clean(comment)[: memory_tools.MAX_INSIGHT]
+    if len(insight) < memory_tools.MIN_INSIGHT:
+        return "too_short"  # a memory needs a few words to mean anything ("bad" is not a lesson); the comment is still in UserFeedback
+    try:
+        if await memory_tools.switched_off(role.lower()):
+            return "switched_off"  # a switched-off agent has no memory, read or write
+        asked = memory_tools._clean(question)[:FEEDBACK_QUESTION_CHARS]
+        result = await memory_tools.save(role, f"User thumbs {rating} on a {role} answer", insight, f"Said about the answer to: {asked}" if asked else "",
+                                         source_chat_id=f"audit-{audit_id}", source_type=FEEDBACK_SOURCE_TYPE, source_id=f"feedback-{audit_id}", user_id=owner)
+        return str(result.status)
+    except Exception as exc:
+        logger.error("memory controller: could not keep a feedback comment for audit #%s (%s)", audit_id, type(exc).__name__)
+        return "failed"
+
+
+async def calibrate_for_user_feedback(audit_id: int, rating: str, user_id: str, comment: str | None = None) -> dict[str, Any]:
+    """
+    A user rated answer ``audit_id`` ("up" or "down"): move the calibrationScore of the memories that bear on their question by +step or -step, and keep their comment (if any) as a memory
+    of their own (see the note above). NEVER RAISES. Returns {ok, rating, reason, matched: [signatures], moved: [{signature, from, to}], comment_memory}. It refuses (reason not_owner) when
+    the audit row is not this user's, so a caller cannot move a score by rating an answer that was given to somebody else. No memory bears on most questions: ok with an empty ``matched``
+    is the common answer.
+    """
+    outcome = FEEDBACK_OUTCOME.get(rating) if isinstance(rating, str) else None
+    if outcome is None:
+        return _feedback_nothing("bad_rating")
+    owner = memory_tools.owner_of(user_id)
+    if owner is None:
+        return _feedback_nothing("no_user", rating)  # 'unknown' and 'pool' are nobody: they would mean the shared pool
+    if not db.is_configured():
+        return _feedback_nothing("database_not_configured", rating)
+    try:
+        row, memories = await asyncio.wait_for(db.run(_feedback_rows_sync, int(audit_id), owner, POLICY["calibration"]["candidates"]), timeout=4.0)
+        if row is None:
+            return _feedback_nothing("not_found", rating)
+        if str(row["userId"]) != owner:
+            return _feedback_nothing("not_owner", rating)
+        role = str(row["agentId"]).upper()
+        wanted = strategy_store.words(str(row["query"] or ""))
+        scored = [(found, m) for m in memories if (found := bears_on(m, wanted)) is not None]
+        scored.sort(key=lambda pair: (-pair[0][1], -pair[0][0], str(pair[1]["vectorId"])))
+        chosen = [str(m["vectorId"]) for _, m in scored[: POLICY["calibration"]["max_memories"]]]
+        moved: list[dict[str, Any]] = []
+        reason: str | None = None
+        for signature in chosen:
+            done = await calibrate(signature, outcome, FEEDBACK_ACTOR, audit_id=int(audit_id))
+            if done.get("ok"):
+                moved.append({"signature": signature, "from": done["from"], "to": done["to"]})
+            elif done.get("reason") == "calibration_column_missing":
+                reason = "calibration_column_missing"
+                break
+        kept = await _save_feedback_comment(role, rating, comment, str(row["query"] or ""), int(audit_id), owner)
+        return {"ok": reason is None, "rating": rating, "reason": reason, "matched": chosen, "moved": moved, "comment_memory": kept}
+    except asyncio.TimeoutError:
+        logger.error("memory controller: calibrating for the feedback on audit #%s timed out; the feedback itself is kept", audit_id)
+        return _feedback_nothing("timeout", rating)
+    except Exception as exc:
+        logger.error("memory controller: could not calibrate for the feedback on audit #%s (%s)", audit_id, type(exc).__name__)
+        return _feedback_nothing("database_error", rating)

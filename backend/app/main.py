@@ -55,6 +55,7 @@ from app.api.dr_aqua import router as dr_aqua_router
 from app.api.fetch_orchestration import router as fetch_orchestration_router
 from app.api.diagnostics import router as diagnostics_router
 from app.api.exporter_status import router as exporter_status_router
+from app.api.feedback import router as feedback_router
 from app.api.founder_console import router as founder_console_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
@@ -128,6 +129,8 @@ app.include_router(diagnostics_router)
 
 # GET /api/internal/exporter_status (INTERNAL_ADMIN_KEY): is the Trajectory Exporter on and ready? Read-only; no secret, no text (app/api/exporter_status.py).
 app.include_router(exporter_status_router)
+# POST /api/feedback: an end user's thumbs up or down on one answer (Law 7). The same INTERNAL_CAO_KEY as /api/cao (no new variable), plus X-User-Id; calibrates memories after the response (app/api/feedback.py).
+app.include_router(feedback_router)
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)
