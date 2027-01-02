@@ -62,7 +62,7 @@ from app.orchestration import optimization_engine as optimizer
 from app.orchestration.orchestrator_agent import is_health_query, is_high_risk
 from app.orchestration.parallel_executor import DEFAULT_USER_ID, MAX_OUTPUT_TOKENS_CEILING, MAX_SUB_TASKS, MIN_OUTPUT_TOKENS, can_execute, execute_plan, validate_plan
 from app.orchestration.shared_context import SharedContext
-from app.orchestration import cos_deterministic, cos_synthesis, synthesizer
+from app.orchestration import cos_deterministic, cos_synthesis, synthesizer, trajectory_run
 from app.orchestration.synthesizer import SYNTHESIS_TIERS, synthesize
 
 logger = logging.getLogger(__name__)
@@ -167,6 +167,7 @@ def _ask_router(query: str, context: str | None, client: Any) -> str | None:
         model=tier_model(ROUTER_TIER), max_tokens=ROUTER_MAX_TOKENS, system=_ROUTER_SYSTEM, thinking=ROUTER_THINKING,
         messages=[{"role": "user", "content": body}],
     )
+    trajectory_run.note_response(tier_model(ROUTER_TIER), "router", response)  # the trajectory collector: a no-op unless the exporter bound one
     cost_ledger.record_response(tier_model(ROUTER_TIER), "router", response)  # the run's cost ledger: a no-op unless one is bound
     return _parse_label("".join(block.text for block in response.content if getattr(block, "type", None) == "text"))
 
@@ -426,6 +427,7 @@ def _ask_decomposer(text: str, agents: list[str], client: Any) -> str:
     except Exception as exc:
         logger.warning("chief_of_staff: no thinking setting for the decomposer (%s); sending none", type(exc).__name__)
     response = client.messages.create(**params)
+    trajectory_run.note_response(params["model"], "decomposer", response)  # the trajectory collector: a no-op unless the exporter bound one
     cost_ledger.record_response(params["model"], "decomposer", response)  # the run's cost ledger: a no-op unless one is bound
     return "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
 
@@ -1076,6 +1078,18 @@ def _orchestrate_tracked(query: str, user_tier: str, history: list | None, user_
     return plan
 
 
+# ----------------------------------------------------------------------------------------------------------- trajectory export (ENABLE_TRAJECTORY_EXPORT, default OFF)
+def _offer_trajectory(query: Any, tier: str, user_id: Any, high_risk: bool, refused: bool, parallel: Any, synthesis: Any) -> None:
+    """Hand a FINISHED run to the trajectory exporter (app/orchestration/trajectory_capture.py). One environment read while the switch is off; with it on, the gate and the queueing are cheap and the write happens on the
+    exporter's own thread. Imported here so a problem in the module can never stop the import of this one. NEVER RAISES, never changes the plan, never waits."""
+    try:
+        from app.orchestration import trajectory_capture
+
+        trajectory_capture.capture_synthesis(query=query, tier=tier, user_id=user_id, high_risk=high_risk, refused=refused, parallel=parallel, synthesis=synthesis, run=trajectory_run.current())
+    except Exception as exc:  # only the TYPE: the message could carry request text
+        logger.warning("chief_of_staff: the trajectory export failed (%s)", type(exc).__name__)
+
+
 # ----------------------------------------------------------------------------------------------------------- the entry point
 def orchestrate_request(query: str, user_tier: str, history: list | None = None, user_id: str | None = None, execute: bool = True) -> dict[str, Any]:
     """
@@ -1108,6 +1122,9 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     This file calls NO specialist agent itself and writes nothing; only the executor (parallel mode) does. It does not raise for a bad ``query``, ``history`` or
     ``user_tier``: they are handled as empty or 'free'.
     """
+    if trajectory_run.current() is None and trajectory_run.wanted():  # TRAJECTORY EXPORT (default OFF): the same call again with a collector bound, so the run's thinking and usage are copied as the models answer
+        with trajectory_run.collecting():
+            return orchestrate_request(query, user_tier, history, user_id, execute)
     if cost_ledger.current_ledger() is None and cost_ledger.cost_tracking_enabled():  # COST TRACKING (default off): the same call again, with a ledger bound and the plan gaining ``cost`` and ``kill_switch``
         return _orchestrate_tracked(query, user_tier, history, user_id, execute)
     tier = registry.normalize_tier(user_tier)
@@ -1180,4 +1197,5 @@ def orchestrate_request(query: str, user_tier: str, history: list | None = None,
     }
     if conscious is not None:  # only when ENABLE_CONSCIOUS_LAYER is on: with it off the plan has exactly the keys it always had. An endpoint hands the plan to its agent, which applies the tone.
         plan["conscious"] = conscious
+    _offer_trajectory(query, tier, user_id, found.high_risk, refused, parallel, synthesis)  # TRAJECTORY EXPORT (ENABLE_TRAJECTORY_EXPORT, default OFF): the finished run is offered as training data; returns at once, adds nothing to the plan
     return plan

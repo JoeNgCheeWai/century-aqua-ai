@@ -27,6 +27,7 @@ from app.api import cos_gateway
 from app.api.cao import CAORecommendationResponse, ExecutiveRequest
 from app.api.security import require_actor, require_agent_active, require_coo_key
 from app.governance import audit
+from app.orchestration import trajectory_run
 
 router = APIRouter()
 
@@ -65,7 +66,9 @@ async def coo(
         # THE GREAT WIRING: the Chief of Staff's plan-only plan (both ENABLE_CHIEF_OF_STAFF and ENABLE_CHIEF_OF_STAFF_COO on, else nothing is called). Built from the history the COO will
         # really see. A failure or timeout is logged and the COO answers as before. ``plan_kwargs`` is empty with no plan, so the agent call then differs only by the tier.
         prepared = await cos_gateway.prepare(AGENT_ID, request.message, request.user_tier, history_dicts, user_id)
-        result = await get_coo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
+        with trajectory_run.collecting(trajectory_run.wanted(), capture_specialists=True) as run:  # TRAJECTORY EXPORT (default OFF): a collector copies this answer's thinking and usage; with the switch off there is none and this costs one environment read
+            result = await get_coo_result(prepared.message, history_dicts, user_id=user_id, model_tier=request.model, user_tier=prepared.tier, **prepared.plan_kwargs)
+        trajectory_run.offer_single(AGENT_ID, run, query=prepared.message, history=history_dicts, tier=prepared.tier, user_id=user_id, result=result)  # returns at once; never raises
         return COOResponse(
             response=result.reply,
             reply=result.reply,

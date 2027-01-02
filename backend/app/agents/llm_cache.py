@@ -124,6 +124,9 @@ async def create(client: Any, **params: Any) -> Any:
     from app.governance import immune_guardrails  # the per-query spend meter (a no-op unless the Chief of Staff started one for this query); imported here to keep this module free of cycles
 
     immune_guardrails.ensure_budget()  # raises CostAnomalyError once this query's metered spend passed 3x the tier's expectation: the NEXT specialist call is not made
+    from app.orchestration import trajectory_run  # stdlib-only, so no cycle
+
+    params = trajectory_run.for_capture(params, "specialist")  # only while the trajectory exporter bound a collector on a single-agent endpoint: between_tools -> adaptive + summarized, so there is thinking TEXT to export
     try:
         response = await client.messages.create(**params)
     except Exception as exc:
@@ -136,6 +139,7 @@ async def create(client: Any, **params: Any) -> Any:
     from app.orchestration import orchestration_ledger  # the per-run cost ledger (a no-op unless the Chief of Staff bound one for this run); imported here to keep this module free of cycles
 
     orchestration_ledger.record_response(params.get("model"), "specialist", response)
+    trajectory_run.note_response(params.get("model"), "specialist", response)
     return response
 
 

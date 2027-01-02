@@ -654,3 +654,25 @@ model TokenLedger {
   @@index([contributorId, createdAt])
 }
 
+// One finished, redacted training example (backend/engine/governance/trajectory_exporter.py, PostgresSink). Written ONLY when ENABLE_TRAJECTORY_EXPORT is on AND TRAJECTORY_SINK=postgres (both default off).
+// ``record`` is the whole JSONL line (messages + metadata) as jsonb; the other columns are the queryable facts copied from its metadata. userHash is a keyed hash ("usr_" + 12 hex), never a user id.
+// The text in ``record`` is redacted by pattern (keys, emails, phones, cards, IBANs) but is still real conversation: treat this table as sensitive, and export it for training rather than reading it in place.
+model Trajectory {
+  id                  String   @id
+  domain              String
+  agentId             String
+  runType             String // 'multi-agent' or 'single-agent'
+  userTier            String
+  userHash            String
+  qualityScore        Float?
+  epistemicConfidence Float?
+  approvedByCoo       Boolean?
+  tokenCount          Int?
+  costUsd             Float?
+  record              Json
+  createdAt           DateTime @default(now())
+
+  @@index([domain, createdAt])
+  @@index([runType, createdAt])
+  @@map("trajectories")
+}
