@@ -98,6 +98,10 @@ def _file_problems(path: str, content: str, old: str | None) -> list[str]:
         problems.append(f"{path}: contains a placeholder comment (for example '// ... rest of the file'); overwriting would delete the real code")
     if old is not None and len(old) > SHRINK_FLOOR_CHARS and len(content) < MIN_KEPT_FRACTION * len(old):
         problems.append(f"{path}: the new text is {100 * len(content) // len(old)}% of the file I read, which looks like a truncated rewrite")
+    if lower.endswith(".md") and "/prompts/" in lower:  # a prompt moved out of a .py file into a plugin's markdown: the same wording check
+        hit = next((w for w in REFUSED_WORDING if w in content.lower()), None)
+        if hit:
+            problems.append(f"{path}: the prompt contains '{hit}', wording the real model refused in the Boardroom")
     if lower.endswith(".py"):
         try:
             ast.parse(content)
@@ -137,6 +141,8 @@ def _what_ran(path: str, existing: bool) -> list[str]:
         ran.append("the migration only adds (no drop, delete, rename or tightening)")
     elif lower.endswith(".prisma"):
         ran.append("the schema only gained lines")
+    elif lower.endswith(".md") and "/prompts/" in lower:
+        ran.append("no wording the real model has refused")
     return ran
 
 

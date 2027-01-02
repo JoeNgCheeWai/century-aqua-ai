@@ -1,0 +1,7 @@
+# Mock external sources. Generic shape (see the aquaculture file): the first source is always searched; another only for the domains under "<source>_domains".
+sources: [nvd_mock, mitre_mock]
+nvd_mock:
+  default_scope: "(vulnerability OR exploit)"
+  domain_scope:
+    incident_response: "(incident OR breach)"
+mitre_mock_domains: [threat_intel]

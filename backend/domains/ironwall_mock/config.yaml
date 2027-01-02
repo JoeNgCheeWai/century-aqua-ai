@@ -1,0 +1,27 @@
+# Mock IronWall (cyber defence) domain plugin: a PORTABILITY TEST, not a product. It has no aquaculture content and uses a rule-based model, so it runs with no API key.
+name: ironwall_mock
+title: IronWall (mock)
+description: Mock cyber-defence domain used to prove the engine is portable.
+
+tiers: [free, pro, enterprise, socteam]
+
+domains:
+  - {key: threat_intel, label: Threat intelligence}
+  - {key: incident_response, label: Incident response}
+
+budget:
+  daily_usd: 5.0
+
+agents:
+  ciso_mock: {title: Mock CISO, min_tier: pro}
+  hunter_mock: {title: Mock Threat Hunter, min_tier: enterprise}
+
+# The deterministic stand-in model (engine/orchestration/rule_model.py). "$1" is the first regex group.
+model:
+  provider: rules
+  rules:
+    - match: '(?i)scan\s+(?:the\s+)?asset\s+(\d{1,3}(?:\.\d{1,3}){3})'
+      tool: scan_asset_mock
+      args: {target: "$1"}
+      reply: "Mock scan complete. {result}"
+  fallback: "I am a mock CISO. I can scan an asset: say 'Scan the asset <ip>'."

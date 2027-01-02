@@ -1,0 +1,15 @@
+# Just-in-time literature fetch: what to search and how to keep a search inside this domain.
+# Read by backend/app/orchestration/jit_fetcher.py through backend/engine/plugin.py. The relaxation rules, relevance threshold (0.7) and budget stay constants in code on purpose.
+
+# PubMed ANDs every word, so each query is scoped with a clause that keeps it inside the domain. Without it "streptococcosis AND vaccine" is 13,000 human-medicine papers.
+pubmed:
+  default_scope: "(aquaculture OR fish OR fisheries OR shrimp OR shellfish)"
+  domain_scope:
+    fish_health: "(fish OR aquaculture OR shrimp OR shellfish OR aquatic)"
+    aquaculture_technology: "(aquaculture OR fish OR shrimp OR shellfish)"
+
+# Domains that are also searched on arXiv (every other domain reads PubMed only).
+arxiv_domains: [aquaculture_technology]
+
+# Sources named in the plan. The adapters are in backend/engine/jit/source_adapters/.
+sources: [pubmed, arxiv]

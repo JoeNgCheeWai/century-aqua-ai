@@ -11,7 +11,7 @@ A plan is SAFE only if ALL of these hold:
   2. at most MAX_FILES files and MAX_FILE_BYTES per file (a small change);
   3. every path is on the allow-list, by kind:
        * a UI component under frontend/src/components/ (not a page, a route or a library);
-       * a prompt text file under backend/app/prompts/ (wording only; the self-check refuses the wording the model has refused);
+       * a prompt text file under backend/app/prompts/ or backend/domains/<domain>/prompts/ (wording only; the self-check refuses the wording the model has refused);
        * a test under backend/tests/ or frontend/scripts/, or a document (.md);
        * a STRICTLY ADDITIVE database migration (a new prisma/migrations folder whose SQL only adds) with its schema change;
   4. the request's risk level is low or medium (or high ONLY because the paths force it: see the comment in _classify), never critical,
@@ -37,7 +37,7 @@ MAX_FILE_BYTES = 12_000
 MAX_TOTAL_BYTES = 24_000
 
 _UI_COMPONENT = re.compile(r"(?i)^frontend/src/components/[\w./-]+\.(tsx|ts|css)$")
-_PROMPT = re.compile(r"(?i)^backend/app/prompts/[\w.-]+\.py$")
+_PROMPT = re.compile(r"(?i)^backend/(app/prompts/[\w.-]+\.py|domains/[a-z0-9_]+/prompts/[\w.-]+\.md)$")  # the prompt text moved to the domain plugin's markdown files: the same kind
 _TEST = re.compile(r"(?i)^(backend/tests/[\w.-]+\.py|frontend/scripts/[\w.-]+\.(mjs|js))$")
 _DOC = re.compile(r"(?i)^[\w./-]+\.md$")
 _MIGRATION = re.compile(r"(?i)^frontend/prisma/migrations/\d{14}_[a-z0-9_]+/migration\.sql$")

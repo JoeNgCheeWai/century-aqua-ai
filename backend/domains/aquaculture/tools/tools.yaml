@@ -1,0 +1,88 @@
+# Declarative tool definitions for the aquaculture domain. Read by backend/app/agents/exec_tools.py through backend/engine/plugin.py (load_tools).
+#
+# A tool is data: what the model is told (description, parameters, required) and the NAME of its handler. `module.build_handler` names a factory in backend/domains/aquaculture/tools/tool_handlers/;
+# `app.agents.exec_tools:name` names the function in the host that still runs the tool (the bounded, audited dispatch stays in code: see exec_tools.handle_block).
+# Two placeholders let the text depend on the caller: {kinds} in a description and "$kinds" as an enum value are filled with the record kinds the asking role may read.
+#
+# SCOPE OF THIS FILE: the read-only tools that are plain data. Tools whose definition comes from another module's own code (the plan submission, the COO's approval and
+# emergency tools, the queue manager, the memory tools) are still defined there; exec_tools appends them to the lists below.
+tools:
+  read_farm_records:
+    handler: farm_records.build_handler
+    read_only: true
+    description: >-
+      Read recent farm records you are allowed to see ({kinds}). Read-only. An empty result means no records are loaded: say so, never estimate. ALWAYS read before you propose something that depends on them.
+    parameters:
+      kind: {type: string, enum: ["$kinds"]}
+      parameter: {type: string, description: "e.g. dissolved_oxygen"}
+      site: {type: string}
+      days: {type: integer, description: "how far back, 1-365 (default 30)"}
+
+  read_knowledge_base:
+    handler: knowledge_base.build_handler
+    read_only: true
+    description: "Search Century Aqua's document library (trial data, patents, regulations, market reports). Read-only."
+    parameters:
+      query: {type: string}
+    required: [query]
+
+  diagnose_recommendation:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Find out WHY a recommendation or protocol was rejected, left pending or judged unusable, and what data was missing. Read-only. Use it immediately when asked why; never offer to investigate."
+    parameters:
+      audit_id: {type: integer, description: "The audit entry number. Leave out for the most recent relevant one."}
+
+  read_audit_log:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Read recent decisions in the audit log: who proposed what, risk, the human or COO decision, the pull request. Metadata only, never the text of a question or answer. Read-only."
+    parameters:
+      agent_id: {type: string, enum: [cao, coo, cto, cmo]}
+      days: {type: integer}
+      limit: {type: integer}
+
+  read_operations_summary:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Read the code-written Operations Summary (exact counts of tasks the COO reviewed and approved). Read-only."
+    parameters:
+      days: {type: integer}
+
+  diagnose_operational_routing:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Find out WHY a task did not reach COO review, or why a COO verdict failed. Read-only. Use it immediately when asked why; never offer to investigate."
+    parameters:
+      audit_id: {type: integer, description: "The audit entry number. Leave out for the most recent relevant one."}
+
+  read_brand_file:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Read ONE brand document, past copy, site component or public asset record from the project repository (read-only). ALWAYS read an existing file before you propose to change it, and read the brand rules before you propose copy. Secret and private files cannot be read."
+    parameters:
+      file_path: {type: string, description: "Path from the repository root, e.g. frontend/src/app/page.tsx"}
+    required: [file_path]
+
+  diagnose_asset_request:
+    handler: app.agents.exec_tools:handle_block
+    read_only: true
+    description: "Find out WHY an asset request was rejected or dropped, and which brand rule or parser check failed. Read-only. Use it immediately when asked why; never offer to investigate."
+    parameters:
+      audit_id: {type: integer, description: "The audit entry number. Leave out for the most recent relevant one."}
+
+  fetch_literature_on_demand:
+    handler: app.agents.exec_tools:fetch_literature_on_demand
+    read_only: true
+    description: "Fetch up to 3 recent, relevant papers on demand for a question the library could not answer well. Slower and paid: use only when the knowledge base came back thin. Returns short summaries with their sources; say where a claim comes from."
+    parameters:
+      query: {type: string, description: "The question, in plain words."}
+      domain: {type: string, description: "A knowledge domain, e.g. fish_health or aquaculture_technology."}
+      max_papers: {type: integer, description: "1 to 3 (default 3)."}
+    required: [query, domain]
+
+# Which of the tools above each role is offered (in this order, before the tools that other modules define).
+roles:
+  cao: [read_farm_records, read_knowledge_base, diagnose_recommendation]
+  coo: [read_farm_records, read_audit_log, read_operations_summary, diagnose_operational_routing]
+  cmo: [read_brand_file, diagnose_asset_request]

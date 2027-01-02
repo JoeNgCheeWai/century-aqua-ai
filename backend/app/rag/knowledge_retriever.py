@@ -36,10 +36,11 @@ from typing import Any
 from app.orchestration import gaussian_optimizer as gauss
 from app.rag import embeddings, vector_db
 from app.shared.constants import normalize_tier
+from engine.plugin import domain_path, load_yaml
 
 logger = logging.getLogger(__name__)
 
-KNOWLEDGE_NAMESPACE = "knowledge_base"  # = scripts/ingest_documents.DEFAULT_NAMESPACE
+KNOWLEDGE_NAMESPACE = load_yaml(domain_path("aquaculture") / "rag" / "namespace_config.yaml")["namespace"]  # "knowledge_base" = scripts/ingest_documents.DEFAULT_NAMESPACE; the domain plugin's setting
 DEFAULT_TOP_K = 3
 MAX_TOP_K = 10  # a ceiling, so one caller cannot pull the whole namespace into a prompt
 MAX_QUERY_CHARS = 8000  # the endpoints' own message limit

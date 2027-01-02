@@ -1,0 +1,11 @@
+# Retrieval-augmented generation settings for the aquaculture domain.
+# Read by backend/app/rag/knowledge_retriever.py through backend/engine/plugin.py.
+
+# The Pinecone namespace of the shared document library (= scripts/ingest_documents.DEFAULT_NAMESPACE).
+namespace: knowledge_base
+
+# OpenAI embedding model used for both ingestion and queries (see app/rag/embeddings.py).
+embedding_model: text-embedding-3-small
+
+# Chunks carry an agent_access_list; a query is filtered to the asking agent.
+access_field: agent_access_list
