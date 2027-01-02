@@ -5,6 +5,10 @@ TRAJECTORY CAPTURE: the host side of the engine's Trajectory Exporter (engine/go
     capture_single(agent_id=, query=, history=, tier=, user_id=, result=, run=) -> str                    a finished SINGLE-agent endpoint answer (CAO, COO, CMO, CSO; run_type "single-agent"). NEVER RAISES.
     usage_and_cost(run, system=, user=, answer=, reasoning=) -> (tokens, dollars, basis)                  never None: the ledger, else the measured usage, else a chars/4 estimate
     (both capture functions return the exporter's answer: "disabled", "queued", "rejected:<why>", "skipped:<why>" ...)
+    status() -> dict                                                                                      the LIVE state: switch, sink, threshold, thinking effort, readiness, counters. No secret, no text. NEVER RAISES.
+    startup_line() -> str                                                                                 the one line printed at boot ("Trajectory Exporter: ENABLED (...)" or "DISABLED"); app/main.py prints it
+    peek_exporter() -> exporter | None                                                                    the process-wide exporter if one was built; never builds one (get_exporter() does)
+    GET /api/internal/exporter_status (app/api/exporter_status.py, INTERNAL_ADMIN_KEY) returns status().
     redact_with_audit_secrets(text) -> str                                                              scripts/audit_secrets.py's patterns, applied as a redactor
     get_exporter() / set_exporter(x)                                                                    the process-wide exporter (set_exporter is for tests)
 
@@ -37,6 +41,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import os
 import sys
 import threading
 from pathlib import Path
@@ -46,8 +51,8 @@ from app.agents import execution_plan as plan_rules
 from app.governance import db
 from app.governance.scoring import REVIEW_THRESHOLD, extract_confidence, score_response
 from app.orchestration import orchestration_ledger as cost_ledger
-from app.orchestration import synthesizer
-from engine.governance.trajectory_exporter import Trajectory, TrajectoryExporter, enabled, make_sink
+from app.orchestration import synthesizer, trajectory_run
+from engine.governance.trajectory_exporter import ENABLE_ENV, S3_BUCKET_ENV, SINK_ENV, SINKS, Trajectory, TrajectoryExporter, enabled, make_sink, min_confidence
 from engine.plugin import DEFAULT_DOMAIN
 
 logger = logging.getLogger(__name__)
@@ -266,3 +271,66 @@ def capture_single(*, agent_id: Any, query: Any, history: Any = None, tier: Any 
     except Exception as exc:  # only the TYPE: the message could carry request text
         logger.warning("trajectory_capture: single capture failed (%s)", type(exc).__name__)
         return "error"
+
+
+# ------------------------------------------------------------------------------------------------------------------------------ is it on? (the status and the startup line)
+_SINK_NAMES = {"LocalJsonlSink": "file", "S3Sink": "s3", "PostgresSink": "postgres"}
+
+
+def peek_exporter() -> TrajectoryExporter | None:
+    """The process-wide exporter if one has been built, else None. Unlike get_exporter() it never builds one, so asking about the state has no side effect."""
+    with _lock:
+        return _exporter
+
+
+def status() -> dict[str, Any]:
+    """
+    The LIVE state of the exporter, read from the environment NOW (the switch, the threshold and the thinking effort are read on every call by the code that uses them, so this is what the next request will see).
+
+      enabled           ENABLE_TRAJECTORY_EXPORT is on/true/1/yes. Anything else ("enabled", a typo, unset) is False.
+      enabled_setting   the raw ENABLE_TRAJECTORY_EXPORT value (cut to 30 characters), so a typo such as "enabled" is visible next to the False it produced
+      sink              the store TRAJECTORY_SINK resolves to: file, s3 or postgres. An unknown or unset value is "file" (make_sink's own fallback), so a typo shows here.
+      sink_setting      the raw TRAJECTORY_SINK value (cut to 30 characters), so a typo is visible next to what it fell back to
+      sink_configured   file: always True. s3: S3_TRAJECTORY_BUCKET is set. postgres: a database URL is set. It does NOT prove the table exists or the credentials work.
+      sink_in_use       the store the running exporter was BUILT with (None until the first capture attempt builds it). TRAJECTORY_SINK is read once, when the exporter is built
+      restart_needed    True when the built exporter's sink differs from what the environment now says: the setting was changed after boot
+      min_confidence    the threshold in force (0 to 1; 0.8 when the setting is unset or unusable)
+      thinking_effort   medium, high, or "off" (TRAJECTORY_THINKING_EFFORT=off keeps the cheap between_tools setting while exporting)
+      immune_system_on  ENABLE_IMMUNE_SYSTEM: a single-agent answer is exported only when it is on
+      stats             the running exporter's counters (queued, exported, rejected:<why>, sink_errors ...), or None before the exporter is built. Counts only.
+
+    Holds no secret (no bucket name, path, URL or key) and no conversation text. NEVER RAISES: a failure is reported as {"error": <exception type>}.
+    """
+    try:
+        raw = os.getenv(SINK_ENV, "").strip().lower()
+        sink = raw if raw in SINKS else "file"
+        if sink == "s3":
+            configured = bool(os.getenv(S3_BUCKET_ENV, "").strip())
+        elif sink == "postgres":
+            configured = bool(db.is_configured())
+        else:
+            configured = True
+        built = peek_exporter()
+        in_use = None if built is None else _SINK_NAMES.get(type(built.sink).__name__, type(built.sink).__name__)
+        from app.governance import immune_guardrails
+
+        return {
+            "enabled": enabled(), "enabled_setting": os.getenv(ENABLE_ENV, "").strip()[:30], "sink": sink, "sink_setting": raw[:30], "sink_configured": configured, "sink_in_use": in_use, "restart_needed": in_use is not None and in_use != sink,
+            "min_confidence": min_confidence(), "thinking_effort": trajectory_run.capture_effort() or "off", "immune_system_on": bool(immune_guardrails.enabled()),
+            "stats": None if built is None else dict(built.stats()),
+        }
+    except Exception as exc:  # only the TYPE: nothing here may carry request data
+        logger.warning("trajectory_capture: the status could not be read (%s)", type(exc).__name__)
+        return {"error": type(exc).__name__}
+
+
+def startup_line() -> str:
+    """The one line printed at boot. A SNAPSHOT of the boot: the switch is read on every call, so GET /api/internal/exporter_status is the live answer."""
+    state = status()
+    if "error" in state:
+        return f"Trajectory Exporter: UNKNOWN (the state could not be read: {state['error']})"
+    if not state["enabled"]:
+        seen = f"ENABLE_TRAJECTORY_EXPORT={state['enabled_setting']!r} is not on/true/1/yes" if state["enabled_setting"] else "ENABLE_TRAJECTORY_EXPORT is not set"
+        return f"Trajectory Exporter: DISABLED ({seen}; calls keep their normal thinking setting)"
+    notes = ("" if state["sink_configured"] else "; WARNING: the sink is not configured, every write will fail") + ("" if state["immune_system_on"] else "; WARNING: ENABLE_IMMUNE_SYSTEM is off, single-agent answers will not be exported")
+    return f"Trajectory Exporter: ENABLED (sink={state['sink']}, min_confidence={state['min_confidence']}, thinking_effort={state['thinking_effort']}){notes}"

@@ -54,6 +54,7 @@ from app.api.donations import router as donations_router
 from app.api.dr_aqua import router as dr_aqua_router
 from app.api.fetch_orchestration import router as fetch_orchestration_router
 from app.api.diagnostics import router as diagnostics_router
+from app.api.exporter_status import router as exporter_status_router
 from app.api.founder_console import router as founder_console_router
 from app.api.memory import router as memory_router
 from app.api.operations import router as operations_router
@@ -124,6 +125,9 @@ app.include_router(memory_router)
 app.include_router(fetch_orchestration_router)
 # The CEO's fetcher diagnostic (GET /api/diagnostics/fetcher-stats): a read-only summary of the knowledge base and the fetcher's failures, gated by INTERNAL_CEO_KEY (X-Internal-CEO-Key); 503 until it is set. It does not open any admin endpoint.
 app.include_router(diagnostics_router)
+
+# GET /api/internal/exporter_status (INTERNAL_ADMIN_KEY): is the Trajectory Exporter on and ready? Read-only; no secret, no text (app/api/exporter_status.py).
+app.include_router(exporter_status_router)
 # Document reading (POST /api/documents/read) has its OWN INTERNAL_DOCS_KEY; no agent key opens it, and it
 # answers 503 until that key is set.
 app.include_router(documents_router)
@@ -160,6 +164,18 @@ async def _stop_optimization_job() -> None:
     from app.orchestration import optimization_engine
 
     await optimization_engine.stop_learning_job()
+
+
+# The Trajectory Exporter (app/orchestration/trajectory_capture.py): ONE line at boot saying whether it is on. It is a snapshot of the boot, because ENABLE_TRAJECTORY_EXPORT is read on every call:
+# GET /api/internal/exporter_status is the live answer. PRINTED, not logger.info: this app configures no root logger, so logger.info never reaches Render's log (specialist_debug.py does the same).
+@app.on_event("startup")
+async def _report_trajectory_exporter() -> None:
+    try:
+        from app.orchestration import trajectory_capture
+
+        print(trajectory_capture.startup_line(), flush=True)
+    except Exception as exc:  # the app must always start, whatever the exporter does
+        print(f"Trajectory Exporter: UNKNOWN (could not report its state: {type(exc).__name__}); the app starts anyway", flush=True)
 
 
 # The strategic fetch (app/orchestration/fetch_scheduler.py): every 48 hours, scheduled_fetch_job runs fetch_orchestrator.run_full_sweep over geopolitics, climate_change and
